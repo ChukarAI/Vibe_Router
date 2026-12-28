@@ -441,6 +441,21 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "reset_in:",
         "wait_time=",
         "wait-time:",
+        // Wave 142 batch A: the delay/delayed/
+        // postponed/deferred/freeze/frozen/penalty/
+        // suspension/waiting/cooling-off-for stated
+        // waits beside delay of / penalty of /
+        // suspended for stated no window.
+        "delay for ",
+        "delayed for ",
+        "postponed for ",
+        "deferred for ",
+        "freeze for ",
+        "frozen for ",
+        "penalty for ",
+        "suspension for ",
+        "waiting for ",
+        "cooling off for ",
         "wait=",
         "delay=",
     ];
@@ -995,6 +1010,41 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
     }
     best
 }
+/// Wave 142 batch A: the detail text with each typed
+/// `(code: ...)` segment's hyphen/dot separators also
+/// stated underscored, appended beside the original.
+/// The in-stream vocabulary reader normalizes slug
+/// codes (`workspace-locked`, `quota.consumed`) to the
+/// underscored verdict; the pre-stream detail kept the
+/// slug whole, so the same code stopped terminal on a
+/// 400 envelope, stated no clear-account sibling-skip,
+/// and cooled one model in the classifier, where its
+/// underscored twin books the account/quota verdict.
+/// Only the machine-code segment is normalized: prose
+/// hyphens (`rate-limit field`) state no verdict, and
+/// the original segment stays for the hyphen/dotted
+/// needles and parameter-suffix guards.
+pub fn with_normalized_code_segments(lower: &str) -> String {
+    let mut appended = String::new();
+    let mut rest = lower;
+    while let Some(pos) = rest.find("(code: ") {
+        let tail = &rest[pos + "(code: ".len()..];
+        let Some(end) = tail.find(')') else { break };
+        let token = &tail[..end];
+        if token.contains(['-', '.']) {
+            appended.push_str(" (code: ");
+            appended.push_str(&token.replace(['-', '.'], "_"));
+            appended.push(')');
+        }
+        rest = &tail[end..];
+    }
+    if appended.is_empty() {
+        lower.to_string()
+    } else {
+        format!("{lower}{appended}")
+    }
+}
+
 /// Narrow content-filter wording (wave 90 batch A): the
 /// upstream refused this request's content — a
 /// candidate-scoped fault another chain member may serve,
@@ -1413,9 +1463,23 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "completion_filtered",
         "generation filtered",
         "generation_filtered",
+        // Wave 142 batch A: the moderation-blocked,
+        // content-not-allowed, safety-refusal, and
+        // content-refused content-filter forms beside
+        // blocked by moderation / content policy
+        // violation stated no content verdict, so the
+        // refusal could rotate/retire a healthy key
+        // instead of failing over cooling nothing.
+        "moderation blocked",
+        "content not allowed",
+        "content_not_allowed",
+        "safety refusal",
+        "safety_refusal",
+        "content refused",
+        "content_refused",
         "answer filtered",
     ];
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     NEEDLES.iter().any(|needle| bounded_needle(&lower, needle))
 }
 
@@ -2329,6 +2393,14 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "gatewayResponse",
             "response_body",
             "responseBody",
+            // Wave 142 batch A: the extra/context/
+            // attributes containers beside metadata/
+            // extensions state the typed verdict in
+            // their entries; stated only there it read
+            // generic on both surfaces.
+            "extra",
+            "context",
+            "attributes",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => push_fields(texts, child),
@@ -2913,9 +2985,18 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "context_is_full",
         "context_limit_reached",
         "context_window_is_exceeded",
+        // Wave 142 batch A: the context-full overflow
+        // form beside context is full / context window
+        // full stated no candidate verdict (in-stream
+        // generic 502).
+        "context full",
+        "context_full",
         "context is too long",
+        // Wave 142 batch A: the underscored context-
+        // window-is-full code beside its spaced twin.
+        "context_window_is_full",
     ];
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     PHRASES.iter().any(|phrase| bounded_phrase(&lower, phrase))
 }
 
@@ -3488,6 +3569,12 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "exception",
             "cause",
             "metadata",
+            // Wave 142 batch A: a stated wait nested
+            // under extra/context/attributes paced
+            // nothing beside the metadata wrapper.
+            "extra",
+            "context",
+            "attributes",
         ] {
             match value.get(field) {
                 Some(child @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
@@ -3791,6 +3878,32 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "unblocks_in",
             "unblocksIn",
             "pauseFor",
+            // Wave 142 batch A: the refill-in,
+            // unblock-in, suspension-seconds, blocked/
+            // locked/paused-for, and cooldown/throttle/
+            // delay/backoff-time duration fields beside
+            // reset_in / unlock_in / cooldown_seconds /
+            // wait_time paced nothing.
+            "refill_in",
+            "refillIn",
+            "unblock_in",
+            "unblockIn",
+            "suspension_seconds",
+            "suspensionSeconds",
+            "blocked_for",
+            "blockedFor",
+            "locked_for",
+            "lockedFor",
+            "paused_for",
+            "pausedFor",
+            "cooldown_time",
+            "cooldownTime",
+            "throttle_time",
+            "throttleTime",
+            "delay_time",
+            "delayTime",
+            "backoff_time",
+            "backoffTime",
         ] {
             if let Some(value) = container.get(field) {
                 // A details entry's bare retryDelay
@@ -4300,6 +4413,32 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "delay_until_at",
             "delayUntilAt",
             "ratelimit-reset",
+            // Wave 142 batch A: the frozen-until,
+            // refill-time, locked/banned/frozen/hold/
+            // cooldown/throttle-until-at, reset-until,
+            // and refills-at instants beside banned_until
+            // / reset_time / blocked_until_at / wait_until
+            // / resets_at paced nothing.
+            "frozen_until",
+            "frozenUntil",
+            "refill_time",
+            "refillTime",
+            "locked_until_at",
+            "lockedUntilAt",
+            "banned_until_at",
+            "bannedUntilAt",
+            "frozen_until_at",
+            "frozenUntilAt",
+            "hold_until_at",
+            "holdUntilAt",
+            "cooldown_until_at",
+            "cooldownUntilAt",
+            "throttle_until_at",
+            "throttleUntilAt",
+            "reset_until",
+            "resetUntil",
+            "refills_at",
+            "refillsAt",
         ] {
             if let Some(value) = container.get(field) {
                 consider(instant_value(value, now_unix_secs));
@@ -5108,6 +5247,27 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                 let token = token.rsplit('/').next().unwrap_or(token);
                 vocabulary.push(token.to_string());
             }
+            // Wave 142 batch A: the object/array typed
+            // forms (`code: {value: ...}`, `codes:
+            // [...]`) state the same verdict in-stream
+            // as the detail reader now judges
+            // pre-stream.
+            if let Some(map) = value.get(field).and_then(serde_json::Value::as_object) {
+                for sub in ["value", "name", "code", "type"] {
+                    if let Some(raw) = map.get(sub).and_then(serde_json::Value::as_str) {
+                        vocabulary.push(raw.to_string());
+                    }
+                }
+            }
+        }
+        for field in ["codes", "error_codes", "reason_codes"] {
+            if let Some(entries) = value.get(field).and_then(serde_json::Value::as_array) {
+                for entry in entries {
+                    if let Some(raw) = entry.as_str() {
+                        vocabulary.push(raw.to_string());
+                    }
+                }
+            }
         }
         // Wave 107 batch A: the numeric verdict stated
         // as `status_code` / `http_status` /
@@ -5615,6 +5775,14 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "gatewayResponse",
             "response_body",
             "responseBody",
+            // Wave 142 batch A: the extra/context/
+            // attributes containers beside metadata/
+            // extensions state the typed verdict in
+            // their entries; stated only there it read
+            // generic on both surfaces.
+            "extra",
+            "context",
+            "attributes",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => {
@@ -7555,6 +7723,11 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "certificate key",
         "tls key",
         "ssl key",
+        // Wave 142 batch A: the server-key label
+        // beside client key / service key leaked
+        // whole, in colon, is, equals, and quoted
+        // forms alike.
+        "server key",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -10718,6 +10891,177 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "subscription_has_been_canceled",
     "workspace_has_been_deactivated",
     "organisation_has_been_disabled",
+    // Wave 142 batch A: the is-forms of the locked/
+    // blocked/deactivated/terminated/paused account
+    // states, the subscription-disabled/closed/frozen,
+    // plan/membership-terminated, trial-terminated/
+    // cancelled, billing/workspace/tenant/project/
+    // organization/organisation/team-frozen/paused,
+    // account-cancelled/overdue/unpaid, and card/
+    // transaction/renewal/invoice-failed payment
+    // states beside account paused / workspace
+    // terminated / subscription cancelled / card
+    // declined stated no verdict, so a 400 envelope
+    // stopped terminal and siblings re-burned the
+    // account (in-stream generic 502).
+    "account is paused",
+    "account_is_paused",
+    "workspace is terminated",
+    "workspace_is_terminated",
+    "tenant is locked",
+    "tenant_is_locked",
+    "tenant is blocked",
+    "tenant_is_blocked",
+    "tenant is deactivated",
+    "tenant_is_deactivated",
+    "tenant is terminated",
+    "tenant_is_terminated",
+    "project is locked",
+    "project_is_locked",
+    "project is blocked",
+    "project_is_blocked",
+    "project is terminated",
+    "project_is_terminated",
+    "organization is locked",
+    "organization_is_locked",
+    "organisation is locked",
+    "organisation_is_locked",
+    "organisation is blocked",
+    "organisation_is_blocked",
+    "organisation is deactivated",
+    "organisation_is_deactivated",
+    "organisation is terminated",
+    "organisation_is_terminated",
+    "team is locked",
+    "team_is_locked",
+    "team is blocked",
+    "team_is_blocked",
+    "team is deactivated",
+    "team_is_deactivated",
+    "team is terminated",
+    "team_is_terminated",
+    "subscription is blocked",
+    "subscription_is_blocked",
+    "subscription is deactivated",
+    "subscription_is_deactivated",
+    "subscription is terminated",
+    "subscription_is_terminated",
+    "subscription is paused",
+    "subscription_is_paused",
+    "plan is blocked",
+    "plan_is_blocked",
+    "plan is suspended",
+    "plan_is_suspended",
+    "plan is disabled",
+    "plan_is_disabled",
+    "plan is deactivated",
+    "plan_is_deactivated",
+    "plan is terminated",
+    "plan_is_terminated",
+    "plan is paused",
+    "plan_is_paused",
+    "plan is canceled",
+    "plan_is_canceled",
+    "membership is suspended",
+    "membership_is_suspended",
+    "membership is lapsed",
+    "membership_is_lapsed",
+    "membership is cancelled",
+    "membership_is_cancelled",
+    "membership is canceled",
+    "membership_is_canceled",
+    "membership is ended",
+    "membership_is_ended",
+    "subscription disabled",
+    "subscription closed",
+    "subscription_closed",
+    "subscription frozen",
+    "subscription_frozen",
+    "plan terminated",
+    "plan_terminated",
+    "plan paused",
+    "plan_paused",
+    "membership terminated",
+    "membership_terminated",
+    "membership_canceled",
+    "trial terminated",
+    "trial_terminated",
+    "trial cancelled",
+    "trial_cancelled",
+    "trial canceled",
+    "trial_canceled",
+    "billing frozen",
+    "billing_frozen",
+    "billing paused",
+    "billing_paused",
+    "workspace frozen",
+    "workspace_frozen",
+    "workspace paused",
+    "workspace_paused",
+    "tenant frozen",
+    "tenant_frozen",
+    "tenant paused",
+    "tenant_paused",
+    "project frozen",
+    "project_frozen",
+    "project paused",
+    "project_paused",
+    "organization frozen",
+    "organization_frozen",
+    "organization paused",
+    "organization_paused",
+    "organisation frozen",
+    "organisation_frozen",
+    "organisation paused",
+    "organisation_paused",
+    "team frozen",
+    "team_frozen",
+    "team paused",
+    "team_paused",
+    "account cancelled",
+    "account_cancelled",
+    "account canceled",
+    "account_canceled",
+    "account overdue",
+    "account_overdue",
+    "account unpaid",
+    "account_unpaid",
+    "subscription overdue",
+    "subscription_overdue",
+    "subscription unpaid",
+    "subscription_unpaid",
+    "card invalid",
+    "card_invalid",
+    "card rejected",
+    "card_rejected",
+    "transaction failed",
+    "transaction_failed",
+    "renewal declined",
+    "renewal_declined",
+    "auto-renew failed",
+    "auto_renew_failed",
+    "autorenew failed",
+    "autorenew_failed",
+    "invoice failed",
+    "invoice_failed",
+    "balance negative",
+    "balance_negative",
+    "premium account required",
+    "premium_account_required",
+    "pro account required",
+    "pro_account_required",
+    "billing method expired",
+    "billing_method_expired",
+    "billing method declined",
+    "billing_method_declined",
+    "payment method rejected",
+    "payment_method_rejected",
+    "amount overdue",
+    "amount_overdue",
+    "trial period over",
+    "trial_period_over",
+    "trial over",
+    "trial_over",
     "requires_subscription",
 ];
 
@@ -11415,6 +11759,67 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "limit_is_exhausted",
     "monthly_usage_exhausted",
     "daily_usage_exhausted",
+    // Wave 142 batch A: the bare usage/limit-
+    // exhausted, usage-used-up/consumed, limit-
+    // depleted/empty/consumed, monthly/daily/weekly-
+    // limit-exhausted/depleted, quota/usage/limit-
+    // spent/drained, requests-exhausted, and
+    // concurrency-cap/inflight-limit pacing forms
+    // beside monthly usage exhausted / quota
+    // consumed / in-flight limit reached stated no
+    // verdict, so a 400 envelope stopped terminal
+    // (in-stream generic 502, or 429 on the bare
+    // quota token).
+    "usage exhausted",
+    "usage_exhausted",
+    "usage used up",
+    "usage_used_up",
+    "usage consumed",
+    "usage_consumed",
+    "limit exhausted",
+    "limit_exhausted",
+    "limit depleted",
+    "limit_depleted",
+    "limit empty",
+    "limit_empty",
+    "limit consumed",
+    "limit_consumed",
+    "monthly limit exhausted",
+    "monthly_limit_exhausted",
+    "daily limit exhausted",
+    "daily_limit_exhausted",
+    "weekly limit exhausted",
+    "weekly_limit_exhausted",
+    "monthly limit depleted",
+    "monthly_limit_depleted",
+    "daily limit depleted",
+    "daily_limit_depleted",
+    "weekly limit depleted",
+    "weekly_limit_depleted",
+    "quota spent",
+    "quota_spent",
+    "quota drained",
+    "quota_drained",
+    "usage spent",
+    "usage_spent",
+    "usage drained",
+    "usage_drained",
+    "limit spent",
+    "limit_spent",
+    "limit drained",
+    "limit_drained",
+    "requests exhausted",
+    "requests_exhausted",
+    "concurrency cap reached",
+    "concurrency_cap_reached",
+    "inflight limit reached",
+    "inflight_limit_reached",
+    "in flight limit reached",
+    "in_flight_limit_reached",
+    "maximum concurrency reached",
+    "maximum_concurrency_reached",
+    "in-flight requests limit",
+    "in_flight_requests_limit",
     "quota_empty",
 ];
 
@@ -11537,7 +11942,7 @@ fn is_model_scoped_wording(lower: &str) -> bool {
 /// alone). A stated per-model scope wins over the
 /// account reading.
 pub fn is_account_billing_wording(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     !is_model_scoped_wording(&lower)
         && ACCOUNT_BLOCKED_NEEDLES
             .iter()
@@ -11553,7 +11958,7 @@ pub fn is_account_billing_wording(text: &str) -> bool {
 /// the pacing fault the observed cap exists for), and a
 /// stated per-model scope keeps the pacing path.
 pub fn is_quota_wording(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     !is_model_scoped_wording(&lower)
         && (lower.contains("quota exceeded")
             || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle)))
@@ -12200,7 +12605,7 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "parallel_limit_reached",
         "reached your limit",
     ];
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     // Wave 135 batch A: qualified
     // limit-exceeded forms state their
     // own verdict, not pacing: the
@@ -13100,9 +13505,94 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "workers_full",
         "replicas_full",
         "instances_full",
+        // Wave 142 batch A: the engines-unavailable/
+        // full/busy/overloaded, gpus-overloaded,
+        // cluster-unavailable, fleet-full,
+        // infrastructure-unavailable/full/busy,
+        // compute-overloaded, inference-full, capacity/
+        // slots-busy/overloaded, models-busy, saturated
+        // fleet, no-host/worker-available, and at-full-
+        // load overload forms beside servers
+        // unavailable / no engines available / models
+        // overloaded stated no verdict (400 terminal,
+        // in-stream generic 502).
+        "engines unavailable",
+        "engines_unavailable",
+        "engines full",
+        "engines_full",
+        "engines busy",
+        "engines_busy",
+        "engines overloaded",
+        "engines_overloaded",
+        "gpus overloaded",
+        "gpus_overloaded",
+        "cluster unavailable",
+        "cluster_unavailable",
+        "fleet full",
+        "fleet_full",
+        "infrastructure unavailable",
+        "infrastructure_unavailable",
+        "infrastructure full",
+        "infrastructure_full",
+        "infrastructure busy",
+        "infrastructure_busy",
+        "compute overloaded",
+        "compute_overloaded",
+        "inference full",
+        "inference_full",
+        "capacity busy",
+        "capacity_busy",
+        "capacity overloaded",
+        "capacity_overloaded",
+        "slots busy",
+        "slots_busy",
+        "slots overloaded",
+        "slots_overloaded",
+        "models busy",
+        "models_busy",
+        "servers saturated",
+        "servers_saturated",
+        "hosts saturated",
+        "hosts_saturated",
+        "nodes saturated",
+        "nodes_saturated",
+        "workers saturated",
+        "workers_saturated",
+        "replicas saturated",
+        "replicas_saturated",
+        "instances saturated",
+        "instances_saturated",
+        "gpus saturated",
+        "gpus_saturated",
+        "engines saturated",
+        "engines_saturated",
+        "cluster saturated",
+        "cluster_saturated",
+        "fleet saturated",
+        "fleet_saturated",
+        "infrastructure saturated",
+        "infrastructure_saturated",
+        "compute saturated",
+        "compute_saturated",
+        "inference saturated",
+        "inference_saturated",
+        "capacity saturated",
+        "capacity_saturated",
+        "slots saturated",
+        "slots_saturated",
+        "no host available",
+        "no_host_available",
+        "no worker available",
+        "no_worker_available",
+        "all engines busy",
+        "all_engines_busy",
+        "all models busy",
+        "all_models_busy",
+        "at full load",
+        "at_full_load",
         "instances_unavailable",
     ];
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     // Wave 129 batch A: "model not available for
     // your account" is the permission verdict, not
     // an overload: judged overloaded it cooled the
@@ -13171,6 +13661,17 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         || lower.contains("not_available_to_your_workspace")
         || lower.contains("unavailable_to_you")
         || lower.contains("unavailable_in_your_country")
+        // Wave 142 batch A: the location/area
+        // permission forms state the same verdict
+        // beside unavailable in your country; model
+        // not available in your location booked 529
+        // on the model-not-available needle.
+        || lower.contains("not available in your location")
+        || lower.contains("unavailable in your area")
+        || lower.contains("unavailable in your location")
+        || lower.contains("not_available_in_your_location")
+        || lower.contains("unavailable_in_your_area")
+        || lower.contains("unavailable_in_your_location")
     {
         let rest = lower
             .replace("model is not available", "")
@@ -14624,9 +15125,344 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "response_not_parseable",
         "garbled_text",
         "no_completion",
+        // Wave 142 batch A: the blank-content/result/
+        // generation, reversed/is blank and is-empty,
+        // malformed/garbled/corrupted/incomplete/
+        // unparseable output-noun, invalid-answer/
+        // reply/text/result/generation, empty/blank-
+        // stream, no-text-returned, nothing-generated/
+        // returned, and output-interrupted transient
+        // sentences beside blank response / garbled
+        // completion / empty output stated no verdict
+        // (400 terminal, in-stream generic 502).
+        "blank content",
+        "blank_content",
+        "content blank",
+        "content_blank",
+        "content is blank",
+        "content_is_blank",
+        "blank result",
+        "blank_result",
+        "result blank",
+        "result_blank",
+        "result is blank",
+        "result_is_blank",
+        "blank generation",
+        "blank_generation",
+        "generation blank",
+        "generation_blank",
+        "generation is blank",
+        "generation_is_blank",
+        "response blank",
+        "response_blank",
+        "answer blank",
+        "answer_blank",
+        "reply blank",
+        "reply_blank",
+        "text blank",
+        "text_blank",
+        "answer is empty",
+        "answer_is_empty",
+        "reply is empty",
+        "reply_is_empty",
+        "text is empty",
+        "text_is_empty",
+        "content is empty",
+        "content_is_empty",
+        "result is empty",
+        "result_is_empty",
+        "generation is empty",
+        "generation_is_empty",
+        "malformed_response",
+        "response malformed",
+        "response_malformed",
+        "response is malformed",
+        "response_is_malformed",
+        "output malformed",
+        "output_malformed",
+        "output is malformed",
+        "output_is_malformed",
+        "completion malformed",
+        "completion_malformed",
+        "completion is malformed",
+        "completion_is_malformed",
+        "answer malformed",
+        "answer_malformed",
+        "answer is malformed",
+        "answer_is_malformed",
+        "reply malformed",
+        "reply_malformed",
+        "reply is malformed",
+        "reply_is_malformed",
+        "malformed text",
+        "malformed_text",
+        "text malformed",
+        "text_malformed",
+        "text is malformed",
+        "text_is_malformed",
+        "content malformed",
+        "content_malformed",
+        "content is malformed",
+        "content_is_malformed",
+        "malformed result",
+        "malformed_result",
+        "result malformed",
+        "result_malformed",
+        "result is malformed",
+        "result_is_malformed",
+        "malformed generation",
+        "malformed_generation",
+        "generation malformed",
+        "generation_malformed",
+        "generation is malformed",
+        "generation_is_malformed",
+        "response garbled",
+        "response_garbled",
+        "response is garbled",
+        "response_is_garbled",
+        "output garbled",
+        "output_garbled",
+        "output is garbled",
+        "output_is_garbled",
+        "completion garbled",
+        "completion_garbled",
+        "completion is garbled",
+        "completion_is_garbled",
+        "answer garbled",
+        "answer_garbled",
+        "answer is garbled",
+        "answer_is_garbled",
+        "garbled reply",
+        "garbled_reply",
+        "reply garbled",
+        "reply_garbled",
+        "reply is garbled",
+        "reply_is_garbled",
+        "text garbled",
+        "text_garbled",
+        "text is garbled",
+        "text_is_garbled",
+        "content garbled",
+        "content_garbled",
+        "content is garbled",
+        "content_is_garbled",
+        "garbled result",
+        "garbled_result",
+        "result garbled",
+        "result_garbled",
+        "result is garbled",
+        "result_is_garbled",
+        "garbled generation",
+        "garbled_generation",
+        "generation garbled",
+        "generation_garbled",
+        "generation is garbled",
+        "generation_is_garbled",
+        "response is corrupted",
+        "response_is_corrupted",
+        "output is corrupted",
+        "output_is_corrupted",
+        "completion corrupted",
+        "completion_corrupted",
+        "completion is corrupted",
+        "completion_is_corrupted",
+        "corrupted answer",
+        "corrupted_answer",
+        "answer corrupted",
+        "answer_corrupted",
+        "answer is corrupted",
+        "answer_is_corrupted",
+        "corrupted reply",
+        "corrupted_reply",
+        "reply corrupted",
+        "reply_corrupted",
+        "reply is corrupted",
+        "reply_is_corrupted",
+        "corrupted text",
+        "corrupted_text",
+        "text corrupted",
+        "text_corrupted",
+        "text is corrupted",
+        "text_is_corrupted",
+        "corrupted content",
+        "corrupted_content",
+        "content corrupted",
+        "content_corrupted",
+        "content is corrupted",
+        "content_is_corrupted",
+        "corrupted result",
+        "corrupted_result",
+        "result corrupted",
+        "result_corrupted",
+        "result is corrupted",
+        "result_is_corrupted",
+        "corrupted generation",
+        "corrupted_generation",
+        "generation corrupted",
+        "generation_corrupted",
+        "generation is corrupted",
+        "generation_is_corrupted",
+        "response is incomplete",
+        "response_is_incomplete",
+        "output incomplete",
+        "output_incomplete",
+        "output is incomplete",
+        "output_is_incomplete",
+        "completion incomplete",
+        "completion_incomplete",
+        "completion is incomplete",
+        "completion_is_incomplete",
+        "incomplete answer",
+        "incomplete_answer",
+        "answer incomplete",
+        "answer_incomplete",
+        "answer is incomplete",
+        "answer_is_incomplete",
+        "incomplete reply",
+        "incomplete_reply",
+        "reply incomplete",
+        "reply_incomplete",
+        "reply is incomplete",
+        "reply_is_incomplete",
+        "incomplete text",
+        "incomplete_text",
+        "text incomplete",
+        "text_incomplete",
+        "text is incomplete",
+        "text_is_incomplete",
+        "incomplete content",
+        "incomplete_content",
+        "content incomplete",
+        "content_incomplete",
+        "content is incomplete",
+        "content_is_incomplete",
+        "incomplete result",
+        "incomplete_result",
+        "result incomplete",
+        "result_incomplete",
+        "result is incomplete",
+        "result_is_incomplete",
+        "incomplete generation",
+        "incomplete_generation",
+        "generation incomplete",
+        "generation_incomplete",
+        "generation is incomplete",
+        "generation_is_incomplete",
+        "response unparseable",
+        "response_unparseable",
+        "response is unparseable",
+        "response_is_unparseable",
+        "unparseable output",
+        "unparseable_output",
+        "output unparseable",
+        "output_unparseable",
+        "output is unparseable",
+        "output_is_unparseable",
+        "unparseable completion",
+        "unparseable_completion",
+        "completion unparseable",
+        "completion_unparseable",
+        "completion is unparseable",
+        "completion_is_unparseable",
+        "unparseable answer",
+        "unparseable_answer",
+        "answer unparseable",
+        "answer_unparseable",
+        "answer is unparseable",
+        "answer_is_unparseable",
+        "unparseable reply",
+        "unparseable_reply",
+        "reply unparseable",
+        "reply_unparseable",
+        "reply is unparseable",
+        "reply_is_unparseable",
+        "unparseable text",
+        "unparseable_text",
+        "text unparseable",
+        "text_unparseable",
+        "text is unparseable",
+        "text_is_unparseable",
+        "unparseable content",
+        "unparseable_content",
+        "content unparseable",
+        "content_unparseable",
+        "content is unparseable",
+        "content_is_unparseable",
+        "unparseable result",
+        "unparseable_result",
+        "result unparseable",
+        "result_unparseable",
+        "result is unparseable",
+        "result_is_unparseable",
+        "unparseable generation",
+        "unparseable_generation",
+        "generation unparseable",
+        "generation_unparseable",
+        "generation is unparseable",
+        "generation_is_unparseable",
+        "invalid answer",
+        "invalid_answer",
+        "answer invalid",
+        "answer_invalid",
+        "answer is invalid",
+        "answer_is_invalid",
+        "invalid reply",
+        "invalid_reply",
+        "reply invalid",
+        "reply_invalid",
+        "reply is invalid",
+        "reply_is_invalid",
+        "invalid text",
+        "invalid_text",
+        "text invalid",
+        "text_invalid",
+        "text is invalid",
+        "text_is_invalid",
+        "invalid result",
+        "invalid_result",
+        "result invalid",
+        "result_invalid",
+        "result is invalid",
+        "result_is_invalid",
+        "invalid generation",
+        "invalid_generation",
+        "generation invalid",
+        "generation_invalid",
+        "generation is invalid",
+        "generation_is_invalid",
+        "completion invalid",
+        "completion_invalid",
+        "completion is invalid",
+        "completion_is_invalid",
+        "response is invalid",
+        "response_is_invalid",
+        "output is invalid",
+        "output_is_invalid",
+        "empty stream",
+        "empty_stream",
+        "stream empty",
+        "stream_empty",
+        "blank stream",
+        "blank_stream",
+        "stream blank",
+        "stream_blank",
+        "no text returned",
+        "no_text_returned",
+        "no content generated",
+        "no_content_generated",
+        "nothing generated",
+        "nothing_generated",
+        "nothing returned",
+        "nothing_returned",
+        "output interrupted",
+        "output_interrupted",
         "invalid_output",
+        // Wave 142 batch A: the underscored empty-
+        // output code beside empty output (its
+        // hyphen/dotted slug now normalizes to it).
+        "empty_output",
     ];
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     if TIMEOUT.iter().any(|needle| lower.contains(needle)) {
         Some(504)
     } else if TRANSIENT.iter().any(|needle| lower.contains(needle)) {
@@ -15689,9 +16525,94 @@ pub fn is_auth_wording(text: &str) -> bool {
         "login_invalid",
         "password_is_incorrect",
         "password_is_wrong",
+        // Wave 142 batch A: the key/token-missing/
+        // required/unknown/not-found/wrong, api-key-
+        // unknown, credentials-wrong/unknown/
+        // unrecognized, login-incorrect/wrong/
+        // rejected/missing/unknown, password-wrong/
+        // rejected/unknown, username-invalid/
+        // incorrect/wrong/rejected/unknown, sign-in-
+        // invalid, and bearer-token forms beside
+        // missing token / wrong password / login
+        // invalid stated no verdict (400 terminal,
+        // in-stream generic 502), so no key rotated.
+        "key missing",
+        "key_missing",
+        "key required",
+        "key_required",
+        "key unknown",
+        "key_unknown",
+        "key not found",
+        "key_not_found",
+        "key wrong",
+        "key_wrong",
+        "token wrong",
+        "token_wrong",
+        "token required",
+        "token_required",
+        "token unknown",
+        "token_unknown",
+        "token not found",
+        "token_not_found",
+        "token unrecognized",
+        "token_unrecognized",
+        "token unrecognised",
+        "token_unrecognised",
+        "api key unknown",
+        "api_key_unknown",
+        "credentials wrong",
+        "credentials_wrong",
+        "credentials unknown",
+        "credentials_unknown",
+        "credentials unrecognized",
+        "credentials_unrecognized",
+        "credentials unrecognised",
+        "credentials_unrecognised",
+        "login incorrect",
+        "login_incorrect",
+        "login wrong",
+        "login_wrong",
+        "login rejected",
+        "login_rejected",
+        "login missing",
+        "login_missing",
+        "login unknown",
+        "login_unknown",
+        "password wrong",
+        "password_wrong",
+        "password rejected",
+        "password_rejected",
+        "password unknown",
+        "password_unknown",
+        "username invalid",
+        "username_invalid",
+        "username incorrect",
+        "username_incorrect",
+        "username wrong",
+        "username_wrong",
+        "username rejected",
+        "username_rejected",
+        "username unknown",
+        "username_unknown",
+        "sign-in invalid",
+        "sign_in_invalid",
+        "invalid username",
+        "invalid_username",
+        "incorrect username",
+        "incorrect_username",
+        "bearer token wrong",
+        "bearer_token_wrong",
+        "bearer token required",
+        "bearer_token_required",
+        "bearer token unknown",
+        "bearer_token_unknown",
+        "bearer token unrecognized",
+        "bearer_token_unrecognized",
+        "bearer token not found",
+        "bearer_token_not_found",
         "invalid_auth",
     ];
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
 
@@ -16628,9 +17549,44 @@ pub fn is_permission_wording(text: &str) -> bool {
         "access_is_denied",
         "not_available_to_your_organisation",
         "country_is_not_supported",
+        // Wave 142 batch A: the permission-
+        // insufficient, privileges/administrator/
+        // owner-access-required, feature-restricted,
+        // not-available-in-your-location, unavailable-
+        // in-your-area/location, agreement-not-
+        // accepted, consent-not-given, and entitlement-
+        // is-missing permission forms beside missing
+        // permission / not available in your region /
+        // terms not accepted stated no verdict (400
+        // terminal, in-stream generic 502).
+        "permission insufficient",
+        "permission_insufficient",
+        "privileges required",
+        "privileges_required",
+        "administrator required",
+        "administrator_required",
+        "owner access required",
+        "owner_access_required",
+        "feature restricted",
+        "feature_restricted",
+        "not available in your location",
+        "not_available_in_your_location",
+        "unavailable in your area",
+        "unavailable_in_your_area",
+        "unavailable in your location",
+        "unavailable_in_your_location",
+        "agreement not accepted",
+        "agreement_not_accepted",
+        "consent not given",
+        "consent_not_given",
+        "entitlement is missing",
+        "entitlement_is_missing",
         "terms_not_agreed",
+        // Wave 142 batch A: the underscored missing-
+        // permission code beside missing permission.
+        "missing_permission",
     ];
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
 
@@ -16673,7 +17629,8 @@ pub fn is_auth_verdict_on_pacing_envelope(text: &str) -> bool {
 /// with the model name between `model` and the gone wording
 /// (wave 33 audit L1).
 pub fn is_invalid_model_wording(text: &str) -> bool {
-    let lower = &text.to_ascii_lowercase();
+    let lower_owned = with_normalized_code_segments(&text.to_ascii_lowercase());
+    let lower = &lower_owned;
     const PHRASES: &[&str] = &[
         "invalid model or alias",
         "invalid model:",
@@ -17083,6 +18040,62 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "model_is_not_recognized",
         "model_is_not_recognised",
         "deployment_not_recognized",
+        // Wave 142 batch A: the deployment-deleted/
+        // discontinued/unknown/no-longer-available/
+        // supported/not-deployed/gone, endpoint-
+        // retired/removed/deleted/discontinued/no-
+        // longer-exists/available/supported, model-
+        // gone/unrecognized, and model-version-
+        // removed/deleted/discontinued/no-longer-
+        // exists/available dead-model forms beside
+        // deployment retired / endpoint not found /
+        // unrecognized model stated no candidate
+        // verdict (in-stream generic 502). Spaced
+        // model deprecated stays unjudged.
+        "deployment deleted",
+        "deployment_deleted",
+        "deployment discontinued",
+        "deployment_discontinued",
+        "deployment unknown",
+        "deployment_unknown",
+        "deployment no longer available",
+        "deployment_no_longer_available",
+        "deployment no longer supported",
+        "deployment_no_longer_supported",
+        "deployment not deployed",
+        "deployment_not_deployed",
+        "deployment gone",
+        "deployment_gone",
+        "endpoint retired",
+        "endpoint_retired",
+        "endpoint removed",
+        "endpoint_removed",
+        "endpoint deleted",
+        "endpoint_deleted",
+        "endpoint discontinued",
+        "endpoint_discontinued",
+        "endpoint no longer exists",
+        "endpoint_no_longer_exists",
+        "endpoint no longer available",
+        "endpoint_no_longer_available",
+        "endpoint no longer supported",
+        "endpoint_no_longer_supported",
+        "model gone",
+        "model_gone",
+        "model unrecognized",
+        "model_unrecognized",
+        "model unrecognised",
+        "model_unrecognised",
+        "model version removed",
+        "model_version_removed",
+        "model version deleted",
+        "model_version_deleted",
+        "model version discontinued",
+        "model_version_discontinued",
+        "model version no longer exists",
+        "model_version_no_longer_exists",
+        "model version no longer available",
+        "model_version_no_longer_available",
         "no_deployment",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
@@ -17845,7 +18858,7 @@ pub fn is_quota_account_billing_wording(text: &str) -> bool {
 /// floor. The operator cooldown ceiling still caps the
 /// mark wherever it is applied.
 pub fn key_cooldown_floor(text: &str) -> Duration {
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     // Only the account-blocked needles carry the account
     // cooldown in the classifier; billing/payment shapes
     // outside that list take the quota floor there, and
@@ -19822,9 +20835,202 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "account_has_been_banned",
         "subscription_has_been_cancelled",
         "subscription_has_been_canceled",
+        // Wave 142 batch A: the wave-142 account
+        // states state the clear-account sibling-skip
+        // verdict their twins do, including the
+        // organisation-blocked/banned, project-banned,
+        // billing-blocked, and user-blocked/banned/
+        // disabled/deactivated states and the
+        // workspace/project/organization-blocked/
+        // banned/deactivated codes that already booked
+        // 402 with clear=false, so siblings re-burned
+        // the account. Insufficient credit(s) stays
+        // ambiguous and is not clear-account.
+        "account is paused",
+        "account_is_paused",
+        "workspace is terminated",
+        "workspace_is_terminated",
+        "tenant is locked",
+        "tenant_is_locked",
+        "tenant is blocked",
+        "tenant_is_blocked",
+        "tenant is deactivated",
+        "tenant_is_deactivated",
+        "tenant is terminated",
+        "tenant_is_terminated",
+        "project is locked",
+        "project_is_locked",
+        "project is blocked",
+        "project_is_blocked",
+        "project is terminated",
+        "project_is_terminated",
+        "organization is locked",
+        "organization_is_locked",
+        "organisation is locked",
+        "organisation_is_locked",
+        "organisation is blocked",
+        "organisation_is_blocked",
+        "organisation is deactivated",
+        "organisation_is_deactivated",
+        "organisation is terminated",
+        "organisation_is_terminated",
+        "team is locked",
+        "team_is_locked",
+        "team is blocked",
+        "team_is_blocked",
+        "team is deactivated",
+        "team_is_deactivated",
+        "team is terminated",
+        "team_is_terminated",
+        "subscription is blocked",
+        "subscription_is_blocked",
+        "subscription is deactivated",
+        "subscription_is_deactivated",
+        "subscription is terminated",
+        "subscription_is_terminated",
+        "subscription is paused",
+        "subscription_is_paused",
+        "plan is blocked",
+        "plan_is_blocked",
+        "plan is suspended",
+        "plan_is_suspended",
+        "plan is disabled",
+        "plan_is_disabled",
+        "plan is deactivated",
+        "plan_is_deactivated",
+        "plan is terminated",
+        "plan_is_terminated",
+        "plan is paused",
+        "plan_is_paused",
+        "plan is canceled",
+        "plan_is_canceled",
+        "membership is suspended",
+        "membership_is_suspended",
+        "membership is lapsed",
+        "membership_is_lapsed",
+        "membership is cancelled",
+        "membership_is_cancelled",
+        "membership is canceled",
+        "membership_is_canceled",
+        "membership is ended",
+        "membership_is_ended",
+        "subscription disabled",
+        "subscription closed",
+        "subscription_closed",
+        "subscription frozen",
+        "subscription_frozen",
+        "plan terminated",
+        "plan_terminated",
+        "plan paused",
+        "plan_paused",
+        "membership terminated",
+        "membership_terminated",
+        "membership_canceled",
+        "trial terminated",
+        "trial_terminated",
+        "trial cancelled",
+        "trial_cancelled",
+        "trial canceled",
+        "trial_canceled",
+        "billing frozen",
+        "billing_frozen",
+        "billing paused",
+        "billing_paused",
+        "workspace frozen",
+        "workspace_frozen",
+        "workspace paused",
+        "workspace_paused",
+        "tenant frozen",
+        "tenant_frozen",
+        "tenant paused",
+        "tenant_paused",
+        "project frozen",
+        "project_frozen",
+        "project paused",
+        "project_paused",
+        "organization frozen",
+        "organization_frozen",
+        "organization paused",
+        "organization_paused",
+        "organisation frozen",
+        "organisation_frozen",
+        "organisation paused",
+        "organisation_paused",
+        "team frozen",
+        "team_frozen",
+        "team paused",
+        "team_paused",
+        "account cancelled",
+        "account_cancelled",
+        "account canceled",
+        "account_canceled",
+        "account overdue",
+        "account_overdue",
+        "account unpaid",
+        "account_unpaid",
+        "subscription overdue",
+        "subscription_overdue",
+        "subscription unpaid",
+        "subscription_unpaid",
+        "card invalid",
+        "card_invalid",
+        "card rejected",
+        "card_rejected",
+        "transaction failed",
+        "transaction_failed",
+        "renewal declined",
+        "renewal_declined",
+        "auto-renew failed",
+        "auto_renew_failed",
+        "autorenew failed",
+        "autorenew_failed",
+        "invoice failed",
+        "invoice_failed",
+        "balance negative",
+        "balance_negative",
+        "premium account required",
+        "premium_account_required",
+        "pro account required",
+        "pro_account_required",
+        "billing method expired",
+        "billing_method_expired",
+        "billing method declined",
+        "billing_method_declined",
+        "payment method rejected",
+        "payment_method_rejected",
+        "amount overdue",
+        "amount_overdue",
+        "trial period over",
+        "trial_period_over",
+        "trial over",
+        "trial_over",
+        "organisation blocked",
+        "organisation_blocked",
+        "organisation banned",
+        "organisation_banned",
+        "organisation is banned",
+        "organisation_is_banned",
+        "project banned",
+        "project_banned",
+        "workspace_blocked",
+        "workspace_banned",
+        "workspace_disabled",
+        "workspace_deactivated",
+        "project_blocked",
+        "project_deactivated",
+        "organization_blocked",
+        "organization_banned",
+        "organization_deactivated",
+        "billing blocked",
+        "billing_blocked",
+        "user blocked",
+        "user_blocked",
+        "user_banned",
+        "user_disabled",
+        "user_deactivated",
         "allowance has been depleted",
     ];
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
 }
 
@@ -20242,7 +21448,7 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         "channellimitexceeded",
         "maxconcurrencyexceeded",
     ];
-    let lower = text.to_ascii_lowercase();
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     // Wave 114 batch A: every account-blocked /
     // quota needle is this verdict by definition;
     // judging the mirrored lists directly ends the
@@ -20585,7 +21791,45 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                         }
                     }
                 }
+                // Wave 142 batch A: a typed field stated
+                // as an object (`code: {value: ...}`,
+                // `status: {code: ...}`) states the same
+                // verdict as its string twin; read whole
+                // it was dropped and the detail stopped
+                // terminal.
+                Some(serde_json::Value::Object(map)) => {
+                    for sub in ["value", "name", "code", "type"] {
+                        if let Some(token) = map
+                            .get(sub)
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(bounded_token)
+                        {
+                            if token.parse::<u16>().ok() != Some(status)
+                                && !tokens.iter().any(|t| t.eq_ignore_ascii_case(&token))
+                            {
+                                tokens.push(token);
+                            }
+                        }
+                    }
+                }
                 _ => {}
+            }
+        }
+        // Wave 142 batch A: a codes array
+        // (`codes: [...]`, `error_codes`,
+        // `reason_codes`) states its typed verdicts
+        // as the reasons array already does.
+        for field in ["codes", "error_codes", "reason_codes"] {
+            if let Some(entries) = value.get(field).and_then(serde_json::Value::as_array) {
+                for entry in entries {
+                    if let Some(token) = entry.as_str().and_then(bounded_token) {
+                        if token.parse::<u16>().ok() != Some(status)
+                            && !tokens.iter().any(|t| t.eq_ignore_ascii_case(&token))
+                        {
+                            tokens.push(token);
+                        }
+                    }
+                }
             }
         }
         let detail_objects: Vec<&serde_json::Value> = match value.get("details") {
@@ -20910,6 +22154,14 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "gatewayResponse",
             "response_body",
             "responseBody",
+            // Wave 142 batch A: the extra/context/
+            // attributes containers beside metadata/
+            // extensions state the typed verdict in
+            // their entries; stated only there it read
+            // generic pre-stream.
+            "extra",
+            "context",
+            "attributes",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => {
@@ -21398,6 +22650,14 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "gatewayResponse",
             "response_body",
             "responseBody",
+            // Wave 142 batch A: the extra/context/
+            // attributes containers beside metadata/
+            // extensions state the typed verdict in
+            // their entries; stated only there it read
+            // generic pre-stream.
+            "extra",
+            "context",
+            "attributes",
         ] {
             match value.get(field) {
                 Some(serde_json::Value::String(text))
@@ -33154,5 +34414,349 @@ mod in_stream_error_status_tests {
         for prose in ["certificate key is invalid", "tls key is invalid"] {
             assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
         }
+    }
+    #[test]
+    fn account_is_paused_and_friends_wave142() {
+        // Wave 142 batch A: the is-form/frozen/paused/
+        // terminated/cancelled account states, usage/
+        // limit-exhausted quota forms, engines/
+        // saturated overload forms, blank/malformed/
+        // garbled output-noun transient sentences,
+        // key/token/username auth forms, permission-
+        // insufficient/location permission forms, and
+        // deployment/endpoint dead-model and context-
+        // full overflow forms beside their twins
+        // stated no verdict, so a 400 envelope stopped
+        // terminal, no key rotated or cooled, and
+        // siblings re-burned the account (in-stream
+        // generic 502). Hyphen/dotted typed codes
+        // booked in-stream (vocabulary normalization)
+        // but stopped terminal pre-stream and stated
+        // no clear-account sibling-skip. The extra/
+        // context/attributes containers and code-
+        // object/codes-array typed forms read generic
+        // on both surfaces. Moderation-blocked
+        // content forms stated no content verdict.
+        // Each shape proven failing pre-fix by
+        // differential probe (~3,300 forms).
+        for (message, want) in [
+            ("account is paused", 402),
+            ("tenant is locked", 402),
+            ("organisation is blocked", 402),
+            ("team is terminated", 402),
+            ("subscription is paused", 402),
+            ("plan is suspended", 402),
+            ("membership is cancelled", 402),
+            ("subscription disabled", 402),
+            ("subscription frozen", 402),
+            ("plan terminated", 402),
+            ("membership terminated", 402),
+            ("trial cancelled", 402),
+            ("billing frozen", 402),
+            ("workspace paused", 402),
+            ("team frozen", 402),
+            ("account cancelled", 402),
+            ("account overdue", 402),
+            ("subscription unpaid", 402),
+            ("card invalid", 402),
+            ("transaction failed", 402),
+            ("renewal declined", 402),
+            ("auto-renew failed", 402),
+            ("invoice failed", 402),
+            ("balance negative", 402),
+            ("premium account required", 402),
+            ("billing method expired", 402),
+            ("payment method rejected", 402),
+            ("amount overdue", 402),
+            ("trial over", 402),
+            ("usage exhausted", 429),
+            ("usage used up", 429),
+            ("limit exhausted", 429),
+            ("limit depleted", 429),
+            ("monthly limit exhausted", 429),
+            ("weekly limit depleted", 429),
+            ("quota spent", 429),
+            ("usage drained", 429),
+            ("limit spent", 429),
+            ("requests exhausted", 429),
+            ("concurrency cap reached", 429),
+            ("inflight limit reached", 429),
+            ("maximum concurrency reached", 429),
+            ("engines unavailable", 529),
+            ("engines full", 529),
+            ("gpus overloaded", 529),
+            ("cluster unavailable", 529),
+            ("fleet full", 529),
+            ("infrastructure busy", 529),
+            ("compute overloaded", 529),
+            ("capacity overloaded", 529),
+            ("slots busy", 529),
+            ("models busy", 529),
+            ("servers saturated", 529),
+            ("slots saturated", 529),
+            ("no host available", 529),
+            ("no worker available", 529),
+            ("at full load", 529),
+            ("blank content", 502),
+            ("content blank", 502),
+            ("result is blank", 502),
+            ("answer blank", 502),
+            ("text is empty", 502),
+            ("generation is empty", 502),
+            ("malformed answer", 502),
+            ("answer malformed", 502),
+            ("garbled result", 502),
+            ("corrupted generation", 502),
+            ("incomplete reply", 502),
+            ("unparseable output", 502),
+            ("invalid answer", 502),
+            ("result invalid", 502),
+            ("empty stream", 502),
+            ("stream blank", 502),
+            ("no text returned", 502),
+            ("nothing generated", 502),
+            ("output interrupted", 502),
+            ("key missing", 401),
+            ("key required", 401),
+            ("token unknown", 401),
+            ("api key unknown", 401),
+            ("credentials wrong", 401),
+            ("login rejected", 401),
+            ("password wrong", 401),
+            ("username invalid", 401),
+            ("sign-in invalid", 401),
+            ("invalid username", 401),
+            ("permission insufficient", 403),
+            ("privileges required", 403),
+            ("administrator required", 403),
+            ("feature restricted", 403),
+            ("not available in your location", 403),
+            ("unavailable in your area", 403),
+            ("agreement not accepted", 403),
+            ("consent not given", 403),
+            ("entitlement is missing", 403),
+            ("model not available in your location", 403),
+            ("deployment deleted", 400),
+            ("deployment discontinued", 400),
+            ("deployment no longer available", 400),
+            ("endpoint retired", 400),
+            ("endpoint removed", 400),
+            ("endpoint no longer exists", 400),
+            ("model gone", 400),
+            ("model unrecognized", 400),
+            ("model version removed", 400),
+            ("context full", 400),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {message} detail {detail}"
+            );
+        }
+        for (code, want) in [
+            ("account_is_paused", 402),
+            ("subscription_frozen", 402),
+            ("card_invalid", 402),
+            ("usage_exhausted", 429),
+            ("limit_depleted", 429),
+            ("engines_unavailable", 529),
+            ("servers_saturated", 529),
+            ("blank_content", 502),
+            ("malformed_answer", 502),
+            ("key_missing", 401),
+            ("permission_insufficient", 403),
+            ("deployment_deleted", 400),
+            ("endpoint_retired", 400),
+            ("context_full", 400),
+            ("workspace-locked", 402),
+            ("workspace.locked", 402),
+            ("quota-consumed", 429),
+            ("quota.consumed", 429),
+            ("servers-unavailable", 529),
+            ("blank-response", 502),
+            ("empty-output", 502),
+            ("wrong-password", 401),
+            ("not-available-to-your-account", 403),
+            ("missing-permission", 403),
+            ("context-window-is-full", 400),
+            ("account-suspended", 402),
+            ("insufficient-quota", 429),
+        ] {
+            let body = json!({"error": {"message": "request failed", "code": code}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream code {code}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream code {code} detail {detail}"
+            );
+        }
+        for message in [
+            "account is paused",
+            "organisation blocked",
+            "organisation banned",
+            "project banned",
+            "billing blocked",
+            "user banned",
+            "subscription frozen",
+            "card invalid",
+            "request failed (code: workspace_blocked)",
+            "request failed (code: workspace-banned)",
+            "request failed (code: organisation.deactivated)",
+            "request failed (code: account-suspended)",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        assert!(!super::is_clear_account_wording("insufficient credits"));
+        assert!(!super::is_clear_account_wording(
+            "request failed (code: insufficient-credits)"
+        ));
+        // Containers and typed-code shapes.
+        for body in [
+            json!({"error": {"message": "request failed", "extra": {"code": "workspace_locked"}}}),
+            json!({"error": {"message": "request failed", "context": {"code": "workspace_locked"}}}),
+            json!({"error": {"message": "request failed", "attributes": {"code": "workspace_locked"}}}),
+            json!({"error": {"message": "request failed", "code": {"value": "workspace_locked"}}}),
+            json!({"error": {"message": "request failed", "status": {"code": "workspace_locked"}}}),
+            json!({"error": {"message": "request failed", "codes": ["workspace_locked"]}}),
+            json!({"error": {"message": "request failed", "error_codes": ["workspace_locked"]}}),
+            json!({"error": {"message": "request failed", "reason_codes": ["workspace_locked"]}}),
+        ] {
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                402,
+                "in-stream {body}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                402,
+                "pre-stream {body} detail {detail}"
+            );
+            assert!(super::is_clear_account_wording(&detail), "clear {detail}");
+        }
+        // Content-filter forms fail over cooling
+        // nothing; a second fault beside them keeps
+        // its own verdict.
+        for message in [
+            "moderation blocked",
+            "content not allowed",
+            "safety refusal",
+            "content refused",
+        ] {
+            assert!(
+                super::is_content_filter_only_wording(message),
+                "content {message}"
+            );
+        }
+        assert!(!super::is_content_filter_only_wording(
+            "moderation blocked; invalid api key"
+        ));
+        for wait in [
+            "delay for 30 seconds",
+            "delayed for 30 seconds",
+            "postponed for 30 seconds",
+            "deferred for 30 seconds",
+            "freeze for 30 seconds",
+            "frozen for 30 seconds",
+            "penalty for 30 seconds",
+            "suspension for 30 seconds",
+            "waiting for 30 seconds",
+            "cooling off for 30 seconds",
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(wait),
+                Some(std::time::Duration::from_secs(30)),
+                "{wait}"
+            );
+        }
+        const NOW: u64 = 1_800_000_000;
+        for field in [
+            "refill_in",
+            "unblock_in",
+            "suspension_seconds",
+            "blocked_for",
+            "locked_for",
+            "paused_for",
+            "cooldown_time",
+            "throttle_time",
+            "delay_time",
+            "backoff_time",
+        ] {
+            let body = json!({"error": {"message": "rate limit exceeded", field: 3600}});
+            assert_eq!(
+                super::body_stated_wait_at(&body, NOW),
+                Some(std::time::Duration::from_secs(3600)),
+                "{field}"
+            );
+        }
+        for field in [
+            "frozen_until",
+            "refill_time",
+            "locked_until_at",
+            "banned_until_at",
+            "frozen_until_at",
+            "hold_until_at",
+            "cooldown_until_at",
+            "throttle_until_at",
+            "reset_until",
+            "refills_at",
+        ] {
+            for value in [json!(NOW + 3600), json!("2027-01-15T09:00:00Z")] {
+                let body = json!({"error": {"message": "rate limit exceeded", field: value}});
+                assert_eq!(
+                    super::body_stated_wait_at(&body, NOW),
+                    Some(std::time::Duration::from_secs(3600)),
+                    "{field} {value}"
+                );
+            }
+        }
+        // Negative controls stay client/unjudged.
+        assert_eq!(
+            super::pre_stream_effective_status(400, "invalid model parameter"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "request overloaded with parameters"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "quota parameter must be positive"),
+            400
+        );
+        assert!(!super::is_invalid_model_wording("model deprecated"));
+    }
+
+    #[test]
+    fn scrub_server_key_label_wave142() {
+        // Wave 142 batch A: the server-key label
+        // beside client key / service key leaked
+        // whole, in colon, is, equals, and quoted
+        // forms alike.
+        let tail = "q8mNvK2xR7tYwZ4p";
+        for input in [
+            format!("error server key: {tail} end"),
+            format!("error server key is {tail} end"),
+            format!("error server key={tail} end"),
+            format!("error \"server key\": \"{tail}\" end"),
+        ] {
+            let scrubbed = scrub_upstream_error_message(&input);
+            assert!(!scrubbed.contains(tail), "{input} -> {scrubbed}");
+        }
+        assert_eq!(
+            scrub_upstream_error_message("server key is invalid"),
+            "server key is invalid"
+        );
     }
 }

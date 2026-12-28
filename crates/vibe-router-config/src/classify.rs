@@ -55,8 +55,8 @@ use vibe_router_core::{
     floor_fallback_cooldown, is_auth_wording, is_content_filter_only_wording,
     is_context_overflow_only_wording, is_context_overflow_wording, is_dead_model_only_wording,
     is_invalid_model_wording, is_overloaded_wording, is_permission_wording, is_rate_limit_wording,
-    parse_stated_wait, transient_upstream_status, CooldownScope, ErrorClassifier, Fallback,
-    Outcome, RetryHint,
+    parse_stated_wait, transient_upstream_status, with_normalized_code_segments, CooldownScope,
+    ErrorClassifier, Fallback, Outcome, RetryHint,
 };
 
 use crate::schema::{
@@ -1280,6 +1280,14 @@ fn scope_for(status: u16, lower: &str) -> CooldownScope {
 impl ErrorClassifier for ConfigClassifier {
     fn classify(&self, status: u16, body_text: &str, prev_level: u32) -> Outcome {
         let lower = body_text.to_ascii_lowercase();
+        // Wave 142 batch A: a hyphen/dotted typed code
+        // (`(code: workspace-locked)`) states the
+        // underscored verdict the in-stream reader
+        // books; judged whole it matched no account/
+        // quota needle here and stopped terminal or
+        // cooled one model. Operator text rules still
+        // match the original spelling beside it.
+        let judged = with_normalized_code_segments(&lower);
 
         // Candidate-scoped-only verdict (wave 110 batch
         // A): a dead model or context overflow stated
@@ -1296,9 +1304,10 @@ impl ErrorClassifier for ConfigClassifier {
         // A 404/410 envelope already books the
         // dead-candidate verdict, overflow wording
         // included (settled wave 43 semantics).
-        let dead_model = !matches!(status, 404 | 410) && is_dead_model_only_wording(&lower);
-        let overflow =
-            !dead_model && !matches!(status, 404 | 410) && is_context_overflow_only_wording(&lower);
+        let dead_model = !matches!(status, 404 | 410) && is_dead_model_only_wording(&judged);
+        let overflow = !dead_model
+            && !matches!(status, 404 | 410)
+            && is_context_overflow_only_wording(&judged);
         if dead_model || overflow {
             let text_plausible = matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500;
             let operator_rule_matches = self.rules.iter().any(|rule| {
@@ -1307,7 +1316,8 @@ impl ErrorClassifier for ConfigClassifier {
                         ErrorRuleMatch::Text(needle) => {
                             text_plausible
                                 && !lower.is_empty()
-                                && lower.contains(&needle.to_ascii_lowercase())
+                                && (lower.contains(&needle.to_ascii_lowercase())
+                                    || judged.contains(&needle.to_ascii_lowercase()))
                         }
                         ErrorRuleMatch::Status(s) => *s == status,
                     }
@@ -1333,8 +1343,11 @@ impl ErrorClassifier for ConfigClassifier {
         if text_plausible {
             for rule in &self.rules {
                 if let ErrorRuleMatch::Text(needle) = &rule.match_ {
-                    if !lower.is_empty() && lower.contains(&needle.to_ascii_lowercase()) {
-                        return self.verdict(rule, status, prev_level, &lower);
+                    if !lower.is_empty()
+                        && (lower.contains(&needle.to_ascii_lowercase())
+                            || judged.contains(&needle.to_ascii_lowercase()))
+                    {
+                        return self.verdict(rule, status, prev_level, &judged);
                     }
                 }
             }
@@ -1342,11 +1355,11 @@ impl ErrorClassifier for ConfigClassifier {
         for rule in &self.rules {
             if let ErrorRuleMatch::Status(s) = &rule.match_ {
                 if *s == status {
-                    return self.verdict(rule, status, prev_level, &lower);
+                    return self.verdict(rule, status, prev_level, &judged);
                 }
             }
         }
-        self.builtin(status, &lower, prev_level)
+        self.builtin(status, &judged, prev_level)
     }
 
     fn classify_with_retry_after(
@@ -4749,6 +4762,73 @@ mod tests {
         ));
         assert!(matches!(
             c.classify(400, "request overloaded with parameters", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
+    #[test]
+    fn account_is_paused_and_friends_wave142() {
+        // Wave 142 batch A: the account-is-paused,
+        // subscription-frozen, card-invalid, usage-
+        // exhausted, engines-unavailable, blank-
+        // content, key-missing, permission-
+        // insufficient, deployment-deleted, and
+        // context-full forms stopped terminal on a
+        // 400 envelope in the classifier too, and
+        // hyphen/dotted typed codes matched no
+        // account/quota needle there, where the
+        // in-stream twin books the verdict; they
+        // book their candidate/provider verdicts as
+        // their twins do.
+        let c = classifier(default_error_rules());
+        for body in [
+            "account is paused",
+            "subscription frozen",
+            "card invalid",
+            "organisation is blocked",
+            "request failed (code: workspace-locked)",
+            "request failed (code: account.suspended)",
+            "request failed (code: workspace_blocked)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "usage exhausted",
+            "engines unavailable",
+            "blank content",
+            "key missing",
+            "permission insufficient",
+            "deployment deleted",
+            "context full",
+            "request failed (code: quota-consumed)",
+            "request failed (code: servers-unavailable)",
+            "request failed (code: missing-permission)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+        assert!(matches!(
+            c.classify(400, "quota parameter must be positive", 0),
             Outcome::ClientError { .. }
         ));
     }
