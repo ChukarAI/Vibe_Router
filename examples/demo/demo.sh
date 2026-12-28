@@ -303,7 +303,14 @@ assert_ctype() { # $1 = expected media type, headers in $HDRS
 # timeout, a non-canonical guardrails kind count,
 # and invented cache / affinity / combo-strategy /
 # caveman / guardrails / healed / normalized
-# labels completed the demo beside them.
+# labels completed the demo beside them. Wave 138
+# batch C: the next generic layer (reporting /
+# browser / CDN grants, forwarding echoes), header
+# figures past the bounds of a demo request, and
+# the guardrails/cache relations proof.sh judges
+# (kinds summing to matches, action relations, a
+# HIT stating cache identity and zero figures)
+# completed the demo beside them.
 assert_headers_clean() { # $1 = plain|dashboard|chat|messages|stream
     python3 - "$HDRS" "$1" <<'PYEOF' || fail "stated headers are not the router's own ($1 beat)"
 import calendar, re, sys, time
@@ -375,7 +382,24 @@ for name in ("www-authenticate", "allow",
              "cross-origin-opener-policy",
              "cross-origin-embedder-policy",
              "cross-origin-resource-policy",
-             "x-robots-tag"):
+             "x-robots-tag", "server-timing", "nel",
+             "report-to", "reporting-endpoints",
+             "origin-agent-cluster",
+             "x-xss-protection",
+             "x-permitted-cross-domain-policies",
+             "x-download-options",
+             "x-dns-prefetch-control", "expect-ct",
+             "feature-policy", "public-key-pins",
+             "content-language", "content-location",
+             "accept-patch", "early-data", "priority",
+             "speculation-rules", "document-policy",
+             "service-worker-allowed",
+             "x-ua-compatible", "p3p", "x-cache",
+             "cf-cache-status", "x-amz-cf-id",
+             "x-forwarded-for", "x-forwarded-host",
+             "x-forwarded-proto", "forwarded",
+             "x-real-ip", "sec-fetch-site",
+             "upgrade-insecure-requests", "dnt"):
     assert stated(name) is None, name
 csp = stated("content-security-policy")
 if surface == "dashboard":
@@ -485,6 +509,50 @@ for name in ("x-vibe-router-cache", "x-vibe-router-latency-ms",
         assert stated("x-vibe-router-cache") is not None
         assert stated("x-vibe-router-latency-ms") is not None
         assert provider is not None
+for name, bound in (
+        ("x-vibe-router-failovers", 100000),
+        ("x-vr-failovers", 100000),
+        ("x-vibe-router-cost-micros", 1000000000000),
+        ("x-vr-cost-micros", 1000000000000),
+        ("x-vibe-guardrails-matches", 1000000),
+        ("x-vr-guardrails-matches", 1000000),
+        ("x-vibe-router-rtk-saved-bytes", 1048576),
+        ("x-vr-rtk-saved-bytes", 1048576)):
+    value = stated(name)
+    assert value is None or int(value) <= bound, name
+# Guardrails relations (proof.sh twin): kinds sum
+# to matches, and the action agrees with them.
+for kinds_name, matches_name, action_name in (
+        ("x-vibe-guardrails-kinds",
+         "x-vibe-guardrails-matches",
+         "x-vibe-guardrails-action"),
+        ("x-vr-guardrails-kinds",
+         "x-vr-guardrails-matches",
+         "x-vr-guardrails-action")):
+    kinds_value = stated(kinds_name)
+    kinds = {}
+    if kinds_value not in (None, "none"):
+        for part in kinds_value.split(","):
+            kind, eq, count = part.partition("=")
+            assert int(count) <= 1000000, part
+            kinds[kind] = int(count)
+    matches = stated(matches_name)
+    action = stated(action_name)
+    if kinds_value is not None and matches is not None:
+        assert sum(n for k, n in kinds.items()
+                   if k != "unscannable_text") \
+            == int(matches), kinds_value
+    if action == "none":
+        assert matches is None or int(matches) == 0
+        assert not kinds, kinds_value
+    if matches is not None and int(matches) > 0:
+        assert action != "none" and kinds, kinds_value
+    if action == "redact":
+        assert matches is None or int(matches) > 0
+        assert kinds, kinds_value
+    if action == "warn" and matches is not None \
+            and int(matches) == 0:
+        assert "unscannable_text" in kinds, kinds_value
 dropped = stated("x-vibe-dropped-fields")
 if dropped is not None:
     names = dropped.split(",")
@@ -527,7 +595,8 @@ assert reset is None or limit is not None
 for value in (limit, remaining):
     assert value is None or canonical_int(value), value
 if limit is not None:
-    assert int(limit) >= 1 and int(remaining) <= int(limit)
+    assert 1 <= int(limit) <= 1000000000 \
+        and int(remaining) <= int(limit)
 if reset is not None:
     if anthropic:
         match = re.fullmatch(
@@ -555,6 +624,21 @@ if stated("x-vibe-router-affinity") is not None:
 healed = stated("x-vibe-response-healed")
 assert healed is None or (
     cache != "HIT" and surface != "stream"), healed
+# A HIT routed nothing (proof.sh twin): cache
+# identity, zero cost/failovers/latency.
+if cache == "HIT":
+    assert provider in (None, "cache"), provider
+    assert served in (None, "cache"), served
+    for name in ("x-vibe-router-cost-micros",
+                 "x-vr-cost-micros",
+                 "x-vibe-router-failovers",
+                 "x-vr-failovers",
+                 "x-vibe-router-latency-ms",
+                 "x-vr-latency-ms"):
+        value = stated(name)
+        assert value is None or int(value) == 0, name
+if cache == "MISS":
+    assert provider != "cache" and served != "cache"
 PYEOF
 }
 
@@ -851,6 +935,65 @@ assert all(m.get("created") is None
            or m["created"] <= _time.time() + 604800
            for m in resp["data"]), resp
 for m in resp["data"]:
+    # Wave 138 batch C: stated catalog figures past
+    # every bound (p50 past a day, context past a
+    # billion, sample/price/grant counts past any
+    # measured catalog, policy as_of in year 2999,
+    # retention past a century) completed the demo
+    # beside the demo ids (proof.sh twin).
+    for key, bound in (
+            ("latency_p50_ms", 86400000),
+            ("ttft_p50_ms", 86400000),
+            ("throughput_p50_tps_milli", 10000000000),
+            ("context_length", 1000000000),
+            ("max_output", 1000000000),
+            ("samples", 1000000000000),
+            ("success_samples", 1000000000000),
+            ("ttft_samples", 1000000000000),
+            ("throughput_samples", 1000000000000),
+            ("rpm_used", 1000000000000),
+            ("rpm_limit", 1000000000000)):
+        value = m.get(key)
+        assert value is None or (
+            type(value) is int and value <= bound), resp
+    price = m.get("price_micros")
+    if isinstance(price, dict):
+        assert all(type(price.get(k)) is not int
+                   or price[k] <= 1000000000000
+                   for k in ("prompt", "completion")), resp
+    unit = m.get("unit_price_micros")
+    if isinstance(unit, dict):
+        assert all(type(v) is not int
+                   or v <= 1000000000000
+                   for v in unit.values()), resp
+    grant = (m.get("offer") or {}).get(
+        "grant_tokens_total")
+    assert grant is None or (
+        type(grant) is int
+        and grant <= 1000000000000000), resp
+    policy = m.get("data_policy") or {}
+    retention_days = policy.get("retention_days")
+    assert retention_days is None or (
+        type(retention_days) is int
+        and retention_days <= 36500), resp
+    as_of = policy.get("as_of")
+    if isinstance(as_of, str) and len(as_of) == 10 \
+            and as_of[:4].isdigit() and as_of[5:7].isdigit() \
+            and as_of[8:].isdigit():
+        import calendar as _calendar
+        assert _calendar.timegm((
+            int(as_of[:4]), int(as_of[5:7]),
+            int(as_of[8:]), 0, 0, 0)) \
+            <= _time.time() + 31622400, resp
+    observed = m.get("observed_limit")
+    if isinstance(observed, dict):
+        for key in ("limit_requests",
+                    "remaining_requests",
+                    "limit_tokens", "remaining_tokens"):
+            value = observed.get(key)
+            assert value is None or (
+                type(value) is int
+                and value <= 1000000000000), resp
     quality = m.get("quality_score")
     assert quality is None or abs(
         quality * 1000 - round(quality * 1000)) < 0.000001, resp
@@ -1062,6 +1205,16 @@ assert len(resp["choices"]) == 1, resp
 if isinstance(usage, dict):
     for key in ("prompt_tokens", "completion_tokens"):
         assert usage.get(key) is None or usage[key] > 0, resp
+    # Wave 138 batch C: usage figures past the demo
+    # request (a million tokens a side, a million
+    # dollars) completed the demo (proof.sh twin).
+    for key in ("prompt_tokens", "completion_tokens"):
+        assert usage.get(key) is None \
+            or usage[key] <= 1000000, resp
+    assert usage.get("total_tokens") is None \
+        or usage["total_tokens"] <= 2000000, resp
+    assert usage.get("cost_micros") is None \
+        or usage["cost_micros"] <= 1000000000000, resp
 choice = resp["choices"][0]
 assert not choice.get("error"), resp
 assert choice.get("index") is None or (
@@ -1331,6 +1484,13 @@ for event_type, payload in events:
         # completed the demo (proof twin).
         for key in ("prompt_tokens", "completion_tokens"):
             assert usage.get(key) is None or usage[key] > 0, frame
+        for key in ("prompt_tokens", "completion_tokens"):
+            assert usage.get(key) is None \
+                or usage[key] <= 1000000, frame
+        assert usage.get("total_tokens") is None \
+            or usage["total_tokens"] <= 2000000, frame
+        assert usage.get("cost_micros") is None \
+            or usage["cost_micros"] <= 1000000000000, frame
         assert usage.get("cost_micros") in (None, 0), frame
         assert not (type(usage.get("cost_micros")) is int
                     and type(usage.get("cost")) in (int, float)
@@ -1495,6 +1655,18 @@ assert usage is None or usage.get("service_tier") in (
 if isinstance(usage, dict):
     for key in ("input_tokens", "output_tokens"):
         assert usage.get(key) is None or usage[key] > 0, resp
+    # Wave 138 batch C: output past the 64 cap this
+    # beat requested (proof.sh twin).
+    assert usage.get("input_tokens") is None \
+        or usage["input_tokens"] <= 1000000, resp
+    assert usage.get("output_tokens") is None \
+        or usage["output_tokens"] <= 64, resp
+    for key in ("cache_read_input_tokens",
+                "cache_creation_input_tokens"):
+        assert usage.get(key) is None \
+            or usage[key] <= 1000000, resp
+    assert usage.get("cost_micros") is None \
+        or usage["cost_micros"] <= 1000000000000, resp
 # Wave 133 batch C: a cache_creation breakdown
 # contradicting its total, a stated stop_sequence
 # beside a non-stop_sequence ending, and usage.cost
@@ -1609,6 +1781,10 @@ for entry in resp["data"]:
 # the exact embedding completed the demo.
 assert resp["usage"].get("prompt_tokens") is None \
     or resp["usage"]["prompt_tokens"] > 0, resp
+assert resp["usage"].get("prompt_tokens") is None \
+    or resp["usage"]["prompt_tokens"] <= 1000000, resp
+assert resp["usage"].get("total_tokens") is None \
+    or resp["usage"]["total_tokens"] <= 1000000, resp
 assert not (type(resp["usage"].get("prompt_tokens")) is int
             and type(resp["usage"].get("total_tokens")) is int
             and resp["usage"]["total_tokens"]
