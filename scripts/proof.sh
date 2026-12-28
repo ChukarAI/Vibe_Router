@@ -748,10 +748,27 @@ req() {
 # affinity outcome beside a cache HIT, healing
 # stated on a cache hit or a stream (healing runs
 # on neither), and an Anthropic reset instant a
-# day stale (the window resets within 60s).
+# day stale (the window resets within 60s). Wave
+# 137 batch C: the next generic layer scored 9/9
+# too — a set-cookie / location / refresh redirect
+# on a served 200, cache validators (etag /
+# expires / last-modified / pragma / age) beside
+# the no-store health probe and no-cache stream,
+# a content-encoding / content-range / accept-
+# ranges for a body curl never negotiated, auth
+# challenges (proxy-authenticate / authentication-
+# info) on a served answer, clear-site-data /
+# timing-allow-origin / alt-svc / link / digest
+# grants no step earns, and browser security
+# headers (HSTS / frame / referrer / permissions /
+# cross-origin / robots) the router never states
+# beside its exact dashboard CSP; a latency-ms
+# past the proof's own per-request timeout, and
+# a guardrails kind count stated non-canonically
+# (email=01) beside canonical figures.
 headers_ok() { # $1 = expected media type, $2 = surface
-  python3 - "$HDRS" "$1" "$2" <<'PYEOF'
-import calendar, re, sys, time, unicodedata
+  PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 - "$HDRS" "$1" "$2" <<'PYEOF'
+import calendar, os, re, sys, time, unicodedata
 try:
     raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 except Exception:
@@ -899,7 +916,22 @@ for name in ("www-authenticate", "allow",
              "x-vibe-response-healing", "x-vibe-admin",
              "x-api-key", "anthropic-version",
              "anthropic-beta", "openai-beta",
-             "openai-organization", "openai-project"):
+             "openai-organization", "openai-project",
+             "set-cookie", "location", "refresh",
+             "etag", "expires", "last-modified",
+             "pragma", "age", "content-encoding",
+             "content-range", "accept-ranges",
+             "proxy-authenticate",
+             "authentication-info", "clear-site-data",
+             "timing-allow-origin", "alt-svc", "link",
+             "digest", "repr-digest",
+             "strict-transport-security",
+             "x-frame-options", "referrer-policy",
+             "permissions-policy",
+             "cross-origin-opener-policy",
+             "cross-origin-embedder-policy",
+             "cross-origin-resource-policy",
+             "x-robots-tag"):
     if stated(name) is not None:
         sys.exit(1)
 nosniff = stated("x-content-type-options")
@@ -988,6 +1020,19 @@ for name in ("x-vibe-router-rtk-saved-bytes",
     value = stated(name)
     if value is not None and not canonical_int(value, True):
         sys.exit(1)
+# A stated latency past the proof's own bounded
+# per-request timeout is a figure no served answer
+# here can carry (wave 137 batch C); slack covers
+# the server-side clock starting before curl's.
+try:
+    timeout_ms = float(os.environ.get(
+        "PROOF_TIMEOUT_VALUE", "120")) * 1000
+except ValueError:
+    timeout_ms = 120000
+for name in ("x-vibe-router-latency-ms", "x-vr-latency-ms"):
+    value = stated(name)
+    if value is not None and int(value) > timeout_ms + 5000:
+        sys.exit(1)
 for name in ("x-vibe-router-combo-strategy", "x-vr-combo-strategy"):
     value = stated(name)
     if value is not None and value != "round_robin":
@@ -1026,6 +1071,7 @@ for name in ("x-vibe-guardrails-kinds", "x-vr-guardrails-kinds"):
                 "email", "phone", "credit_card", "api_key", "iban",
                 "injection", "unscannable_text")
                 or kind in parsed or not count.isdigit()
+                or str(int(count)) != count
                 or int(count) == 0):
             sys.exit(1)
         parsed[kind] = int(count)
@@ -1375,6 +1421,7 @@ fi
 
 # 2. Assignment: every role named and ready, readiness basis stated.
 ASSIGN_MODELS=""
+ASSIGN_ROLES="{}"
 BODY="$(req GET /v1/assignment)"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" != 200 ]; then
   fail "assignment status=$STATUS"
@@ -1440,6 +1487,7 @@ else
   # no catalog entry states (and a catalog with no
   # entry for the model being proved) scored 9/9.
   ASSIGN_MODELS="$(printf '%s' "$BODY" | json_get "'\\n'.join(sorted({v.get('model') for v in d.get('roles',{}).values() if isinstance(v,dict) and isinstance(v.get('model'),str)})) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else ''")"
+  ASSIGN_ROLES="$(printf '%s' "$BODY" | json_get "json.dumps({k: {f: v[f] for f in ('model', 'name', 'tier', 'quality_score', 'offer') if f in v} for k, v in d.get('roles', {}).items() if isinstance(v, dict)}) if isinstance(d, dict) and isinstance(d.get('roles'), dict) else '{}'")"
   [ "$READY" = True ] && headers_ok application/json plain && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
 
@@ -1530,7 +1578,7 @@ else
   # (measured figures state whole-block), ttft
   # figures with no measured samples behind them,
   # and an rpm reset past the 60s window scored 9/9.
-  CATALOG_REL="$(printf '%s' "$BODY" | PROOF_MODEL_VALUE="$MODEL" ASSIGN_MODELS_VALUE="$ASSIGN_MODELS" python3 -c '
+  CATALOG_REL="$(printf '%s' "$BODY" | PROOF_MODEL_VALUE="$MODEL" ASSIGN_MODELS_VALUE="$ASSIGN_MODELS" ASSIGN_ROLES_VALUE="$ASSIGN_ROLES" python3 -c '
 import json, os, sys, time
 try:
     d = json.load(sys.stdin)
@@ -1550,6 +1598,50 @@ try:
     for role_model in filter(None, os.environ.get(
             "ASSIGN_MODELS_VALUE", "").splitlines()):
         assert role_model in ids, role_model
+    # The stated tier / quality / offer / name of a
+    # role are its catalog entry figures (an alias
+    # reports its target figures; wave 137 batch C:
+    # a role stating tier weak / quality 0.111 / a
+    # one-time offer / another name beside the
+    # strong / 0.999 / no offer / real name scored
+    # 9/9, because the steps only met on the model
+    # id). A field the role omits stays tolerated
+    # for older stubs; a stated one must agree.
+    try:
+        assign_roles = json.loads(os.environ.get(
+            "ASSIGN_ROLES_VALUE", "{}"))
+    except Exception:
+        assign_roles = {}
+    catalog_by_id = {m["id"]: m for m in data}
+    for role in assign_roles.values():
+        if not isinstance(role, dict):
+            continue
+        entry = catalog_by_id.get(role.get("model"))
+        if entry is None:
+            continue
+        resolved = entry
+        members = entry.get("models")
+        if (entry.get("owned_by") == "alias"
+                and isinstance(members, list) and members
+                and members[0] in catalog_by_id):
+            resolved = catalog_by_id[members[0]]
+        for field in ("tier", "quality_score"):
+            if field in role:
+                assert role[field] == resolved.get(field), \
+                    (field, role, resolved)
+        if "offer" in role:
+            def offer_shape(offer):
+                if not isinstance(offer, dict):
+                    return offer
+                return {key: offer.get(key) for key in (
+                    "type", "grant_tokens_total", "note")}
+            assert offer_shape(role["offer"]) == \
+                offer_shape(resolved.get("offer")), \
+                (role, resolved)
+        if "name" in role:
+            assert role["name"] in (
+                entry.get("name"), resolved.get("name")), \
+                (role, entry, resolved)
     assert len({m.get("created") for m in data
                 if m.get("created") is not None}) <= 1
     assert all(m.get("created") is None
@@ -2287,7 +2379,7 @@ else
   # the successful completion's row — a row stating
   # status 500 / error_code beside the id PASSed,
   # proving a failure was recorded, not the proof.
-  if [ "$USTATUS" = 200 ] && headers_ok application/json plain && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" python3 -c '
+  if [ "$USTATUS" = 200 ] && headers_ok application/json plain && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
 import json, os, sys, time
 want = os.environ["REQ_ID_VALUE"]
 def strict_object(pairs):
@@ -2436,10 +2528,24 @@ def clean_row(r):
             and set(value) - invisible - set(" \t\r\n")
         ):
             return False
+    # The row records the completion this proof just
+    # made: a ts_ms from years ago, or a latency
+    # past the bounded proof timeout, is not the
+    # row of that completion (wave 137 batch C; a
+    # day of clock-skew slack stays tolerated).
     if r.get("ts_ms") is not None and not (
         type(r.get("ts_ms")) is int and r.get("ts_ms") > 0
+        and (time.time() - 86400) * 1000 <= r.get("ts_ms")
         and r.get("ts_ms") <= (time.time() + 604800) * 1000
     ):
+        return False
+    try:
+        timeout_ms = float(os.environ.get(
+            "PROOF_TIMEOUT_VALUE", "120")) * 1000
+    except ValueError:
+        timeout_ms = 120000
+    if (type(r.get("latency_ms")) is int
+            and r.get("latency_ms") > timeout_ms + 5000):
         return False
     if (type(r.get("ttft_ms")) is int
             and type(r.get("latency_ms")) is int

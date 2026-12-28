@@ -294,6 +294,16 @@ assert_ctype() { # $1 = expected media type, headers in $HDRS
 # affinity outcome beside a HIT, healing on a hit
 # or the stream, and a day-stale Anthropic reset
 # completed the demo beside them (proof.sh twin).
+# Wave 137 batch C: the next generic layer
+# (set-cookie / location / refresh, cache
+# validators, content-encoding / range, auth
+# challenges, clear-site-data / timing-allow-
+# origin / alt-svc / link / digest, browser
+# security headers), a latency past the beat
+# timeout, a non-canonical guardrails kind count,
+# and invented cache / affinity / combo-strategy /
+# caveman / guardrails / healed / normalized
+# labels completed the demo beside them.
 assert_headers_clean() { # $1 = plain|dashboard|chat|messages|stream
     python3 - "$HDRS" "$1" <<'PYEOF' || fail "stated headers are not the router's own ($1 beat)"
 import calendar, re, sys, time
@@ -350,7 +360,22 @@ for name in ("www-authenticate", "allow",
              "x-vibe-response-healing", "x-vibe-admin",
              "x-api-key", "anthropic-version",
              "anthropic-beta", "openai-beta",
-             "openai-organization", "openai-project"):
+             "openai-organization", "openai-project",
+             "set-cookie", "location", "refresh",
+             "etag", "expires", "last-modified",
+             "pragma", "age", "content-encoding",
+             "content-range", "accept-ranges",
+             "proxy-authenticate",
+             "authentication-info", "clear-site-data",
+             "timing-allow-origin", "alt-svc", "link",
+             "digest", "repr-digest",
+             "strict-transport-security",
+             "x-frame-options", "referrer-policy",
+             "permissions-policy",
+             "cross-origin-opener-policy",
+             "cross-origin-embedder-policy",
+             "cross-origin-resource-policy",
+             "x-robots-tag"):
     assert stated(name) is None, name
 csp = stated("content-security-policy")
 if surface == "dashboard":
@@ -396,6 +421,50 @@ for name in ("x-vibe-router-cost-micros",
     assert value is None or canonical_int(value), name
 value = stated("x-vibe-router-rtk-saved-bytes")
 assert value is None or canonical_int(value, True)
+latency = stated("x-vibe-router-latency-ms")
+assert latency is None or int(latency) <= 35000, latency
+for name, vocab in (
+        ("x-vibe-router-cache", ("HIT", "MISS")),
+        ("x-vr-cache", ("HIT", "MISS")),
+        ("x-vibe-router-affinity",
+         ("hit", "promoted", "failed", "miss",
+          "blocked", "spilled")),
+        ("x-vr-affinity",
+         ("hit", "promoted", "failed", "miss",
+          "blocked", "spilled")),
+        ("x-vibe-router-combo-strategy",
+         ("round_robin",)),
+        ("x-vr-combo-strategy", ("round_robin",)),
+        ("x-vibe-router-caveman",
+         ("light", "medium", "full")),
+        ("x-vr-caveman", ("light", "medium", "full")),
+        ("x-vibe-guardrails-action",
+         ("block", "redact", "warn", "none")),
+        ("x-vr-guardrails-action",
+         ("block", "redact", "warn", "none")),
+        ("x-vibe-response-healed", ("true", "false")),
+        ("x-vibe-finish-reason-normalized",
+         ("tool_calls",))):
+    value = stated(name)
+    assert value is None or value in vocab, (name, value)
+guard_kinds = stated("x-vibe-guardrails-kinds")
+if guard_kinds is not None and guard_kinds != "none":
+    for part in guard_kinds.split(","):
+        kind, eq, count = part.partition("=")
+        assert eq and kind in (
+            "email", "phone", "credit_card", "api_key",
+            "iban", "injection",
+            "unscannable_text"), part
+        assert count.isdigit() and int(count) > 0 \
+            and str(int(count)) == count, part
+assert stated("x-vibe-guardrails-action") != "block"
+healed_kinds = stated("x-vibe-response-healed-kinds")
+if healed_kinds is not None:
+    assert stated("x-vibe-response-healed") == "true"
+    assert all(kind in (
+        "fence", "extract", "trailing_comma",
+        "control_char", "missing_close")
+        for kind in healed_kinds.split(",")), healed_kinds
 guard = [stated("x-vibe-guardrails-" + tail)
          for tail in ("action", "matches", "kinds")]
 assert all(v is None for v in guard) or \
