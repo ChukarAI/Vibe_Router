@@ -4897,4 +4897,78 @@ mod tests {
             Outcome::ClientError { .. }
         ));
     }
+    #[test]
+    fn turnkey_disabled_and_friends_wave144() {
+        // Wave 144 batch A: `turnkey disabled` booked
+        // the auth failover verdict on the `key
+        // disabled` substring, and the company-
+        // suspended, license-expired, access-
+        // suspended, quota-has-been-hit, overloaded-
+        // server, backend-unavailable, temporary-
+        // outage, secret-expired, admin-only,
+        // model-sunset, and context-window-limit-
+        // exceeded forms stopped terminal on a 400
+        // envelope in the classifier too, where the
+        // in-stream twin books the verdict; they book
+        // their candidate/provider verdicts as their
+        // twins do.
+        let c = classifier(default_error_rules());
+        for body in [
+            "company suspended",
+            "license expired",
+            "access suspended",
+            "subscription ended",
+            "account put on hold",
+            "purchase declined",
+            "suspended account",
+            "request failed (code: company_suspended)",
+            "request failed (code: license-expired)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "quota has been hit",
+            "overloaded server",
+            "backend unavailable",
+            "temporary outage",
+            "secret expired",
+            "admin only",
+            "model sunset",
+            "guardrail triggered",
+            "request failed (code: quota_has_been_hit)",
+            "request failed (code: overloaded_server)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "context window limit exceeded", 0),
+            Outcome::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            c.classify(400, "turnkey disabled", 0),
+            Outcome::ClientError { .. }
+        ));
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
 }
