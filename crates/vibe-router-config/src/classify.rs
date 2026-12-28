@@ -55,8 +55,8 @@ use vibe_router_core::{
     floor_fallback_cooldown, is_auth_wording, is_content_filter_only_wording,
     is_context_overflow_only_wording, is_context_overflow_wording, is_dead_model_only_wording,
     is_invalid_model_wording, is_overloaded_wording, is_permission_wording, is_rate_limit_wording,
-    parse_stated_wait, transient_upstream_status, with_normalized_code_segments, CooldownScope,
-    ErrorClassifier, Fallback, Outcome, RetryHint,
+    needle_at_token_start, parse_stated_wait, transient_upstream_status,
+    with_normalized_code_segments, CooldownScope, ErrorClassifier, Fallback, Outcome, RetryHint,
 };
 
 use crate::schema::{
@@ -221,7 +221,7 @@ impl ConfigClassifier {
         if (matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500)
             && ACCOUNT_BLOCKED_NEEDLES
                 .iter()
-                .any(|needle| lower.contains(needle))
+                .any(|needle| needle_at_token_start(lower, needle))
         {
             return self.account_blocked_verdict(status, lower);
         }
@@ -233,7 +233,7 @@ impl ConfigClassifier {
         // wins (checked earlier).
         if (matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500)
             && (lower.contains("quota exceeded")
-                || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle))
+                || QUOTA_NEEDLES.iter().any(|needle| needle_at_token_start(lower, needle))
                 // Billing-only wording on a bare 402 keeps
                 // the account-blocked verdict below, not the
                 // quota floor.
@@ -257,7 +257,7 @@ impl ConfigClassifier {
             404 | 405 | 406 | 407 | 410 | 413 | 414 | 415 | 417 | 421 | 424 | 425 | 426 | 431 | 451
         ) && (ACCOUNT_BLOCKED_NEEDLES
             .iter()
-            .any(|needle| lower.contains(needle))
+            .any(|needle| needle_at_token_start(lower, needle))
             || is_billing_wording(lower))
         {
             return self.account_blocked_verdict(status, lower);
@@ -266,7 +266,9 @@ impl ConfigClassifier {
             status,
             404 | 405 | 406 | 407 | 410 | 413 | 414 | 415 | 417 | 421 | 424 | 425 | 426 | 431 | 451
         ) && (lower.contains("quota exceeded")
-            || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle))
+            || QUOTA_NEEDLES
+                .iter()
+                .any(|needle| needle_at_token_start(lower, needle))
             || is_provider_scope_wording(lower))
         {
             return self.quota_verdict(status, lower, prev_level);
@@ -375,14 +377,16 @@ impl ConfigClassifier {
         if matches!(status, 400 | 409 | 422)
             && (ACCOUNT_BLOCKED_NEEDLES
                 .iter()
-                .any(|needle| lower.contains(needle))
+                .any(|needle| needle_at_token_start(lower, needle))
                 || is_billing_wording(lower))
         {
             return self.account_blocked_verdict(status, lower);
         }
         if matches!(status, 400 | 409 | 422)
             && (lower.contains("quota exceeded")
-                || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle))
+                || QUOTA_NEEDLES
+                    .iter()
+                    .any(|needle| needle_at_token_start(lower, needle))
                 || is_provider_scope_wording(lower))
         {
             return self.quota_verdict(status, lower, prev_level);
@@ -1064,7 +1068,7 @@ fn is_provider_scope_wording(lower: &str) -> bool {
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
         .chain(NEEDLES.iter())
-        .any(|needle| lower.contains(needle))
+        .any(|needle| needle_at_token_start(lower, needle))
 }
 
 /// Wording that scopes a quota/allowance fault to one model
@@ -1167,7 +1171,9 @@ fn is_model_scope_wording(lower: &str) -> bool {
         "model.rpm",
         "modelrpm",
     ];
-    NEEDLES.iter().any(|needle| lower.contains(needle))
+    NEEDLES
+        .iter()
+        .any(|needle| needle_at_token_start(lower, needle))
 }
 
 /// Narrow billing wording for the 400/409/422 candidate-fault
@@ -1225,7 +1231,9 @@ fn is_billing_wording(lower: &str) -> bool {
         "monthly_spending_limit",
         "used_all_available_credits",
     ];
-    NEEDLES.iter().any(|needle| lower.contains(needle))
+    NEEDLES
+        .iter()
+        .any(|needle| needle_at_token_start(lower, needle))
 }
 
 /// A non-JSON 404/410: the router's own generated detail
@@ -3547,7 +3555,7 @@ mod tests {
             "request failed (code: bandwidth_limit_exceeded)",
             "request failed (code: connection_limit_exceeded)",
             "request failed (code: model_loading)",
-            "request failed (code: model_deprecated)",
+            "request failed (code: model_retired)",
         ] {
             assert!(
                 matches!(c.classify(400, detail, 0), Outcome::Fallback(_)),
@@ -4970,5 +4978,79 @@ mod tests {
             c.classify(400, "invalid model parameter", 0),
             Outcome::ClientError { .. }
         ));
+    }
+
+    #[test]
+    fn retrial_ended_and_friends_wave145() {
+        // Wave 145 batch A: `retrial ended` booked
+        // the account verdict on the `trial ended`
+        // substring in the classifier too, and the
+        // client-suspended, account-barred, hourly-
+        // cap-reached, platform-busy, broken-
+        // connection, jwt-expired, scope-
+        // insufficient, model-retired, and
+        // message-tokens-exceeded forms stopped
+        // terminal on a 400 envelope where the
+        // in-stream twin books the verdict; they
+        // book their candidate/provider verdicts as
+        // their twins do.
+        let c = classifier(default_error_rules());
+        for body in [
+            "client suspended",
+            "merchant deactivated",
+            "account barred",
+            "workspace permanently suspended",
+            "failed charge",
+            "debt collection",
+            "request failed (code: client_suspended)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "hourly cap reached",
+            "platform busy",
+            "overloaded node",
+            "broken connection",
+            "jwt expired",
+            "scope insufficient",
+            "model retired",
+            "jailbreak attempt",
+            "request failed (code: hourly_cap_reached)",
+            "request failed (code: model_retired)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "message tokens exceeded", 0),
+            Outcome::ContextOverflow { .. }
+        ));
+        for body in [
+            "retrial ended",
+            "steam suspended",
+            "invalid model parameter",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
     }
 }
