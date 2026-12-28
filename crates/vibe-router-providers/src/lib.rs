@@ -1679,6 +1679,56 @@ impl Registry {
         }
     }
 
+    /// Whether `judge` accepts this concrete
+    /// `provider/model` or the same model suffix under
+    /// any exact twin of its provider (wave 132 batch
+    /// B). Persisted success is booked under the raw
+    /// served id, so the one-way canonical key of
+    /// [`Self::health_model_id`] is not enough: success
+    /// booked under the non-canonical twin must ground
+    /// the canonical twin's readiness too, and vice
+    /// versa - they are the same account and endpoint
+    /// (wave 97). A model with no twins judges only
+    /// itself, with no allocation.
+    pub fn any_exact_twin_model(&self, model: &str, mut judge: impl FnMut(&str) -> bool) -> bool {
+        let Some((provider_id, suffix)) = model.split_once('/') else {
+            return judge(model);
+        };
+        // Judge the model itself first: the common case
+        // (its own evidence, twin or not) never formats
+        // a twin id.
+        if judge(model) {
+            return true;
+        }
+        // Collect twin ids under the lock, judge after
+        // dropping it: the callback is the caller's.
+        let twins: Vec<String> = {
+            let data = self.inner.read();
+            if data.health_canonical.is_empty() {
+                return false;
+            }
+            let canonical = data
+                .health_canonical
+                .get(provider_id)
+                .map(String::as_str)
+                .unwrap_or(provider_id);
+            let mut twins = Vec::new();
+            if canonical != provider_id {
+                twins.push(format!("{canonical}/{suffix}"));
+            }
+            twins.extend(
+                data.health_canonical
+                    .iter()
+                    .filter(|(twin, target)| {
+                        target.as_str() == canonical && twin.as_str() != provider_id
+                    })
+                    .map(|(twin, _)| format!("{twin}/{suffix}")),
+            );
+            twins
+        };
+        twins.iter().any(|twin| judge(twin))
+    }
+
     /// One-generation snapshot for a request: the serving provider
     /// and whether it is file-declared (operator-trusted, SSRF-exempt),
     /// read under a single lock. Reading the two separately lets a

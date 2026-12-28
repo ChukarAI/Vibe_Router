@@ -845,9 +845,27 @@ fn model_snapshot(
         "unavailable"
     };
 
+    // Persisted success judges the exact-twin identity
+    // (wave 132 batch B): usage rows book the raw served
+    // id, so success under one twin must ground the
+    // other twin's same model after a restart, exactly
+    // as shared health does in-process (wave 97) -
+    // otherwise one twin reads observed_success and
+    // the other never_observed on the same account.
+    // A combo/alias name is never twin-expanded: its
+    // own-name success is its own.
     let aggregate_proven = |id: &str| {
-        aggregates.get(id).is_some_and(|a| a.success_samples >= 1)
-            || persisted.proven_history.contains(id)
+        let proven = |candidate: &str| {
+            aggregates
+                .get(candidate)
+                .is_some_and(|a| a.success_samples >= 1)
+                || persisted.proven_history.contains(candidate)
+        };
+        if state.registry.combo(id).is_some() || state.registry.get_alias(id).is_some() {
+            proven(id)
+        } else {
+            state.registry.any_exact_twin_model(id, proven)
+        }
     };
     let persisted_own = aggregate_proven(model_str);
     // Own-name aggregate success proves a ready member only
@@ -4721,6 +4739,74 @@ mod tests {
         let r = &v["roles"]["code"]["readiness"];
         assert_eq!(r["basis"], "observed_success", "{r}");
         assert_eq!(r["last_success_age_secs"], 0, "{r}");
+    }
+
+    #[tokio::test]
+    async fn readiness_exact_twin_persisted_success_wave132() {
+        // Wave 132 batch B: exact twins (same endpoint,
+        // presentation, and keys, or the same keyless
+        // endpoint) share health and credential verdicts
+        // since wave 97, but persisted success judged the
+        // raw provider id: after a restart, success booked
+        // under one twin left the other twin's same model
+        // `never_observed` (and unproven in ranked picks)
+        // beside its proven twin, on the same account.
+        // A different endpoint is a different account and
+        // keeps its own evidence.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"a\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers]]\nid = \"b\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers]]\nid = \"c\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture");
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        let aggregate = |model: &str| ModelUsageAggregate {
+            model: model.to_string(),
+            latency_p50_ms: Some(10),
+            success_rate: 1.0,
+            samples: 1,
+            success_samples: 1,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
+        };
+        let readiness = |model: &str,
+                         aggregates: &HashMap<String, ModelUsageAggregate>,
+                         proven: &HashSet<String>| {
+            get_model_readiness(
+                model,
+                &state,
+                &DataPolicyRequirement::default(),
+                &PriceCeiling::default(),
+                aggregates,
+                proven,
+            )
+        };
+        // Success booked under the non-canonical twin
+        // grounds the canonical twin, and vice versa.
+        for booked in ["a/m", "b/m"] {
+            let aggregates = HashMap::from([(booked.to_string(), aggregate(booked))]);
+            for model in ["a/m", "b/m"] {
+                let r = readiness(model, &aggregates, &HashSet::new());
+                assert_eq!(
+                    r["basis"], "observed_success",
+                    "booked {booked} grounds twin {model}: {r}"
+                );
+                assert!(r["last_success_age_secs"].is_null(), "{r}");
+            }
+            let r = readiness("c/m", &aggregates, &HashSet::new());
+            assert_eq!(r["basis"], "never_observed", "different account: {r}");
+        }
+        // All-history proven keys judge the twin identity
+        // the same way.
+        let proven: HashSet<String> = ["b/m".to_string()].into_iter().collect();
+        let r = readiness("a/m", &HashMap::new(), &proven);
+        assert_eq!(r["basis"], "observed_success", "proven twin: {r}");
     }
 
     #[tokio::test]
