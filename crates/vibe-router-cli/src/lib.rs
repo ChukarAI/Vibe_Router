@@ -18808,6 +18808,165 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
     }
 
     #[test]
+    fn first_touch_wave140_proof_closed_vocabulary_status_health() {
+        // Wave 140 batch C: wave 139 closed the
+        // vendor/proxy families and invented
+        // x-vibe-*/x-vr-* names, but the next layer
+        // scored a full 9/9 against a hostile stub:
+        // invented names outside every banned family
+        // (x-openai-*/x-anthropic-*/x-llm-*/x-model-*/
+        // x-provider-*/x-router-*/x-banana, a bare
+        // x-credits/x-quota figure), CDN/host families
+        // (x-vercel-/x-netlify-/x-fastly-/x-akamai-/
+        // x-sucuri-/x-fly-/x-ms-/x-cloudflare-/
+        // x-cache-status/x-edge-/x-upstream-*/
+        // x-backend-*/x-proxy-*) on the plain
+        // surfaces, request echoes (origin/referer/
+        // accept-encoding/if-none-match/range/
+        // true-client-ip/x-forwarded-server/
+        // transfer-encoding), underscore/empty/space
+        // header names, a status line stating
+        // 200 Banana or an interim 103 beside the
+        // served answer, and health twins
+        // contradicting each other (uptime against
+        // uptime_secs, started_at against
+        // started_at_unix). The header vocabulary is
+        // closed now, a stated status line is the
+        // 200 served, and stated health twins state
+        // one figure. demo.sh carries the header/
+        // status twin, dashboard included.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave140");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion='{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}'
+responses='{"id":"resp_1","object":"response","created_at":1700000000,"model":"m","status":"completed","incomplete_details":null,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK"}]}],"output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}'
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health='{"status":"ok"}'
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream='data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+'
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+extra=''; plain_extra=''; status_line='HTTP/1.1 200 OK'
+case "$PROOF_STUB_MODE" in
+  hdr_invented) extra='x-openai-request-id: banana\r\nx-anthropic-request-id: banana\r\nx-llm-provider: banana\r\nx-model-served: banana\r\nx-provider-name: banana\r\nx-router-provider: banana\r\nx-route-id: banana\r\nx-gateway-id: banana\r\nx-banana: 1\r\nx-credits: 999\r\nx-quota: 999\r\nx-billing-balance: 999\r\n' ;;
+  plain_cdn) plain_extra='x-vercel-id: banana\r\nx-netlify-id: banana\r\nx-fastly-request-id: banana\r\nx-akamai-request-id: banana\r\nx-sucuri-id: banana\r\nx-fly-request-id: banana\r\nx-ms-request-id: banana\r\nx-cloudflare-ray: banana\r\nx-cache-status: HIT\r\nx-edge-location: banana\r\nx-cdn-cache: HIT\r\nx-upstream-status: 200\r\nx-backend-server: banana\r\nx-proxy-cache: HIT\r\n' ;;
+  hdr_echoes) extra='origin: https://example.invalid\r\nreferer: https://example.invalid/\r\naccept-encoding: gzip\r\naccept-language: xx\r\nif-none-match: banana\r\nrange: bytes=0-1\r\nx-requested-with: banana\r\ntrue-client-ip: 203.0.113.9\r\nx-cluster-client-ip: 203.0.113.9\r\nx-forwarded-server: banana\r\nx-forwarded-port: 443\r\nx-original-url: /banana\r\ntransfer-encoding: chunked\r\n' ;;
+  name_grammar) extra='x_vibe_router_credits: 999\r\n: banana\r\nx banana: 1\r\n' ;;
+  status_banana) status_line='HTTP/1.1 200 Banana' ;;
+  status_interim) status_line='HTTP/1.1 103 Early Hints' ;;
+  health_twins) health='{"status":"ok","uptime_secs":10,"uptime":999999,"started_at":"2020-01-01T00:00:00Z","started_at_unix":1700000000}' ;;
+esac
+case "$url" in */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra="$plain_extra";; esac
+if [ -n "$hdrs" ]; then
+  printf '%s\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$status_line" "$ctype" "$extra" > "$hdrs"
+fi
+case "$url" in
+  */health/*) out=$health;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else printf '%s\n200' "$out"; fi"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for (mode, needle) in [
+            (
+                "hdr_invented",
+                "FAIL completion 200 carried malformed stated headers",
+            ),
+            ("plain_cdn", "FAIL health/live"),
+            (
+                "hdr_echoes",
+                "FAIL completion 200 carried malformed stated headers",
+            ),
+            (
+                "name_grammar",
+                "FAIL completion 200 carried malformed stated headers",
+            ),
+            ("status_banana", "FAIL health/live"),
+            ("status_interim", "FAIL health/live"),
+            ("health_twins", "FAIL health/live"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(needle),
+                "{mode} must fail with {needle:?}: {text}"
+            );
+        }
+        // demo.sh twins (static: the demo beats run
+        // against the real binary in the gate).
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        for needle in [
+            "known_headers",
+            "status_lines",
+            "\"HTTP/1.1 200 OK\"",
+            "\"content-security-policy\"",
+        ] {
+            assert!(demo.contains(needle), "demo judges {needle:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn loopback_host_trailing_dot_wave85() {
         // Wave 85 batch B: `localhost.` (FQDN root dot) was
         // treated as remote by the admin CLI, refusing the

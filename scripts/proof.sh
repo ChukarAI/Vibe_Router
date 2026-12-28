@@ -787,7 +787,22 @@ req() {
 # Date years stale (a cached or wrong server's
 # answer), and a content-length contradicting the
 # body it rides on (or stated on the chunked
-# stream at all).
+# stream at all). Wave 140 batch C: the next layer
+# beside them scored 9/9 too - invented names
+# outside every banned family (x-openai-*/x-anthropic-*/
+# x-llm-*/x-model-*/x-provider-*/x-router-*/x-banana,
+# a bare x-credits/x-quota figure), CDN/host families
+# (x-vercel-/x-netlify-/x-fastly-/x-akamai-/x-sucuri-/
+# x-fly-/x-ms-/x-cloudflare-/x-cache-status/x-edge-/
+# x-upstream-*/x-backend-*/x-proxy-*), request echoes
+# (origin/referer/accept-encoding/if-none-match/range/
+# true-client-ip/x-forwarded-server/transfer-encoding),
+# underscore/empty/space header names, and a status
+# line stating 200 Banana or an interim 103 beside
+# the served answer. The header vocabulary is closed
+# now: a name the router never states fails, whatever
+# family it invents, and a stated status line is the
+# 200 it served.
 headers_ok() { # $1 = expected media type, $2 = surface, $3 = body bytes
   PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
 import calendar, os, re, sys, time, unicodedata
@@ -807,17 +822,32 @@ def visible(value):
         and not 0xE0100 <= ord(ch) <= 0xE01EF
         and ord(ch) > 31 and ord(ch) != 127
         for ch in value)
+status_lines = []
 for line in raw.splitlines():
-    if not line or line.startswith("HTTP/"):
+    if not line:
+        continue
+    if line.startswith("HTTP/"):
+        status_lines.append(line.strip())
         continue
     if line[:1] in (" ", "\t"):
         sys.exit(1)
     name, sep, value = line.partition(":")
-    if not sep:
-        continue
-    name = name.strip().lower()
+    if not sep or name != name.strip():
+        sys.exit(1)
+    name = name.lower()
     value = value.strip()
     seen.setdefault(name, []).append(value)
+# A stated status line is the answer served (wave
+# 140 batch C): one line, 200, the reason the
+# router states or none; an interim 103 or a
+# 200 Banana beside the body is another server.
+# No status line stays tolerated (older stubs).
+if len(status_lines) > 1 or (status_lines and
+        status_lines[0] not in (
+            "HTTP/1.1 200 OK", "HTTP/1.1 200",
+            "HTTP/1.0 200 OK", "HTTP/1.0 200",
+            "HTTP/2 200", "HTTP/3 200")):
+    sys.exit(1)
 singletons = (
     "content-type", "x-vibe-request-id", "x-request-id",
     "x-vibe-trace-id", "traceparent", "x-vibe-deadline-ms",
@@ -975,6 +1005,27 @@ for name in seen:
             "x-credits-", "grpc-", "x-aspnet-",
             "x-drupal-", "x-azure-", "x-goog-")):
         sys.exit(1)
+# Closed header vocabulary (wave 140 batch C):
+# the banned-family lists above still let any
+# other invented name ride (x-openai-*, x-llm-*,
+# x-banana, x-vercel-*, origin, transfer-encoding,
+# underscore spellings). A proof answer states
+# only the names below; anything else is a
+# header no step earns, whatever it claims.
+known_headers = known_vibe | {
+    "content-type", "content-length", "date",
+    "cache-control", "x-content-type-options",
+    "x-accel-buffering", "x-request-id",
+    "transfer-encoding",
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-reset-requests",
+    "anthropic-ratelimit-requests-limit",
+    "anthropic-ratelimit-requests-remaining",
+    "anthropic-ratelimit-requests-reset"}
+for name in seen:
+    if name not in known_headers:
+        sys.exit(1)
 for name in ("www-authenticate", "allow",
              "content-disposition",
              "content-security-policy", "vary", "tracestate",
@@ -1035,6 +1086,13 @@ for name in ("www-authenticate", "allow",
         sys.exit(1)
 nosniff = stated("x-content-type-options")
 if nosniff is not None and nosniff != "nosniff":
+    sys.exit(1)
+# The chunked stream states its framing; a
+# transfer-encoding anywhere else (or another
+# coding) is an echo no step earns (wave 140).
+transfer = stated("transfer-encoding")
+if transfer is not None and (transfer != "chunked"
+        or surface != "stream"):
     sys.exit(1)
 cache_control = stated("cache-control")
 if surface == "health":
@@ -1551,7 +1609,12 @@ echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 # started_at in year 2999 (or a started_at_unix
 # ahead of now, or contradicting the stated
 # uptime), and invisible build/commit labels
-# beside status ok scored 9/9 too.
+# beside status ok scored 9/9 too. Wave 140
+# batch C: the twin figures contradicted each
+# other beside them - uptime against uptime_secs,
+# started_at against started_at_unix (and against
+# the uptime either spelling states) - scored
+# 9/9; stated twins state one figure.
 # Wave 134 batch C: an invisible-only version and
 # a checks entry stating healthy false beside its
 # ok status scored 9/9 beside them. Wave 135 batch
@@ -1559,14 +1622,14 @@ echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 # ok, a checks entry stating an error, and a
 # dependency stating down/error scored 9/9 too.
 BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
-HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (lambda v: v is None or (isinstance(v,str) and len(v.split('-')[0].split('.'))>=3 and all(p.isdigit() and int(p)<=9999 for p in v.split('-')[0].split('.')[:3])))(d.get('version')) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') <= 3155760000)) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') <= 3155760000)) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and 0 <= d.get('ready_count') <= 1000000)) and (lambda st,up: st is None or (type(st) in (int,float) and 946684800 <= st <= time.time()+300 and (type(up) not in (int,float) or abs(time.time()-st-up) <= 300)))(d.get('started_at_unix'), d.get('uptime_secs')) and (lambda s: s is None or (isinstance(s,str) and len(s)==20 and s[4]=='-' and s[7]=='-' and s[10]=='T' and s[13]==':' and s[16]==':' and s[19]=='Z' and (s[:4]+s[5:7]+s[8:10]+s[11:13]+s[14:16]+s[17:19]).isdigit() and 1<=int(s[5:7])<=12 and 1<=int(s[8:10])<=31 and int(s[11:13])<=23 and int(s[14:16])<=59 and int(s[17:19])<=60 and 946684800 <= calendar.timegm((int(s[:4]),int(s[5:7]),int(s[8:10]),int(s[11:13]),int(s[14:16]),int(s[17:19]))) <= time.time()+300))(d.get('started_at')) and (d.get('build') is None or (isinstance(d.get('build'),str) and d.get('build').strip())) and (d.get('commit') is None or (isinstance(d.get('commit'),str) and d.get('commit').strip())) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True and not v.get('error')) for v in d.get('checks').values()))) and d.get('error_code') is None and d.get('code') in (None,200) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) and (x.get('ok') is None or x.get('ok') is True) and type(x.get('down')) in (bool,type(None)) and x.get('down') is not True and not x.get('error') for x in d.get('dependencies'))))")"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (lambda v: v is None or (isinstance(v,str) and len(v.split('-')[0].split('.'))>=3 and all(p.isdigit() and int(p)<=9999 for p in v.split('-')[0].split('.')[:3])))(d.get('version')) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') <= 3155760000)) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') <= 3155760000)) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and 0 <= d.get('ready_count') <= 1000000)) and (lambda st,up: st is None or (type(st) in (int,float) and 946684800 <= st <= time.time()+300 and (type(up) not in (int,float) or abs(time.time()-st-up) <= 300)))(d.get('started_at_unix'), d.get('uptime_secs')) and (lambda s: s is None or (isinstance(s,str) and len(s)==20 and s[4]=='-' and s[7]=='-' and s[10]=='T' and s[13]==':' and s[16]==':' and s[19]=='Z' and (s[:4]+s[5:7]+s[8:10]+s[11:13]+s[14:16]+s[17:19]).isdigit() and 1<=int(s[5:7])<=12 and 1<=int(s[8:10])<=31 and int(s[11:13])<=23 and int(s[14:16])<=59 and int(s[17:19])<=60 and 946684800 <= calendar.timegm((int(s[:4]),int(s[5:7]),int(s[8:10]),int(s[11:13]),int(s[14:16]),int(s[17:19]))) <= time.time()+300))(d.get('started_at')) and (d.get('build') is None or (isinstance(d.get('build'),str) and d.get('build').strip())) and (d.get('commit') is None or (isinstance(d.get('commit'),str) and d.get('commit').strip())) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True and not v.get('error')) for v in d.get('checks').values()))) and d.get('error_code') is None and d.get('code') in (None,200) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) and (x.get('ok') is None or x.get('ok') is True) and type(x.get('down')) in (bool,type(None)) and x.get('down') is not True and not x.get('error') for x in d.get('dependencies')))) and (lambda sa,su,up,ups: (lambda epoch: (up is None or ups is None or type(up) not in (int,float) or type(ups) not in (int,float) or abs(up-ups) <= 2) and (epoch is None or su is None or type(su) not in (int,float) or abs(epoch-su) <= 2) and (epoch is None or all(type(u) not in (int,float) or abs(time.time()-epoch-u) <= 300 for u in (up,ups))) and (su is None or type(su) not in (int,float) or type(up) not in (int,float) or abs(time.time()-su-up) <= 300))(calendar.timegm((int(sa[:4]),int(sa[5:7]),int(sa[8:10]),int(sa[11:13]),int(sa[14:16]),int(sa[17:19]))) if isinstance(sa,str) and len(sa)==20 and (sa[:4]+sa[5:7]+sa[8:10]+sa[11:13]+sa[14:16]+sa[17:19]).isdigit() else None))(d.get('started_at'),d.get('started_at_unix'),d.get('uptime'),d.get('uptime_secs'))")"
 if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && headers_ok application/json health "$(printf '%s' "$BODY" | wc -c)"; then
   pass "health/live 200"
 else
   fail "health/live status=$STATUS body=$(sanitize_display "$BODY")"
 fi
 BODY="$(req GET /health/ready)"; STATUS="$(cat "$STATUS_FILE")"
-HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (lambda v: v is None or (isinstance(v,str) and len(v.split('-')[0].split('.'))>=3 and all(p.isdigit() and int(p)<=9999 for p in v.split('-')[0].split('.')[:3])))(d.get('version')) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') <= 3155760000)) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') <= 3155760000)) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and 0 <= d.get('ready_count') <= 1000000)) and (lambda st,up: st is None or (type(st) in (int,float) and 946684800 <= st <= time.time()+300 and (type(up) not in (int,float) or abs(time.time()-st-up) <= 300)))(d.get('started_at_unix'), d.get('uptime_secs')) and (lambda s: s is None or (isinstance(s,str) and len(s)==20 and s[4]=='-' and s[7]=='-' and s[10]=='T' and s[13]==':' and s[16]==':' and s[19]=='Z' and (s[:4]+s[5:7]+s[8:10]+s[11:13]+s[14:16]+s[17:19]).isdigit() and 1<=int(s[5:7])<=12 and 1<=int(s[8:10])<=31 and int(s[11:13])<=23 and int(s[14:16])<=59 and int(s[17:19])<=60 and 946684800 <= calendar.timegm((int(s[:4]),int(s[5:7]),int(s[8:10]),int(s[11:13]),int(s[14:16]),int(s[17:19]))) <= time.time()+300))(d.get('started_at')) and (d.get('build') is None or (isinstance(d.get('build'),str) and d.get('build').strip())) and (d.get('commit') is None or (isinstance(d.get('commit'),str) and d.get('commit').strip())) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True and not v.get('error')) for v in d.get('checks').values()))) and d.get('error_code') is None and d.get('code') in (None,200) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) and (x.get('ok') is None or x.get('ok') is True) and type(x.get('down')) in (bool,type(None)) and x.get('down') is not True and not x.get('error') for x in d.get('dependencies'))))")"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (lambda v: v is None or (isinstance(v,str) and len(v.split('-')[0].split('.'))>=3 and all(p.isdigit() and int(p)<=9999 for p in v.split('-')[0].split('.')[:3])))(d.get('version')) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') <= 3155760000)) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') <= 3155760000)) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and 0 <= d.get('ready_count') <= 1000000)) and (lambda st,up: st is None or (type(st) in (int,float) and 946684800 <= st <= time.time()+300 and (type(up) not in (int,float) or abs(time.time()-st-up) <= 300)))(d.get('started_at_unix'), d.get('uptime_secs')) and (lambda s: s is None or (isinstance(s,str) and len(s)==20 and s[4]=='-' and s[7]=='-' and s[10]=='T' and s[13]==':' and s[16]==':' and s[19]=='Z' and (s[:4]+s[5:7]+s[8:10]+s[11:13]+s[14:16]+s[17:19]).isdigit() and 1<=int(s[5:7])<=12 and 1<=int(s[8:10])<=31 and int(s[11:13])<=23 and int(s[14:16])<=59 and int(s[17:19])<=60 and 946684800 <= calendar.timegm((int(s[:4]),int(s[5:7]),int(s[8:10]),int(s[11:13]),int(s[14:16]),int(s[17:19]))) <= time.time()+300))(d.get('started_at')) and (d.get('build') is None or (isinstance(d.get('build'),str) and d.get('build').strip())) and (d.get('commit') is None or (isinstance(d.get('commit'),str) and d.get('commit').strip())) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True and not v.get('error')) for v in d.get('checks').values()))) and d.get('error_code') is None and d.get('code') in (None,200) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) and (x.get('ok') is None or x.get('ok') is True) and type(x.get('down')) in (bool,type(None)) and x.get('down') is not True and not x.get('error') for x in d.get('dependencies')))) and (lambda sa,su,up,ups: (lambda epoch: (up is None or ups is None or type(up) not in (int,float) or type(ups) not in (int,float) or abs(up-ups) <= 2) and (epoch is None or su is None or type(su) not in (int,float) or abs(epoch-su) <= 2) and (epoch is None or all(type(u) not in (int,float) or abs(time.time()-epoch-u) <= 300 for u in (up,ups))) and (su is None or type(su) not in (int,float) or type(up) not in (int,float) or abs(time.time()-su-up) <= 300))(calendar.timegm((int(sa[:4]),int(sa[5:7]),int(sa[8:10]),int(sa[11:13]),int(sa[14:16]),int(sa[17:19]))) if isinstance(sa,str) and len(sa)==20 and (sa[:4]+sa[5:7]+sa[8:10]+sa[11:13]+sa[14:16]+sa[17:19]).isdigit() else None))(d.get('started_at'),d.get('started_at_unix'),d.get('uptime'),d.get('uptime_secs'))")"
 # The health body is server-derived like the values
 # wave 117 sanitised; printing it raw let a newline
 # inject fake PASS lines (wave 118 batch C).

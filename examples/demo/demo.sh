@@ -317,20 +317,36 @@ assert_ctype() { # $1 = expected media type, headers in $HDRS
 # a Date years stale, and a content-length past
 # the demo's own bounds (or on the chunked stream)
 # completed the demo beside them, dashboard beat
-# included.
+# included. Wave 140 batch C: invented names
+# outside every banned family (x-openai-*/x-llm-*/
+# x-banana, x-vercel-*/x-cache-status, origin /
+# transfer-encoding echoes, underscore names) and
+# a status line stating 200 Banana or an interim
+# 103 completed the demo beside them; the header
+# vocabulary is closed and a stated status line
+# is the 200 served (proof.sh twin).
 assert_headers_clean() { # $1 = plain|dashboard|chat|messages|stream
     python3 - "$HDRS" "$1" <<'PYEOF' || fail "stated headers are not the router's own ($1 beat)"
 import calendar, re, sys, time
 raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 surface = sys.argv[2]
 seen = {}
+status_lines = []
 for line in raw.splitlines():
-    if not line or line.startswith("HTTP/"):
+    if not line:
+        continue
+    if line.startswith("HTTP/"):
+        status_lines.append(line.strip())
         continue
     assert line[:1] not in (" ", "\t"), line
     name, sep, value = line.partition(":")
-    if sep:
-        seen.setdefault(name.strip().lower(), []).append(value.strip())
+    assert sep and name == name.strip(), line
+    seen.setdefault(name.lower(), []).append(value.strip())
+assert len(status_lines) <= 1, status_lines
+assert not status_lines or status_lines[0] in (
+    "HTTP/1.1 200 OK", "HTTP/1.1 200",
+    "HTTP/1.0 200 OK", "HTTP/1.0 200",
+    "HTTP/2 200", "HTTP/3 200"), status_lines
 def stated(name):
     values = seen.get(name, [])
     assert len(values) <= 1, (name, values)
@@ -403,6 +419,20 @@ for name in seen:
         "helicone-", "x-helicone-", "x-quota-",
         "x-credits-", "grpc-", "x-aspnet-",
         "x-drupal-", "x-azure-", "x-goog-")), name
+known_headers = known_vibe | {
+    "content-type", "content-length", "date",
+    "cache-control", "x-content-type-options",
+    "x-accel-buffering", "x-request-id",
+    "transfer-encoding",
+    "content-security-policy",
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-reset-requests",
+    "anthropic-ratelimit-requests-limit",
+    "anthropic-ratelimit-requests-remaining",
+    "anthropic-ratelimit-requests-reset"}
+for name in seen:
+    assert name in known_headers, name
 for name in ("www-authenticate", "allow",
              "content-disposition", "vary", "tracestate",
              "baggage", "x-vibe-tags", "x-litellm-tags",
@@ -471,6 +501,9 @@ else:
     assert csp is None, csp
 nosniff = stated("x-content-type-options")
 assert nosniff is None or nosniff == "nosniff", nosniff
+transfer = stated("transfer-encoding")
+assert transfer is None or (transfer == "chunked"
+    and surface == "stream"), transfer
 cache_control = stated("cache-control")
 if surface in ("dashboard", "stream"):
     assert cache_control in (None, "no-cache"), cache_control
