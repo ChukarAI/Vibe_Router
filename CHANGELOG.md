@@ -6,6 +6,22 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 132 numbers/deploy**: binary
+  17,766,200 bytes (17.77 MB / 16.94 MiB, sha256
+  `b0829d7c...96e7f`), 2984 tests listed (2983
+  pass in the full run; sole failure the
+  sandbox UDP-loopback environmental test),
+  local models 63 entries
+  (23 stated tier: strong 7, standard 12,
+  weak 4; 51 latency p50, 52 offer), Rust
+  297,995 lines (crates .rs). Local deploy runs
+  the wave-132 binary (sha256 verified):
+  assignment 200, models 200, all roles ready
+  `observed_success`; one bounded `daily-free`
+  completion answered exact OK in 2.48s.
+  External VM runs the wave-132 binary too
+  (fs/uploads, sha256 verified; assignment
+  with key 200, without key 401, groq exact OK).
 - **Wave 131 numbers/deploy**: binary
   17,752,824 bytes (17.75 MB / 16.93 MiB, sha256
   `8bed1f99...1ec7`), 2978 tests listed (2977
