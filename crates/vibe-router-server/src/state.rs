@@ -1538,12 +1538,26 @@ impl std::fmt::Display for StorageReadError {
 /// while the retry the 503 invites is the next
 /// poll, whose flush succeeds. A dead writer
 /// ("usage writer stopped") and a real insert
-/// failure stay terminal.
+/// failure stay terminal. Wave 138 batch B:
+/// SQLite's own lock verdict matched no arm - a
+/// lock held outside the process (a second
+/// instance, an operator sqlite3 session, a backup
+/// holding BEGIN EXCLUSIVE) surfaces only after
+/// the busy timeout as rusqlite's "database is
+/// locked" / "database table is locked" under the
+/// query/backend prefixes, and answered terminal
+/// 500 for the same wedged lock the internal
+/// deadline shapes answer retryable 503 for (the
+/// flight backoff it armed kept answering 500
+/// after the holder released). A malformed image
+/// and a missing table stay terminal.
 pub(crate) fn storage_read_error_from_message(message: String) -> StorageReadError {
     if message.contains("timed out waiting for the storage lock")
         || message.contains("behind a wedged storage lock")
         || message.contains("behind a wedged writer")
         || message.contains("flush timed out")
+        || message.contains("database is locked")
+        || message.contains("database table is locked")
     {
         StorageReadError::StillComputing(message)
     } else {

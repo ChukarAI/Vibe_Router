@@ -29738,6 +29738,72 @@ mod wave24_admin_tests {
         }
     }
 
+    /// Wave 138 batch B: SQLite's own lock verdict
+    /// matched no classifier arm. Every internal wedge
+    /// states its deadline in the router's words
+    /// (waves 123-126), but a lock held outside the
+    /// process - a second instance, an operator
+    /// sqlite3 session, a backup holding BEGIN
+    /// EXCLUSIVE - surfaces only after the 5s busy
+    /// timeout as rusqlite's "database is locked" /
+    /// "database table is locked", wrapped by the
+    /// query/backend prefixes. That answered terminal
+    /// 500 `persistence_failed` on the poll, admin,
+    /// and models surfaces for the same wedged lock
+    /// the internal shapes answer retryable 503 for,
+    /// and the flight backoff it armed kept answering
+    /// 500 after the holder released. The retry the
+    /// 503 invites is the next poll, which succeeds
+    /// once the external holder lets go. A malformed
+    /// image and a missing table stay terminal.
+    #[tokio::test]
+    async fn sqlite_locked_retryable_wave138() {
+        for detail in [
+            "query failed: database is locked",
+            "sqlite: database table is locked",
+            "storage backend unavailable: usage writer dropped 1 accepted \
+             row(s) in total; most recent: usage insert failed after 3 \
+             attempts: query failed: database is locked",
+        ] {
+            let typed = crate::state::storage_read_error_from_message(detail.to_string());
+            assert!(
+                matches!(typed, crate::state::StorageReadError::StillComputing(_)),
+                "{detail}"
+            );
+            let resp = persistence_error(detail);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{detail}");
+            assert_eq!(
+                resp.headers().get(header::RETRY_AFTER).unwrap(),
+                "1",
+                "{detail}"
+            );
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], "service_unavailable", "{body}");
+            let resp = openai_persistence_error(detail);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{detail}");
+            assert!(
+                !body_json(resp).await.to_string().contains("locked"),
+                "detail leaked"
+            );
+        }
+        for detail in [
+            "query failed: database disk image is malformed",
+            "sqlite: no such table: usage",
+        ] {
+            let typed = crate::state::storage_read_error_from_message(detail.to_string());
+            assert!(
+                matches!(typed, crate::state::StorageReadError::Failed(_)),
+                "{detail}"
+            );
+            let resp = persistence_error(detail);
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{detail}");
+            assert!(
+                resp.headers().get(header::RETRY_AFTER).is_none(),
+                "{detail}"
+            );
+        }
+    }
+
     /// Wave 127 batch B: the models listing/retrieve
     /// error arm flattened every build failure to
     /// terminal 500 `persistence_failed` - including a
