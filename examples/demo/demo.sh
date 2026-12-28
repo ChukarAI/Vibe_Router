@@ -1291,6 +1291,13 @@ assert isinstance(resp, dict) and not resp.get("error"), resp
 # usage figures beside the exact expected content
 # completed the demo (the proof.sh twin).
 assert resp.get("object") in (None, "chat.completion"), resp
+# Wave 142 batch C (proof.sh twin): the internal
+# stated-prompt marker and a usage.cost_details
+# breakdown are stripped on every surface; either
+# beside the exact expected content completed the
+# demo, as did a created of 0 (epoch) beside the
+# judged future bound.
+assert resp.get("_vibe_stated_prompt") is None, resp
 # Wave 134 batch C: a body stating another model
 # than the beat requested completed the demo (the
 # router rewrites `model` to the requested name).
@@ -1313,10 +1320,13 @@ for key in ("id", "model"):
 import time as _time
 assert resp.get("created") is None or (
     type(resp.get("created")) is int
-    and 0 <= resp.get("created") <= _time.time() + 604800), resp
+    and 946684800 <= resp.get("created")
+    <= _time.time() + 604800), resp
 assert resp.get("service_tier") in (
     None, "auto", "default", "flex", "priority", "scale"), resp
 usage = resp.get("usage")
+assert not isinstance(usage, dict) \
+    or usage.get("cost_details") is None, resp
 assert usage is None or (isinstance(usage, dict) and all(
     usage.get(k) is None
     or (type(usage.get(k)) is int and usage.get(k) >= 0)
@@ -1546,6 +1556,12 @@ for raw_line in sys.stdin:
         event_type = value
     elif field == "data":
         data_lines.append(value if sep else "")
+    else:
+        # Wave 142 batch C (proof.sh twin): an
+        # id:/retry: framing field completed the
+        # demo; the router states data frames and
+        # comment keep-alives only.
+        event_type = "error"
 if data_lines or event_type:
     events.append((event_type, "\n".join(data_lines)))
 for event_type, payload in events:
@@ -1582,6 +1598,7 @@ for event_type, payload in events:
     # earns.
     assert isinstance(frame, dict), frame
     assert not frame.get("error") and frame.get("type") is None, frame
+    assert frame.get("_vibe_stated_prompt") is None, frame
     assert frame.get("object") in (None, "chat.completion.chunk"), frame
     # Wave 134 batch C: frames naming another model
     # than requested completed the demo.
@@ -1604,6 +1621,14 @@ for event_type, payload in events:
     # restated created is not judged: the mock
     # stamps it per chunk.)
     fingerprint = frame.get("system_fingerprint")
+    # Wave 142 batch C (proof.sh twin): a
+    # fingerprint restated differently mid-stream
+    # completed the demo (created stays unjudged:
+    # the mock stamps it per chunk).
+    if fingerprint is not None:
+        assert frame_identity.setdefault(
+            "system_fingerprint",
+            fingerprint) == fingerprint, frame
     assert fingerprint is None or (
         isinstance(fingerprint, str)
         and fingerprint.strip(" \t\r\n\u00ad\u200b\u200c\u200d\ufeff")), frame
@@ -1612,11 +1637,12 @@ for event_type, payload in events:
     import time as _time
     assert frame.get("created") is None or (
         type(frame.get("created")) is int
-        and 0 <= frame.get("created")
+        and 946684800 <= frame.get("created")
         <= _time.time() + 604800), frame
     usage = frame.get("usage")
     if usage is not None:
         assert isinstance(usage, dict), frame
+        assert usage.get("cost_details") is None, frame
         for key in ("prompt_tokens", "completion_tokens",
                     "total_tokens", "cost_micros"):
             value = usage.get(key)
@@ -1750,6 +1776,7 @@ print("  type:", resp.get("type"), " model:", resp.get("model"))
 print("  content:  " + text)
 assert not resp.get("error"), resp
 assert resp.get("type") == "message", resp
+assert resp.get("_vibe_stated_prompt") is None, resp
 assert resp.get("model") in (None, "demo"), resp
 # Wave 131 batch C: numeric id/model/stop_sequence
 # and a numeric text block beside the expected
@@ -1790,6 +1817,8 @@ assert all(isinstance(b, dict) and b.get("type") in (
 # Wave 130 batch C: negative usage figures beside
 # the expected text completed the demo.
 usage = resp.get("usage")
+assert not isinstance(usage, dict) \
+    or usage.get("cost_details") is None, resp
 assert usage is None or (isinstance(usage, dict) and all(
     usage.get(k) is None
     or (type(usage.get(k)) is int and usage.get(k) >= 0)
@@ -1895,6 +1924,8 @@ assert resp.get("model") is None or (
     and resp.get("model").strip(
         " \t\r\n\u00ad\u200b\u200c\u200d\ufeff")), resp
 usage = resp.get("usage")
+assert not isinstance(usage, dict) \
+    or usage.get("cost_details") is None, resp
 assert usage is None or (isinstance(usage, dict) and all(
     usage.get(k) is None
     or (type(usage.get(k)) is int and usage.get(k) >= 0)
