@@ -9469,7 +9469,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
 fi
 case "$url" in
   */health/live|*/health/ready) out='{"ok":true}' ;;
@@ -9756,7 +9756,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
 fi
 case "$url" in
   */health/live|*/health/ready) out='{"status":"error"}' ;;
@@ -9945,7 +9945,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
 fi
 case "$url" in
   */health/live|*/health/ready) out='{health}' ;;
@@ -15619,7 +15619,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
 fi
 case "$url" in
   */health/live|*/health/ready) out='{{"status":"ok"}}' ;;
@@ -15757,7 +15757,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
 fi
 case "$url" in
   */health/live|*/health/ready) out='{{"status":"ok"}}' ;;
@@ -16018,7 +16018,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ] && [ "$PROOF_STUB_MODE" != "noreqid" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
 fi
 roles='{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}'
 models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
@@ -16308,7 +16308,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
 fi
 assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
 models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
@@ -16471,7 +16471,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
 fi
 assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
 models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
@@ -16671,7 +16671,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
 fi
 assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
 models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
@@ -16887,9 +16887,9 @@ done
 if [ -n "$hdrs" ]; then
   case "$PROOF_STUB_MODE" in
     no_provider_hdr)
-      printf 'x-vibe-request-id: req-1\r\n' > "$hdrs" ;;
+      printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\n' > "$hdrs" ;;
     *)
-      printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs" ;;
+      printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs" ;;
   esac
 fi
 assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
@@ -17146,11 +17146,11 @@ esac
 if [ -n "$hdrs" ]; then
   case "$PROOF_STUB_MODE" in
     dup_hdr)
-      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vibe-router-provider: stub\r\n\r\n' "$ctype" > "$hdrs" ;;
+      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\nx-vibe-router-provider: stub\r\n\r\n' "$ctype" > "$hdrs" ;;
     invis_hdr)
-      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-vibe-router-provider: \342\200\213\r\n\r\n' "$ctype" > "$hdrs" ;;
+      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: \342\200\213\r\nx-vr-provider: \342\200\213\r\n\r\n' "$ctype" > "$hdrs" ;;
     *)
-      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n\r\n' "$ctype" > "$hdrs" ;;
+      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs" ;;
   esac
 fi
 case "$url" in
@@ -17364,7 +17364,7 @@ data: [DONE]
     usage='{{"rows":[{{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":999,"completion_tokens":888,"total_tokens":-1,"cost_micros":-5,"cost":"banana","failovers":0,"route":{{"v":1,"combo":"m","served":"zzz/model","chain_len":1,"failovers":0,"attempts":[{{"candidate":"a","provider":"stub","model":"m"}},{{"candidate":"b","provider":"stub","model":"m"}}]}}}}]}}' ;;
 esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
 fi
 case "$url" in
   */health/*) out=$health ;;
@@ -17578,8 +17578,11 @@ data: [DONE]
   usage_rel)
     usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","served_model":"other/model","prompt_tokens":5,"completion_tokens":1,"total_tokens":999,"cached":true,"failovers":0,"latency_ms":1,"ttft_ms":1,"route":{"v":1,"combo":"m","combo_strategy":"fallback","served":"stub/model","chain_len":1,"fell_back_past":5,"failovers":0,"attempts":[{"candidate":"stub/model","provider":"stub","model":"model","outcome":"banana","verdict":"banana","index":5,"contacted":false,"sends":0}],"affinity":{"outcome":"banana","source":"banana","promoted_from_index":5}}}]}' ;;
 esac
+case "$url" in
+  */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra='' ;;
+esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
 fi
 case "$url" in
   */health/*) out=$health ;;
@@ -17674,6 +17677,231 @@ fi"##;
             "seen_indexes",
             "free-tiers",
             "charset utf-8",
+        ] {
+            assert!(demo.contains(needle), "demo judges {needle:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave135_proof_pairing_never_stated_relations() {
+        // Wave 135 batch C: wave 134 judged the stated
+        // headers and figure relations, but the next
+        // layer beside them scored a full 9/9 against a
+        // hostile stub: short aliases stated without
+        // their long twins, headers the proof never
+        // earns (deadline/tags/trace echoes it never
+        // presented, count-tokens/export/retry-after
+        // on a served 200, x-accel-buffering on JSON),
+        // token/generic/Anthropic-on-chat rate-limit
+        // trios the gateway strips rather than stamps
+        // with resets past the 60s window and a limit
+        // of 0, guardrails action without matches/
+        // kinds, a served-model with no failover
+        // count, a latency of "007", an unsorted
+        // duplicate dropped-fields list, and telemetry
+        // riding the plain health/assignment/catalog/
+        // usage surfaces; health error_code/code beside
+        // ok with checks/dependency error and down;
+        // assignment refreshed_at in year 2999 with
+        // second 60 and a banana suffix beside an
+        // off-grid quality_score; catalog created in
+        // year 2286, off-grid quality, fractional
+        // latency, success_samples with no success
+        // rate, ttft with no measured samples, and an
+        // rpm reset past the window; completion/
+        // responses/stream created in year 2286 with
+        // service_tier "banana", a responses
+        // max_output_tokens past the requested cap,
+        // a stream frame created in year 2286, and a
+        // messages usage service_tier "banana"; and a
+        // usage row with ts_ms in year 2286, unpriced
+        // beside a positive cost, flat combo_strategy
+        // "banana" with sticky_limit -3, a deadline
+        // trail never presented, a served attempt
+        // stating verdict fallback beside status 500,
+        // and affinity promoted past its chain.
+        // demo.sh carried the same gaps on every beat;
+        // its headers are judged per beat now.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave135");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -D) hdrs=$a ;;
+    -d) body=$a ;;
+    -o) outfile=$a ;;
+  esac
+  prev=$a
+  url=$a
+done
+cat >/dev/null
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion='{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}'
+responses='{"id":"resp_1","object":"response","created_at":1700000000,"model":"m","status":"completed","incomplete_details":null,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK"}]}],"output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}'
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health='{"status":"ok"}'
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream='data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+'
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream' ;; esac
+extra=''
+plain_extra=''
+case "$PROOF_STUB_MODE" in
+  hdr_never)
+    # deadline/tags/trace/count/export/retry-after/accel on json,
+    # tokens+generic+anthropic-on-chat ratelimit trios, guardrails
+    # action alone, served-model without failovers, latency 007
+    extra='x-vibe-deadline-ms: 5000\r\nx-vibe-router-tags: banana\r\nx-vibe-count-tokens: native\r\nx-vibe-export-rows: 3\r\nx-vibe-export-truncated: false\r\nretry-after: 5\r\nx-accel-buffering: no\r\nx-vibe-trace-id: 0123456789abcdef0123456789abcdef\r\ntraceparent: 00-0123456789abcdef0123456789abcdef-0123456789abcdef-01\r\nx-ratelimit-limit-tokens: 100\r\nx-ratelimit-remaining-tokens: 99\r\nx-ratelimit-reset-tokens: 30s\r\nx-ratelimit-limit: 100\r\nx-ratelimit-remaining: 99\r\nx-ratelimit-reset: 30s\r\nanthropic-ratelimit-requests-limit: 100\r\nanthropic-ratelimit-requests-remaining: 99\r\nanthropic-ratelimit-requests-reset: 2030-01-01T00:00:00Z\r\nx-vibe-guardrails-action: none\r\nx-vr-guardrails-action: none\r\nx-vibe-router-served-model: stub/model\r\nx-vr-served-model: stub/model\r\nx-vibe-router-latency-ms: 007\r\nx-vr-latency-ms: 007\r\nx-vibe-dropped-fields: zzz,aaa,aaa\r\n' ;;
+  hdr_pair)
+    # short aliases without long twins; ratelimit reset alone,
+    # limit 0, reset 61s/2m0s forms beside a consistent trio
+    extra='x-vr-cache: MISS\r\nx-vr-failovers: 0\r\nx-vr-cost-micros: 0\r\nx-ratelimit-limit-requests: 0\r\nx-ratelimit-remaining-requests: 0\r\nx-ratelimit-reset-requests: 61s\r\n' ;;
+  hdr_reset)
+    extra='x-ratelimit-limit-requests: 100\r\nx-ratelimit-remaining-requests: 99\r\nx-ratelimit-reset-requests: 2m0s\r\n' ;;
+  plain_hdr)
+    plain_extra='x-vibe-router-cache: MISS\r\nx-vr-cache: MISS\r\nx-vibe-router-latency-ms: 1\r\nx-vr-latency-ms: 1\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\nx-ratelimit-limit-requests: 100\r\nx-ratelimit-remaining-requests: 99\r\nx-ratelimit-reset-requests: 30s\r\n' ;;
+  health_rel)
+    health='{"status":"ok","error_code":"banana","code":500,"checks":{"storage":{"status":"ok","error":"down"}},"dependencies":[{"name":"db","status":"ok","down":true,"error":"x"}]}' ;;
+  assign_rel)
+    role2='{"model":"m","status":"ready","tier":"strong","quality_score":0.1234,"context_window":null,"context_window_defaulted":false,"readiness":{"basis":"observed_success"}}'
+    assign="{\"refreshed_at\":\"2999-01-01T00:00:60banana\",\"roles\":{\"boss\":$role2,\"code\":$role2,\"debug\":$role2,\"chat\":$role2}}" ;;
+  catalog_rel)
+    models='{"object":"list","data":[{"id":"a/m","object":"model","owned_by":"a","created":9999999999,"quality_score":0.1234,"latency_p50_ms":1.5,"samples":10,"success_samples":5,"rpm_used":1,"rpm_limit":10,"rpm_reset_after_ms":999999},{"id":"b/m","object":"model","owned_by":"b","created":9999999999,"ttft_p50_ms":1,"ttft_samples":5}]}' ;;
+  completion_rel)
+    completion='{"id":"chatcmpl-1","object":"chat.completion","created":9999999999,"model":"m","service_tier":"banana","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}' ;;
+  responses_rel)
+    responses='{"id":"resp_1","object":"response","created_at":9999999999,"model":"m","status":"completed","incomplete_details":null,"max_output_tokens":999999,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK"}]}],"output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}' ;;
+  messages_rel)
+    messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1,"service_tier":"banana"}}' ;;
+  stream_rel)
+    stream='data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":9999999999,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}
+
+data: [DONE]
+
+' ;;
+  usage_rel)
+    usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1,"ts_ms":9999999999999,"unpriced":true,"cost_micros":500,"combo_strategy":"banana","sticky_limit":-3,"route":{"v":1,"combo":"m","chain_len":1,"served":"stub/model","fell_back_past":0,"failovers":0,"deadline_source":"client","deadline_ms":5000,"attempts":[{"candidate":"stub/model","provider":"stub","model":"model","outcome":"served","verdict":"fallback","status":500,"index":0,"contacted":true,"sends":1}],"affinity":{"outcome":"promoted","source":"prefix","promoted_from_index":5}}}]}' ;;
+esac
+case "$url" in
+  */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra="$plain_extra" ;;
+esac
+if [ -n "$hdrs" ]; then
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
+fi
+case "$url" in
+  */health/*) out=$health ;;
+  */v1/assignment) out=$assign ;;
+  */v1/models) out=$models ;;
+  */v1/responses) out=$responses ;;
+  */v1/messages) out=$messages ;;
+  */api/usage/recent*) out=$usage ;;
+  */v1/chat/completions)
+    case "$body" in
+      *'"stream": true'*|*'"stream":true'*) out=$stream ;;
+      *) out=$completion ;;
+    esac ;;
+  *) out='{}' ;;
+esac
+if [ -n "$outfile" ]; then
+  printf '%s' "$out" > "$outfile"
+  printf '200'
+else
+  printf '%s\n200' "$out"
+fi"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for (mode, needle) in [
+            (
+                "hdr_never",
+                "FAIL completion 200 carried malformed stated headers",
+            ),
+            (
+                "hdr_pair",
+                "FAIL completion 200 carried malformed stated headers",
+            ),
+            (
+                "hdr_reset",
+                "FAIL completion 200 carried malformed stated headers",
+            ),
+            ("plain_hdr", "FAIL health/live"),
+            ("health_rel", "FAIL health/live"),
+            ("assign_rel", "FAIL assignment roles not all ready"),
+            ("catalog_rel", "FAIL catalog empty or malformed"),
+            ("completion_rel", "FAIL completion 200 but empty content"),
+            ("responses_rel", "FAIL responses 200 but empty text"),
+            ("messages_rel", "FAIL messages 200 but empty text"),
+            ("stream_rel", "FAIL stream verdict=error-frame"),
+            ("usage_rel", "FAIL usage row lookup status=200"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(needle),
+                "{mode} must fail with {needle:?}: {text}"
+            );
+        }
+        // demo.sh twins (static: the demo beats run
+        // against the real binary in the gate).
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        for needle in [
+            "assert_headers_clean plain",
+            "assert_headers_clean chat",
+            "assert_headers_clean messages",
+            "assert_headers_clean stream",
+            "stated headers are not the router's own",
+            "\"standard\", \"priority\"",
         ] {
             assert!(demo.contains(needle), "demo judges {needle:?}");
         }
@@ -18392,9 +18620,7 @@ fi"##;
         );
         let proof = read("scripts/proof.sh");
         assert!(
-            proof.contains(
-                "type(m.get('latency_p50_ms')) in (int,float) and 0 <= m.get('latency_p50_ms') < float('inf')"
-            ),
+            proof.contains("type(m.get('latency_p50_ms')) is int and m.get('latency_p50_ms') >= 0"),
             "proof counts a present 0 ms latency: {proof}"
         );
         let readme = read("README.md");

@@ -717,15 +717,35 @@ req() {
 # export-truncated "banana", and a content-type
 # charset of "banana". The affinity vocabulary also
 # missed "spilled", which the router does state, so
-# an honest spilled serve failed every step.
-headers_ok() { # $1 = expected media type
-  python3 - "$HDRS" "$1" <<'PYEOF'
-import re, sys, unicodedata
+# an honest spilled serve failed every step. Wave 135
+# batch C: the next layer beside them scored 9/9 too
+# — short aliases stated without their long twins
+# (the router inserts both or neither), headers the
+# proof request never earns (a deadline/tags/trace
+# echo it never presented, count-tokens/export/
+# retry-after on a served 200, x-accel-buffering on
+# JSON), token/generic rate-limit trios the gateway
+# strips rather than stamps (only the requests trio
+# states, in the surface's spelling, reset bounded
+# by the 60s window), guardrails action stated
+# without its matches/kinds, a served-model with no
+# failover count beside it, a latency of "007"
+# (figures state canonically), an unsorted duplicate
+# dropped-fields list, telemetry/rate-limit headers
+# riding the plain health/assignment/catalog/usage
+# surfaces (inference outcomes only; the provider/
+# request-id pair stays tolerated there for older
+# stubs), and a content-type parameter the router
+# never states beside its charset.
+headers_ok() { # $1 = expected media type, $2 = surface
+  python3 - "$HDRS" "$1" "$2" <<'PYEOF'
+import calendar, re, sys, time, unicodedata
 try:
     raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 except Exception:
     sys.exit(0)
 expected = sys.argv[2]
+surface = sys.argv[3]
 seen = {}
 invisible = set("\u00ad\u034f\u115f\u1160\u180e\u2800\u3164\uffa0")
 def visible(value):
@@ -810,6 +830,59 @@ for tail in ("action", "matches", "kinds"):
     short_v = stated("x-vr-guardrails-" + tail)
     if long_v is not None and short_v is not None and long_v != short_v:
         sys.exit(1)
+# Alias twins state together or not at all: every
+# attach site inserts the long and short spelling in
+# one breath (wave 135 batch C).
+for tail in ("provider", "served-model", "failovers",
+             "latency-ms", "cache", "cost-micros",
+             "affinity", "combo-strategy", "caveman",
+             "rtk-saved-bytes"):
+    if ((stated("x-vibe-router-" + tail) is None)
+            != (stated("x-vr-" + tail) is None)):
+        sys.exit(1)
+for tail in ("action", "matches", "kinds"):
+    if ((stated("x-vibe-guardrails-" + tail) is None)
+            != (stated("x-vr-guardrails-" + tail) is None)):
+        sys.exit(1)
+if ((stated("x-vibe-request-id") is None)
+        != (stated("x-request-id") is None)):
+    sys.exit(1)
+# Headers this proof never earns: it presents no
+# deadline, tags, or trace context (the echoes strip
+# instead of inventing one), never calls count-tokens
+# or export, and every step here is a served 200, so
+# no retry-after rides either (wave 135 batch C).
+for name in ("x-vibe-deadline-ms", "x-vibe-router-tags",
+             "x-vibe-count-tokens", "x-vibe-export-rows",
+             "x-vibe-export-truncated",
+             "x-vibe-export-retention-truncated",
+             "retry-after", "x-vibe-trace-id",
+             "traceparent"):
+    if stated(name) is not None:
+        sys.exit(1)
+# Plain surfaces (health/assignment/catalog/usage)
+# carry no inference telemetry or rate-limit state;
+# the provider/request-id pair stays tolerated there
+# for older stubs and proxies (wave 135 batch C).
+if surface == "plain":
+    for prefix in ("x-vibe-router-", "x-vr-"):
+        for tail in ("served-model", "failovers",
+                     "latency-ms", "cache", "cost-micros",
+                     "affinity", "combo-strategy",
+                     "caveman", "rtk-saved-bytes"):
+            if stated(prefix + tail) is not None:
+                sys.exit(1)
+    for prefix in ("x-vibe-guardrails-", "x-vr-guardrails-"):
+        for tail in ("action", "matches", "kinds"):
+            if stated(prefix + tail) is not None:
+                sys.exit(1)
+    for name in ("x-vibe-response-healed",
+                 "x-vibe-response-healed-kinds",
+                 "x-vibe-dropped-fields",
+                 "x-vibe-finish-reason-normalized",
+                 "x-accel-buffering"):
+        if stated(name) is not None:
+            sys.exit(1)
 if (stated("x-request-id") is not None
         and stated("x-vibe-request-id") is not None
         and stated("x-request-id") != stated("x-vibe-request-id")):
@@ -819,10 +892,14 @@ if ctype is not None:
     media = ctype.split(";", 1)[0].strip().lower()
     if media != expected:
         sys.exit(1)
+    param_names = []
     for param in ctype.split(";")[1:]:
         pname, eq, pvalue = param.partition("=")
-        if eq and pname.strip().lower() == "charset" and (
-                pvalue.strip().strip('"').lower() != "utf-8"):
+        pname = pname.strip().lower()
+        if not eq or pname != "charset" or pname in param_names:
+            sys.exit(1)
+        param_names.append(pname)
+        if pvalue.strip().strip('"').lower() != "utf-8":
             sys.exit(1)
 for name in ("x-vibe-request-id", "x-request-id",
              "x-vibe-router-provider", "x-vr-provider"):
@@ -840,18 +917,22 @@ for name in ("x-vibe-router-cache", "x-vr-cache"):
     value = stated(name)
     if value is not None and value not in ("HIT", "MISS"):
         sys.exit(1)
+def canonical_int(value, positive=False):
+    return (value.isdigit() and str(int(value)) == value
+            and int(value) <= 18446744073709551615
+            and (not positive or int(value) > 0))
 for name in ("x-vibe-router-cost-micros", "x-vr-cost-micros",
              "x-vibe-router-latency-ms", "x-vr-latency-ms",
              "x-vibe-router-failovers", "x-vr-failovers",
-             "x-vibe-guardrails-matches", "x-vr-guardrails-matches",
-             "x-vibe-export-rows"):
+             "x-vibe-guardrails-matches",
+             "x-vr-guardrails-matches"):
     value = stated(name)
-    if value is not None and not value.isdigit():
+    if value is not None and not canonical_int(value):
         sys.exit(1)
 for name in ("x-vibe-router-rtk-saved-bytes",
-             "x-vr-rtk-saved-bytes", "x-vibe-deadline-ms"):
+             "x-vr-rtk-saved-bytes"):
     value = stated(name)
-    if value is not None and not (value.isdigit() and int(value) > 0):
+    if value is not None and not canonical_int(value, True):
         sys.exit(1)
 for name in ("x-vibe-router-combo-strategy", "x-vr-combo-strategy"):
     value = stated(name)
@@ -933,6 +1014,14 @@ for kinds_name, matches_name, action_name in (
     if action == "warn" and matches is not None and int(matches) == 0 \
             and not (kinds and "unscannable_text" in kinds):
         sys.exit(1)
+# The guardrails trio states together: a scanned
+# answer reports action, matches, and kinds in one
+# breath, clean scans included (wave 135 batch C).
+guard_trio = [stated("x-vibe-guardrails-" + tail)
+              for tail in ("action", "matches", "kinds")]
+if any(v is not None for v in guard_trio) and \
+        any(v is None for v in guard_trio):
+    sys.exit(1)
 healed = stated("x-vibe-response-healed")
 if healed is not None and healed not in ("true", "false"):
     sys.exit(1)
@@ -946,90 +1035,105 @@ if healed_kinds is not None:
         sys.exit(1)
 if healed == "true" and healed_kinds is None:
     sys.exit(1)
-for name in ("x-vibe-export-truncated",
-             "x-vibe-export-retention-truncated"):
-    value = stated(name)
-    if value is not None and value not in ("true", "false"):
-        sys.exit(1)
 accel = stated("x-accel-buffering")
-if accel is not None and accel != "no":
-    sys.exit(1)
-retry_after = stated("retry-after")
-if retry_after is not None and not (
-        retry_after.isdigit()
-        or re.fullmatch(r"[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} "
-                        r"\d{4} \d{2}:\d{2}:\d{2} GMT",
-                        retry_after)):
+if accel is not None and (accel != "no" or surface != "stream"):
     sys.exit(1)
 normalized = stated("x-vibe-finish-reason-normalized")
 if normalized is not None and normalized != "tool_calls":
     sys.exit(1)
-count_tokens = stated("x-vibe-count-tokens")
-if count_tokens is not None and count_tokens not in ("native", "estimate"):
+# Dropped fields state as the canonical sorted,
+# deduplicated, capped name list (the +more overflow
+# sentinel only in the last slot).
+dropped = stated("x-vibe-dropped-fields")
+if dropped is not None:
+    names = dropped.split(",")
+    body_names = names[:-1] if names and names[-1] == "+more" else names
+    if (not names or len(names) > 16
+            or body_names != sorted(set(body_names))
+            or any(not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", n)
+                   for n in body_names)):
+        sys.exit(1)
+# Rate-limit state: the gateway stamps only its own
+# per-key requests trio, in the surface spelling
+# (Anthropic on messages, OpenAI elsewhere), and
+# strips every token/generic/input/output name a
+# relayed upstream might state (wave 135 batch C).
+# The reset is bounded by the 60-second window:
+# 1s..59s or exactly 1m0s, an RFC 3339 instant near
+# now on the Anthropic spelling.
+for trio in (("x-ratelimit-limit-tokens",
+              "x-ratelimit-remaining-tokens",
+              "x-ratelimit-reset-tokens"),
+             ("anthropic-ratelimit-tokens-limit",
+              "anthropic-ratelimit-tokens-remaining",
+              "anthropic-ratelimit-tokens-reset"),
+             ("x-ratelimit-limit", "x-ratelimit-remaining",
+              "x-ratelimit-reset"),
+             ("anthropic-ratelimit-input-tokens-limit",
+              "anthropic-ratelimit-input-tokens-remaining",
+              "anthropic-ratelimit-input-tokens-reset"),
+             ("anthropic-ratelimit-output-tokens-limit",
+              "anthropic-ratelimit-output-tokens-remaining",
+              "anthropic-ratelimit-output-tokens-reset")):
+    if any(stated(name) is not None for name in trio):
+        sys.exit(1)
+openai_trio = ("x-ratelimit-limit-requests",
+               "x-ratelimit-remaining-requests",
+               "x-ratelimit-reset-requests")
+anthropic_trio = ("anthropic-ratelimit-requests-limit",
+                  "anthropic-ratelimit-requests-remaining",
+                  "anthropic-ratelimit-requests-reset")
+if surface == "messages":
+    trio, other, anthropic = anthropic_trio, openai_trio, True
+elif surface == "plain":
+    trio, other, anthropic = openai_trio, anthropic_trio, False
+else:
+    trio, other, anthropic = openai_trio, anthropic_trio, False
+if any(stated(name) is not None for name in other):
     sys.exit(1)
-# Trace echo: a 32-hex trace id, and a traceparent
-# whose trace segment is that same id.
-trace_id = stated("x-vibe-trace-id")
-if trace_id is not None and not (
-        len(trace_id) == 32
-        and all(c in "0123456789abcdef" for c in trace_id)
-        and trace_id != "0" * 32):
+limit = stated(trio[0])
+remaining = stated(trio[1])
+reset = stated(trio[2])
+if surface == "plain" and (limit is not None
+                           or remaining is not None
+                           or reset is not None):
     sys.exit(1)
-traceparent = stated("traceparent")
-if traceparent is not None:
-    parts = traceparent.split("-")
-    if not (len(parts) == 4 and parts[0] == "00"
-            and len(parts[1]) == 32
-            and all(c in "0123456789abcdef" for c in parts[1])
-            and parts[1] != "0" * 32
-            and len(parts[2]) == 16
-            and all(c in "0123456789abcdef" for c in parts[2])
-            and parts[2] != "0" * 16
-            and parts[3] in ("00", "01")):
+if (limit is None) != (remaining is None):
+    sys.exit(1)
+if reset is not None and limit is None:
+    sys.exit(1)
+for value in (limit, remaining):
+    if value is not None and not canonical_int(value):
         sys.exit(1)
-    if trace_id is not None and parts[1] != trace_id:
-        sys.exit(1)
-# Rate-limit trios: remaining never exceeds limit;
-# the OpenAI reset is a duration, the Anthropic one
-# an RFC 3339 instant.
-for limit_name, remaining_name, reset_name, anthropic in (
-        ("x-ratelimit-limit-requests",
-         "x-ratelimit-remaining-requests",
-         "x-ratelimit-reset-requests", False),
-        ("x-ratelimit-limit-tokens",
-         "x-ratelimit-remaining-tokens",
-         "x-ratelimit-reset-tokens", False),
-        ("anthropic-ratelimit-requests-limit",
-         "anthropic-ratelimit-requests-remaining",
-         "anthropic-ratelimit-requests-reset", True),
-        ("anthropic-ratelimit-tokens-limit",
-         "anthropic-ratelimit-tokens-remaining",
-         "anthropic-ratelimit-tokens-reset", True),
-        ("x-ratelimit-limit", "x-ratelimit-remaining",
-         "x-ratelimit-reset", False),
-        ("anthropic-ratelimit-input-tokens-limit",
-         "anthropic-ratelimit-input-tokens-remaining",
-         "anthropic-ratelimit-input-tokens-reset", True),
-        ("anthropic-ratelimit-output-tokens-limit",
-         "anthropic-ratelimit-output-tokens-remaining",
-         "anthropic-ratelimit-output-tokens-reset", True)):
-    limit = stated(limit_name)
-    remaining = stated(remaining_name)
-    reset = stated(reset_name)
-    for value in (limit, remaining):
-        if value is not None and not value.isdigit():
+if limit is not None and int(limit) < 1:
+    sys.exit(1)
+if (limit is not None and remaining is not None
+        and int(remaining) > int(limit)):
+    sys.exit(1)
+if reset is not None:
+    if anthropic:
+        match = re.fullmatch(
+            r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z",
+            reset)
+        if not match:
             sys.exit(1)
-    if (limit is not None and remaining is not None
-            and int(remaining) > int(limit)):
-        sys.exit(1)
-    if reset is not None:
-        if anthropic:
-            ok = re.fullmatch(
-                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", reset)
-        else:
-            ok = re.fullmatch(r"(\d+m)?\d+s|\d+", reset)
-        if not ok:
+        year, month, day, hour, minute, second = (
+            int(g) for g in match.groups())
+        leap = year % 4 == 0 and (year % 100 != 0
+                                  or year % 400 == 0)
+        days = [31, 29 if leap else 28, 31, 30, 31, 30,
+                31, 31, 30, 31, 30, 31]
+        if not (1 <= month <= 12
+                and 1 <= day <= days[month - 1]
+                and hour <= 23 and minute <= 59
+                and second <= 59):
             sys.exit(1)
+        epoch = calendar.timegm(
+            (year, month, day, hour, minute, second))
+        if abs(epoch - time.time()) > 604800:
+            sys.exit(1)
+    elif not re.fullmatch(r"([1-9]|[1-5][0-9])s|1m0s", reset):
+        sys.exit(1)
 # A cache HIT routed nothing: its cost and failover
 # figures state zero and no affinity outcome rides.
 cache = stated("x-vibe-router-cache") or stated("x-vr-cache")
@@ -1061,6 +1165,29 @@ if (served_model is not None and "/" in served_model
         and provider is not None
         and served_model.split("/", 1)[0] != provider):
     sys.exit(1)
+# Route/telemetry grouping (wave 135 batch C): a
+# served model or combo strategy rides the route
+# headers, whose failover count always states; the
+# cache/latency/cost figures ride the telemetry
+# headers beside the provider that served.
+if (served_model is not None
+        or stated("x-vibe-router-combo-strategy") is not None) \
+        and stated("x-vibe-router-failovers") is None:
+    sys.exit(1)
+if served_model is not None and provider is None:
+    sys.exit(1)
+if (served_model is not None and served_model != "cache"
+        and "/" not in served_model):
+    sys.exit(1)
+if provider is not None and "/" in provider:
+    sys.exit(1)
+for name in ("x-vibe-router-cache", "x-vibe-router-latency-ms",
+             "x-vibe-router-cost-micros"):
+    if stated(name) is not None and (
+            stated("x-vibe-router-cache") is None
+            or stated("x-vibe-router-latency-ms") is None
+            or provider is None):
+        sys.exit(1)
 PYEOF
 }
 
@@ -1072,7 +1199,7 @@ json_get() { # stdin JSON, python expression over d
   # scored 9/9, because Python kept only the last
   # value. The router never emits a duplicate key;
   # a body that states one is malformed, not clean.
-  PROOF_MODEL_VALUE="$MODEL" python3 -c "import sys,json,os
+  PROOF_MODEL_VALUE="$MODEL" python3 -c "import sys,json,os,time,calendar
 def strict_object(pairs):
     obj = {}
     for key, value in pairs:
@@ -1155,20 +1282,23 @@ echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 # stated extra health fields are judged too.
 # Wave 134 batch C: an invisible-only version and
 # a checks entry stating healthy false beside its
-# ok status scored 9/9 beside them.
+# ok status scored 9/9 beside them. Wave 135 batch
+# C: error_code "banana" and code 500 beside status
+# ok, a checks entry stating an error, and a
+# dependency stating down/error scored 9/9 too.
 BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
-HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (d.get('version') is None or (isinstance(d.get('version'),str) and d.get('version').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0'))) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') < float('inf'))) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') < float('inf'))) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and d.get('ready_count') >= 0)) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True) for v in d.get('checks').values()))) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) for x in d.get('dependencies'))))")"
-if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && headers_ok application/json; then
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (d.get('version') is None or (isinstance(d.get('version'),str) and d.get('version').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0'))) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') < float('inf'))) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') < float('inf'))) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and d.get('ready_count') >= 0)) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True and not v.get('error')) for v in d.get('checks').values()))) and d.get('error_code') is None and d.get('code') in (None,200) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) and (x.get('ok') is None or x.get('ok') is True) and type(x.get('down')) in (bool,type(None)) and x.get('down') is not True and not x.get('error') for x in d.get('dependencies'))))")"
+if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && headers_ok application/json plain; then
   pass "health/live 200"
 else
   fail "health/live status=$STATUS body=$(sanitize_display "$BODY")"
 fi
 BODY="$(req GET /health/ready)"; STATUS="$(cat "$STATUS_FILE")"
-HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (d.get('version') is None or (isinstance(d.get('version'),str) and d.get('version').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0'))) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') < float('inf'))) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') < float('inf'))) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and d.get('ready_count') >= 0)) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True) for v in d.get('checks').values()))) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) for x in d.get('dependencies'))))")"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (d.get('version') is None or (isinstance(d.get('version'),str) and d.get('version').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0'))) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') < float('inf'))) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') < float('inf'))) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and d.get('ready_count') >= 0)) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True and not v.get('error')) for v in d.get('checks').values()))) and d.get('error_code') is None and d.get('code') in (None,200) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) and (x.get('ok') is None or x.get('ok') is True) and type(x.get('down')) in (bool,type(None)) and x.get('down') is not True and not x.get('error') for x in d.get('dependencies'))))")"
 # The health body is server-derived like the values
 # wave 117 sanitised; printing it raw let a newline
 # inject fake PASS lines (wave 118 batch C).
-if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && headers_ok application/json; then
+if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && headers_ok application/json plain; then
   pass "health/ready 200"
 else
   fail "health/ready status=$STATUS body=$(sanitize_display "$BODY")"
@@ -1228,10 +1358,14 @@ else
   # Wave 134 batch C: refreshed_at on 31 February
   # and a grant_tokens_total riding a free_tier
   # offer (a grant states only on one-time credit,
-  # and never zero) scored 9/9 beside them.
-  READY="$(printf '%s' "$BODY" | json_get "(lambda vis: isinstance(d,dict) and not d.get('error') and type(d.get('offline_fallback_recommended')) in (bool,type(None)) and d.get('offline_fallback_recommended') is not True and type(d.get('catalog_replay_pending')) in (bool,type(None)) and (lambda ts: ts is None or (isinstance(ts,str) and len(ts) >= 20 and ts[4] == '-' and ts[7] == '-' and ts[10] in 'T ' and ts[13] == ':' and ts[16] == ':' and ts[:4].isdigit() and ts[5:7].isdigit() and ts[8:10].isdigit() and ts[11:13].isdigit() and ts[14:16].isdigit() and ts[17:19].isdigit() and 1 <= int(ts[5:7]) <= 12 and 1 <= int(ts[8:10]) <= 31 and int(ts[11:13]) <= 23 and int(ts[14:16]) <= 59 and int(ts[17:19]) <= 60 and int(ts[8:10]) <= (29 if int(ts[5:7]) == 2 and int(ts[:4]) % 4 == 0 and (int(ts[:4]) % 100 != 0 or int(ts[:4]) % 400 == 0) else 28 if int(ts[5:7]) == 2 else 30 if int(ts[5:7]) in (4,6,9,11) else 31)))(d.get('refreshed_at')) and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0') and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and v['readiness'].get('basis') in ('observed_success','observed_success_not_ready_member','evidence_unavailable','never_observed') and v['readiness'].get('retry_after_secs') is None and not (v['readiness'].get('basis') in ('never_observed','evidence_unavailable','observed_success_not_ready_member') and v['readiness'].get('last_success_age_secs') is not None) and (v['readiness'].get('last_success_age_secs') is None or (type(v['readiness'].get('last_success_age_secs')) is int and v['readiness'].get('last_success_age_secs') >= 0)) and (v['readiness'].get('last_error_age_secs') is None or (type(v['readiness'].get('last_error_age_secs')) is int and v['readiness'].get('last_error_age_secs') >= 0)) and (v['readiness'].get('last_error_status') is None or (type(v['readiness'].get('last_error_status')) is int and 100 <= v['readiness'].get('last_error_status') <= 599)) and v.get('tier') in (None,'weak','standard','strong') and (v.get('quality_score') is None or (type(v.get('quality_score')) in (int,float) and 0 <= v.get('quality_score') <= 1)) and (v.get('context_window') is None or (type(v.get('context_window')) is int and v.get('context_window') > 0)) and type(v.get('context_window_defaulted')) in (bool,type(None)) and (r in ('boss','code') or v.get('context_window_defaulted') is not True) and vis(v.get('name')) and vis(v.get('class')) and vis(v.get('recommended_ticket_size')) and (r == 'code' or v.get('recommended_ticket_size') is None) and (v.get('context_window_defaulted') is not True or v.get('context_window') == (131072 if r == 'boss' else 65536)) and (v.get('offer') is None or (isinstance(v.get('offer'),dict) and v['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and (v['offer'].get('grant_tokens_total') is None or (v['offer'].get('type') == 'one_time_credit' and type(v['offer'].get('grant_tokens_total')) is int and v['offer'].get('grant_tokens_total') > 0)) and vis(v['offer'].get('note')))) for r,v in d.get('roles',{}).items()))(lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
+  # and never zero) scored 9/9 beside them. Wave 135
+  # batch C: refreshed_at in year 2999 with second 60
+  # and a "banana" suffix (the stamp is exactly
+  # YYYY-MM-DDTHH:MM:SSZ, now), a quality_score of
+  # 0.1234 (scores state in milli steps) scored 9/9.
+  READY="$(printf '%s' "$BODY" | json_get "(lambda vis: isinstance(d,dict) and not d.get('error') and type(d.get('offline_fallback_recommended')) in (bool,type(None)) and d.get('offline_fallback_recommended') is not True and type(d.get('catalog_replay_pending')) in (bool,type(None)) and (lambda ts: ts is None or (isinstance(ts,str) and len(ts) == 20 and ts[4] == '-' and ts[7] == '-' and ts[10] == 'T' and ts[13] == ':' and ts[16] == ':' and ts[19] == 'Z' and calendar.timegm((int(ts[:4]),int(ts[5:7]),int(ts[8:10]),int(ts[11:13]),int(ts[14:16]),int(ts[17:19]))) <= time.time() + 604800 and ts[:4].isdigit() and ts[5:7].isdigit() and ts[8:10].isdigit() and ts[11:13].isdigit() and ts[14:16].isdigit() and ts[17:19].isdigit() and 1 <= int(ts[5:7]) <= 12 and 1 <= int(ts[8:10]) <= 31 and int(ts[11:13]) <= 23 and int(ts[14:16]) <= 59 and int(ts[17:19]) <= 59 and int(ts[8:10]) <= (29 if int(ts[5:7]) == 2 and int(ts[:4]) % 4 == 0 and (int(ts[:4]) % 100 != 0 or int(ts[:4]) % 400 == 0) else 28 if int(ts[5:7]) == 2 else 30 if int(ts[5:7]) in (4,6,9,11) else 31)))(d.get('refreshed_at')) and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0') and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and v['readiness'].get('basis') in ('observed_success','observed_success_not_ready_member','evidence_unavailable','never_observed') and v['readiness'].get('retry_after_secs') is None and not (v['readiness'].get('basis') in ('never_observed','evidence_unavailable','observed_success_not_ready_member') and v['readiness'].get('last_success_age_secs') is not None) and (v['readiness'].get('last_success_age_secs') is None or (type(v['readiness'].get('last_success_age_secs')) is int and v['readiness'].get('last_success_age_secs') >= 0)) and (v['readiness'].get('last_error_age_secs') is None or (type(v['readiness'].get('last_error_age_secs')) is int and v['readiness'].get('last_error_age_secs') >= 0)) and (v['readiness'].get('last_error_status') is None or (type(v['readiness'].get('last_error_status')) is int and 100 <= v['readiness'].get('last_error_status') <= 599)) and v.get('tier') in (None,'weak','standard','strong') and (v.get('quality_score') is None or (type(v.get('quality_score')) in (int,float) and 0 <= v.get('quality_score') <= 1 and abs(v.get('quality_score') * 1000 - round(v.get('quality_score') * 1000)) < 0.000001)) and (v.get('context_window') is None or (type(v.get('context_window')) is int and v.get('context_window') > 0)) and type(v.get('context_window_defaulted')) in (bool,type(None)) and (r in ('boss','code') or v.get('context_window_defaulted') is not True) and vis(v.get('name')) and vis(v.get('class')) and vis(v.get('recommended_ticket_size')) and (r == 'code' or v.get('recommended_ticket_size') is None) and (v.get('context_window_defaulted') is not True or v.get('context_window') == (131072 if r == 'boss' else 65536)) and (v.get('offer') is None or (isinstance(v.get('offer'),dict) and v['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and (v['offer'].get('grant_tokens_total') is None or (v['offer'].get('type') == 'one_time_credit' and type(v['offer'].get('grant_tokens_total')) is int and v['offer'].get('grant_tokens_total') > 0)) and vis(v['offer'].get('note')))) for r,v in d.get('roles',{}).items()))(lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
   echo "     $(sanitize_display "$SUMMARY")"
-  [ "$READY" = True ] && headers_ok application/json && pass "assignment all roles ready" || fail "assignment roles not all ready"
+  [ "$READY" = True ] && headers_ok application/json plain && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
 
 # 3. Catalog counts: models, stated tier, stated latency.
@@ -1253,7 +1387,7 @@ else
   # parses in Python json and inf >= 0, so a junk
   # figure counted as stated), and a stated-but-invalid figure
   # or a duplicate id fails the catalog step below.
-  COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[])) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0} models, tier {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and m.get('tier') in ('weak','standard','strong')) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}, latency {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and type(m.get('latency_p50_ms')) in (int,float) and 0 <= m.get('latency_p50_ms') < float('inf')) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}\"")"
+  COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[])) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0} models, tier {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and m.get('tier') in ('weak','standard','strong')) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}, latency {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and type(m.get('latency_p50_ms')) is int and m.get('latency_p50_ms') >= 0) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}\"")"
   echo "     $COUNTS"
   # Every entry must carry a real id and no error
   # envelope may ride beside the list (wave 122
@@ -1292,7 +1426,7 @@ else
   # and a combo entry stating effort_levels / name /
   # quality_source (combos advertise none of the
   # three) scored 9/9 beside them.
-  CATALOG_OK="$(printf '%s' "$BODY" | json_get "(lambda rate,count,pos,flag,vis: isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'list') and d.get('has_more') is not True and type(d.get('has_more')) in (bool,type(None)) and (d.get('first_id') is None or isinstance(d.get('first_id'),str)) and (d.get('last_id') is None or isinstance(d.get('last_id'),str)) and isinstance(d.get('data'),list) and bool(d.get('data')) and (d.get('first_id') is None or (isinstance(d['data'][0],dict) and d.get('first_id') == d['data'][0].get('id'))) and (d.get('last_id') is None or (isinstance(d['data'][-1],dict) and d.get('last_id') == d['data'][-1].get('id'))) and len({m.get('id') for m in d.get('data',[]) if isinstance(m,dict)}) == len(d.get('data',[])) and all(isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0') and m.get('object') in (None,'model') and m.get('tier') in (None,'weak','standard','strong') and (m.get('latency_p50_ms') is None or (type(m.get('latency_p50_ms')) in (int,float) and 0 <= m.get('latency_p50_ms') < float('inf'))) and rate(m.get('quality_score')) and rate(m.get('success_rate')) and count(m.get('samples')) and count(m.get('success_samples')) and not (type(m.get('samples')) is int and type(m.get('success_samples')) is int and m.get('success_samples') > m.get('samples')) and not (type(m.get('context_length')) is int and type(m.get('max_output')) is int and m.get('max_output') > m.get('context_length')) and not (type(m.get('samples')) is int and m.get('samples') > 0 and type(m.get('success_samples')) is int and type(m.get('success_rate')) in (int,float) and abs(m.get('success_rate') - m.get('success_samples') / m.get('samples')) > 0.001) and pos(m.get('context_length')) and pos(m.get('max_output')) and flag(m.get('free')) and flag(m.get('supports_tools')) and flag(m.get('supports_vision')) and count(m.get('created')) and pos(m.get('ttft_samples')) and pos(m.get('throughput_samples')) and count(m.get('rpm_used')) and pos(m.get('rpm_limit')) and count(m.get('rpm_reset_after_ms')) and (m.get('ttft_p50_ms') is None or (type(m.get('ttft_p50_ms')) in (int,float) and 0 <= m.get('ttft_p50_ms') < float('inf'))) and (m.get('throughput_p50_tps_milli') is None or (type(m.get('throughput_p50_tps_milli')) in (int,float) and 0 <= m.get('throughput_p50_tps_milli') < float('inf'))) and (m.get('price_micros') is None or (isinstance(m.get('price_micros'),dict) and count(m['price_micros'].get('prompt')) and m['price_micros'].get('prompt') is not None and count(m['price_micros'].get('completion')) and m['price_micros'].get('completion') is not None)) and (m.get('offer') is None or (isinstance(m.get('offer'),dict) and m['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and count(m['offer'].get('grant_tokens_total')) and vis(m['offer'].get('note')))) and (m.get('owned_by') is None or (vis(m.get('owned_by')) and m.get('owned_by') != '')) and vis(m.get('name')) and vis(m.get('quality_source')) and not (m.get('supports_tools') is False and isinstance(m.get('capabilities'),list) and 'tools' in m.get('capabilities')) and not (m.get('supports_vision') is False and isinstance(m.get('capabilities'),list) and 'vision' in m.get('capabilities')) and not (m.get('free') is True and isinstance(m.get('price_micros'),dict) and any(type(m['price_micros'].get(k)) is int and m['price_micros'].get(k) > 0 for k in ('prompt','completion'))) and not (m.get('free') is True and isinstance(m.get('offer'),dict) and m['offer'].get('type') == 'one_time_credit') and not (isinstance(m.get('models'),list) and m.get('id') in m.get('models')) and (m.get('owned_by') != 'combo' or (isinstance(m.get('models'),list) and bool(m.get('models')) and m.get('effort_levels') is None and m.get('name') is None and m.get('quality_source') is None)) and (m.get('capabilities') is None or (isinstance(m.get('capabilities'),list) and all(x in ('tools','vision','audio_input','video_input','pdf','embeddings','rerank','moderations','audio_speech','audio_transcriptions','audio_translations','images_generations','images_edits') for x in m.get('capabilities')) and len(set(m.get('capabilities'))) == len(m.get('capabilities')))) and (m.get('effort_levels') is None or (isinstance(m.get('effort_levels'),list) and all(x in ('minimal','low','medium','high','xhigh') for x in m.get('effort_levels')) and len(set(m.get('effort_levels'))) == len(m.get('effort_levels')))) and (m.get('models') is None or (isinstance(m.get('models'),list) and all(isinstance(x,str) and x != '' and x == x.strip() and vis(x) for x in m.get('models')) and len(set(m.get('models'))) == len(m.get('models')))) and (m.get('unit_price_micros') is None or (isinstance(m.get('unit_price_micros'),dict) and all(k in m['unit_price_micros'] and count(m['unit_price_micros'].get(k)) for k in ('image','speech_char','transcription_second','search_unit')))) and (m.get('data_policy') is None or (isinstance(m.get('data_policy'),dict) and type(m['data_policy'].get('training')) in (bool,type(None)) and m['data_policy'].get('retention') in (None,'zero','safety_only','retained') and pos(m['data_policy'].get('retention_days')) and (m['data_policy'].get('retention_days') is None or m['data_policy'].get('retention') == 'retained') and (m['data_policy'].get('regions') is None or (isinstance(m['data_policy'].get('regions'),list) and bool(m['data_policy'].get('regions')) and all(isinstance(x,str) and x and len(x) <= 64 and all(ch.isalnum() and ch.isascii() or ch in '-_.' for ch in x) for x in m['data_policy'].get('regions')) and len(set(m['data_policy'].get('regions'))) == len(m['data_policy'].get('regions')))) and vis(m['data_policy'].get('source')) and (m['data_policy'].get('as_of') is None or (isinstance(m['data_policy'].get('as_of'),str) and len(m['data_policy'].get('as_of')) == 10 and m['data_policy'].get('as_of')[4] == '-' and m['data_policy'].get('as_of')[7] == '-' and m['data_policy'].get('as_of')[:4].isdigit() and m['data_policy'].get('as_of')[5:7].isdigit() and m['data_policy'].get('as_of')[8:].isdigit())) and m['data_policy'].get('declared_by') in (None,'operator'))) and (m.get('observed_limit') is None or (isinstance(m.get('observed_limit'),dict) and all(count(m['observed_limit'].get(k)) for k in ('limit_requests','remaining_requests','limit_tokens','remaining_tokens','reset_after_ms','reset_tokens_after_ms','retry_after_ms','reset_in_ms','age_ms','observed_at_ms')) and type(m['observed_limit'].get('reset_clamped')) in (bool,type(None)) and type(m['observed_limit'].get('reset_tokens_clamped')) in (bool,type(None)) and not (type(m['observed_limit'].get('limit_requests')) is int and type(m['observed_limit'].get('remaining_requests')) is int and m['observed_limit'].get('remaining_requests') > m['observed_limit'].get('limit_requests')) and not (type(m['observed_limit'].get('limit_tokens')) is int and type(m['observed_limit'].get('remaining_tokens')) is int and m['observed_limit'].get('remaining_tokens') > m['observed_limit'].get('limit_tokens')))) for m in d.get('data',[])))(lambda x: x is None or (type(x) in (int,float) and 0 <= x <= 1), lambda x: x is None or (type(x) is int and x >= 0), lambda x: x is None or (type(x) is int and x > 0), lambda x: type(x) in (bool,type(None)), lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
+  CATALOG_OK="$(printf '%s' "$BODY" | json_get "(lambda rate,count,pos,flag,vis: isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'list') and d.get('has_more') is not True and type(d.get('has_more')) in (bool,type(None)) and (d.get('first_id') is None or isinstance(d.get('first_id'),str)) and (d.get('last_id') is None or isinstance(d.get('last_id'),str)) and isinstance(d.get('data'),list) and bool(d.get('data')) and (d.get('first_id') is None or (isinstance(d['data'][0],dict) and d.get('first_id') == d['data'][0].get('id'))) and (d.get('last_id') is None or (isinstance(d['data'][-1],dict) and d.get('last_id') == d['data'][-1].get('id'))) and len({m.get('id') for m in d.get('data',[]) if isinstance(m,dict)}) == len(d.get('data',[])) and all(isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0') and m.get('object') in (None,'model') and m.get('tier') in (None,'weak','standard','strong') and (m.get('latency_p50_ms') is None or (type(m.get('latency_p50_ms')) is int and m.get('latency_p50_ms') >= 0)) and rate(m.get('quality_score')) and rate(m.get('success_rate')) and count(m.get('samples')) and count(m.get('success_samples')) and not (type(m.get('samples')) is int and type(m.get('success_samples')) is int and m.get('success_samples') > m.get('samples')) and not (type(m.get('context_length')) is int and type(m.get('max_output')) is int and m.get('max_output') > m.get('context_length')) and not (type(m.get('samples')) is int and m.get('samples') > 0 and type(m.get('success_samples')) is int and type(m.get('success_rate')) in (int,float) and abs(m.get('success_rate') - m.get('success_samples') / m.get('samples')) > 0.001) and pos(m.get('context_length')) and pos(m.get('max_output')) and flag(m.get('free')) and flag(m.get('supports_tools')) and flag(m.get('supports_vision')) and count(m.get('created')) and pos(m.get('ttft_samples')) and pos(m.get('throughput_samples')) and count(m.get('rpm_used')) and pos(m.get('rpm_limit')) and count(m.get('rpm_reset_after_ms')) and (m.get('ttft_p50_ms') is None or (type(m.get('ttft_p50_ms')) is int and m.get('ttft_p50_ms') >= 0)) and (m.get('throughput_p50_tps_milli') is None or (type(m.get('throughput_p50_tps_milli')) is int and m.get('throughput_p50_tps_milli') >= 0)) and (m.get('price_micros') is None or (isinstance(m.get('price_micros'),dict) and count(m['price_micros'].get('prompt')) and m['price_micros'].get('prompt') is not None and count(m['price_micros'].get('completion')) and m['price_micros'].get('completion') is not None)) and (m.get('offer') is None or (isinstance(m.get('offer'),dict) and m['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and count(m['offer'].get('grant_tokens_total')) and vis(m['offer'].get('note')))) and (m.get('owned_by') is None or (vis(m.get('owned_by')) and m.get('owned_by') != '')) and vis(m.get('name')) and vis(m.get('quality_source')) and not (m.get('supports_tools') is False and isinstance(m.get('capabilities'),list) and 'tools' in m.get('capabilities')) and not (m.get('supports_vision') is False and isinstance(m.get('capabilities'),list) and 'vision' in m.get('capabilities')) and not (m.get('free') is True and isinstance(m.get('price_micros'),dict) and any(type(m['price_micros'].get(k)) is int and m['price_micros'].get(k) > 0 for k in ('prompt','completion'))) and not (m.get('free') is True and isinstance(m.get('offer'),dict) and m['offer'].get('type') == 'one_time_credit') and not (isinstance(m.get('models'),list) and m.get('id') in m.get('models')) and (m.get('owned_by') != 'combo' or (isinstance(m.get('models'),list) and bool(m.get('models')) and m.get('effort_levels') is None and m.get('name') is None and m.get('quality_source') is None)) and (m.get('capabilities') is None or (isinstance(m.get('capabilities'),list) and all(x in ('tools','vision','audio_input','video_input','pdf','embeddings','rerank','moderations','audio_speech','audio_transcriptions','audio_translations','images_generations','images_edits') for x in m.get('capabilities')) and len(set(m.get('capabilities'))) == len(m.get('capabilities')))) and (m.get('effort_levels') is None or (isinstance(m.get('effort_levels'),list) and all(x in ('minimal','low','medium','high','xhigh') for x in m.get('effort_levels')) and len(set(m.get('effort_levels'))) == len(m.get('effort_levels')))) and (m.get('models') is None or (isinstance(m.get('models'),list) and all(isinstance(x,str) and x != '' and x == x.strip() and vis(x) for x in m.get('models')) and len(set(m.get('models'))) == len(m.get('models')))) and (m.get('unit_price_micros') is None or (isinstance(m.get('unit_price_micros'),dict) and all(k in m['unit_price_micros'] and count(m['unit_price_micros'].get(k)) for k in ('image','speech_char','transcription_second','search_unit')))) and (m.get('data_policy') is None or (isinstance(m.get('data_policy'),dict) and type(m['data_policy'].get('training')) in (bool,type(None)) and m['data_policy'].get('retention') in (None,'zero','safety_only','retained') and pos(m['data_policy'].get('retention_days')) and (m['data_policy'].get('retention_days') is None or m['data_policy'].get('retention') == 'retained') and (m['data_policy'].get('regions') is None or (isinstance(m['data_policy'].get('regions'),list) and bool(m['data_policy'].get('regions')) and all(isinstance(x,str) and x and len(x) <= 64 and all(ch.isalnum() and ch.isascii() or ch in '-_.' for ch in x) for x in m['data_policy'].get('regions')) and len(set(m['data_policy'].get('regions'))) == len(m['data_policy'].get('regions')))) and vis(m['data_policy'].get('source')) and (m['data_policy'].get('as_of') is None or (isinstance(m['data_policy'].get('as_of'),str) and len(m['data_policy'].get('as_of')) == 10 and m['data_policy'].get('as_of')[4] == '-' and m['data_policy'].get('as_of')[7] == '-' and m['data_policy'].get('as_of')[:4].isdigit() and m['data_policy'].get('as_of')[5:7].isdigit() and m['data_policy'].get('as_of')[8:].isdigit())) and m['data_policy'].get('declared_by') in (None,'operator'))) and (m.get('observed_limit') is None or (isinstance(m.get('observed_limit'),dict) and all(count(m['observed_limit'].get(k)) for k in ('limit_requests','remaining_requests','limit_tokens','remaining_tokens','reset_after_ms','reset_tokens_after_ms','retry_after_ms','reset_in_ms','age_ms','observed_at_ms')) and type(m['observed_limit'].get('reset_clamped')) in (bool,type(None)) and type(m['observed_limit'].get('reset_tokens_clamped')) in (bool,type(None)) and not (type(m['observed_limit'].get('limit_requests')) is int and type(m['observed_limit'].get('remaining_requests')) is int and m['observed_limit'].get('remaining_requests') > m['observed_limit'].get('limit_requests')) and not (type(m['observed_limit'].get('limit_tokens')) is int and type(m['observed_limit'].get('remaining_tokens')) is int and m['observed_limit'].get('remaining_tokens') > m['observed_limit'].get('limit_tokens')))) for m in d.get('data',[])))(lambda x: x is None or (type(x) in (int,float) and 0 <= x <= 1), lambda x: x is None or (type(x) is int and x >= 0), lambda x: x is None or (type(x) is int and x > 0), lambda x: type(x) in (bool,type(None)), lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
   # Wave 134 batch C: the relations between catalog
   # entries and between an entry's own figures were
   # unjudged beside them, and a stub stating ids out
@@ -1313,9 +1447,16 @@ else
   # data-policy as_of on 31 February, and a combo
   # whose context/tier/quality/capabilities/free/
   # price contradict the guarantee aggregation over
-  # the members it names scored a full 9/9.
+  # the members it names scored a full 9/9. Wave 135
+  # batch C: a created in year 2286 (the process
+  # start), a quality_score off the milli grid, a
+  # fractional latency p50 (figures state whole), a
+  # success_samples with no success_rate beside it
+  # (measured figures state whole-block), ttft
+  # figures with no measured samples behind them,
+  # and an rpm reset past the 60s window scored 9/9.
   CATALOG_REL="$(printf '%s' "$BODY" | python3 -c '
-import json, sys
+import json, sys, time
 try:
     d = json.load(sys.stdin)
     data = d["data"]
@@ -1324,6 +1465,9 @@ try:
     assert ids == sorted(ids), ids
     assert len({m.get("created") for m in data
                 if m.get("created") is not None}) <= 1
+    assert all(m.get("created") is None
+               or m["created"] <= time.time() + 604800
+               for m in data)
     by_id = {m["id"]: m for m in data}
     ladder = ["minimal", "low", "medium", "high", "xhigh"]
     for m in data:
@@ -1364,6 +1508,20 @@ try:
                 assert m.get(key) is None, m
         if m.get("rpm_reset_after_ms") is not None:
             assert m.get("rpm_limit") is not None, m
+            assert m["rpm_reset_after_ms"] <= 60000, m
+        quality = m.get("quality_score")
+        if quality is not None:
+            assert abs(quality * 1000
+                       - round(quality * 1000)) < 0.000001, m
+        if m.get("success_samples") is not None:
+            assert type(m.get("samples")) is int \
+                and m["samples"] >= 1, m
+            assert m.get("success_rate") is not None, m
+        if (m.get("ttft_p50_ms") is not None
+                or m.get("throughput_p50_tps_milli")
+                is not None):
+            assert type(m.get("samples")) is int \
+                and m["samples"] >= 1, m
         levels = m.get("effort_levels") or []
         ranks = [ladder.index(x) for x in levels]
         assert ranks == sorted(ranks), m
@@ -1412,7 +1570,7 @@ try:
 except Exception:
     print("False")
 ')"
-  [ "$CATALOG_OK" = True ] && [ "$CATALOG_REL" = True ] && headers_ok application/json && pass "catalog non-empty" || fail "catalog empty or malformed"
+  [ "$CATALOG_OK" = True ] && [ "$CATALOG_REL" = True ] && headers_ok application/json plain && pass "catalog non-empty" || fail "catalog empty or malformed"
 fi
 
 # 4. One real completion. max_tokens is generous on purpose: a
@@ -1467,8 +1625,10 @@ if [ "$STATUS" = 200 ]; then
   # Wave 134 batch C: a body stating a different
   # model than the one requested (the router
   # rewrites `model` to the requested name on every
-  # surface) scored 9/9 beside them.
-  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c,vis,det,tc: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'chat.completion') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and vis(d.get('system_fingerprint')) and (d.get('created') is None or (type(d.get('created')) is int and d.get('created') >= 0)) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('prompt_tokens','completion_tokens','total_tokens','cost_micros')) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and det(d['usage'].get('prompt_tokens_details'), d['usage'].get('prompt_tokens'), ('cached_tokens','cache_write_tokens','audio_tokens','text_tokens')) and det(d['usage'].get('completion_tokens_details'), d['usage'].get('completion_tokens'), ('reasoning_tokens','audio_tokens','text_tokens','accepted_prediction_tokens','rejected_prediction_tokens')) and not (type(d['usage'].get('prompt_tokens')) is int and type(d['usage'].get('completion_tokens')) is int and type(d['usage'].get('total_tokens')) is int and d['usage'].get('total_tokens') != d['usage'].get('prompt_tokens') + d['usage'].get('completion_tokens')) and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1))) and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') and len({x.get('index') for x in c if isinstance(x,dict) and x.get('index') is not None}) == sum(1 for x in c if isinstance(x,dict) and x.get('index') is not None) and (any(not (type(x.get('index')) is int) for x in c if isinstance(x,dict)) or sorted(x.get('index') for x in c if isinstance(x,dict)) == list(range(len(c)))) and all(isinstance(x,dict) and (x.get('index') is None or (type(x.get('index')) is int and x.get('index') >= 0)) and isinstance(x.get('message'),dict) and x['message'].get('role')=='assistant' and (x['message'].get('content') is None or isinstance(x['message'].get('content'),str)) and tc(x['message'].get('tool_calls'),vis) and not x.get('error') and not x['message'].get('refusal') and isinstance(x.get('finish_reason'),str) and x.get('finish_reason').strip() and x.get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') for x in c) else '')(d.get('choices') if isinstance(d,dict) else None, lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))), lambda det,side,keys: det is None or (isinstance(det,dict) and all(det.get(k) is None or (type(det.get(k)) is int and det.get(k) >= 0 and (type(side) is not int or det.get(k) <= side)) for k in keys)), lambda t,vis: t is None or (isinstance(t,list) and all(isinstance(e,dict) and (e.get('id') is None or (vis(e.get('id')) and e.get('id') != '')) and e.get('type') in (None,'function') and (e.get('function') is None or (isinstance(e.get('function'),dict) and (e.get('function').get('name') is None or (vis(e.get('function').get('name')) and e.get('function').get('name') != '')) and (e.get('function').get('arguments') is None or isinstance(e.get('function').get('arguments'),str)))) for e in t)))")"
+  # surface) scored 9/9 beside them. Wave 135 batch
+  # C: a created in year 2286 and a service_tier of
+  # "banana" scored 9/9 too.
+  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c,vis,det,tc: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'chat.completion') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and vis(d.get('system_fingerprint')) and d.get('service_tier') in (None,'auto','default','flex','priority','scale') and (d.get('created') is None or (type(d.get('created')) is int and 0 <= d.get('created') <= time.time() + 604800)) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('prompt_tokens','completion_tokens','total_tokens','cost_micros')) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and det(d['usage'].get('prompt_tokens_details'), d['usage'].get('prompt_tokens'), ('cached_tokens','cache_write_tokens','audio_tokens','text_tokens')) and det(d['usage'].get('completion_tokens_details'), d['usage'].get('completion_tokens'), ('reasoning_tokens','audio_tokens','text_tokens','accepted_prediction_tokens','rejected_prediction_tokens')) and not (type(d['usage'].get('prompt_tokens')) is int and type(d['usage'].get('completion_tokens')) is int and type(d['usage'].get('total_tokens')) is int and d['usage'].get('total_tokens') != d['usage'].get('prompt_tokens') + d['usage'].get('completion_tokens')) and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1))) and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') and len({x.get('index') for x in c if isinstance(x,dict) and x.get('index') is not None}) == sum(1 for x in c if isinstance(x,dict) and x.get('index') is not None) and (any(not (type(x.get('index')) is int) for x in c if isinstance(x,dict)) or sorted(x.get('index') for x in c if isinstance(x,dict)) == list(range(len(c)))) and all(isinstance(x,dict) and (x.get('index') is None or (type(x.get('index')) is int and x.get('index') >= 0)) and isinstance(x.get('message'),dict) and x['message'].get('role')=='assistant' and (x['message'].get('content') is None or isinstance(x['message'].get('content'),str)) and tc(x['message'].get('tool_calls'),vis) and not x.get('error') and not x['message'].get('refusal') and isinstance(x.get('finish_reason'),str) and x.get('finish_reason').strip() and x.get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') for x in c) else '')(d.get('choices') if isinstance(d,dict) else None, lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))), lambda det,side,keys: det is None or (isinstance(det,dict) and all(det.get(k) is None or (type(det.get(k)) is int and det.get(k) >= 0 and (type(side) is not int or det.get(k) <= side)) for k in keys)), lambda t,vis: t is None or (isinstance(t,list) and all(isinstance(e,dict) and (e.get('id') is None or (vis(e.get('id')) and e.get('id') != '')) and e.get('type') in (None,'function') and (e.get('function') is None or (isinstance(e.get('function'),dict) and (e.get('function').get('name') is None or (vis(e.get('function').get('name')) and e.get('function').get('name') != '')) and (e.get('function').get('arguments') is None or isinstance(e.get('function').get('arguments'),str)))) for e in t)))")"
   SERVED="$(grep -i '^x-vibe-router-provider:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   USAGE_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
@@ -1480,9 +1640,9 @@ if [ "$STATUS" = 200 ]; then
   fi
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
-  if has_text "$CONTENT" && [ -n "$SERVED" ] && [ "$COST_OK" = 1 ] && headers_ok application/json && normalized_ok chat; then
+  if has_text "$CONTENT" && [ -n "$SERVED" ] && [ "$COST_OK" = 1 ] && headers_ok application/json chat && normalized_ok chat; then
     pass "completion 200 with content"
-  elif has_text "$CONTENT" && { ! headers_ok application/json || [ "$COST_OK" = 0 ] || ! normalized_ok chat; }; then
+  elif has_text "$CONTENT" && { ! headers_ok application/json chat || [ "$COST_OK" = 0 ] || ! normalized_ok chat; }; then
     fail "completion 200 carried malformed stated headers"
   elif has_text "$CONTENT"; then
     fail "completion 200 carried no x-vibe-router-provider header"
@@ -1530,9 +1690,13 @@ if [ "$STATUS" = 200 ]; then
   # / truncation "banana", a completed_at before
   # created_at, duplicate output item ids, an
   # invented annotation type, and a model naming
-  # another model than requested scored 9/9.
-  TEXT="$(printf '%s' "$BODY" | json_get "(lambda out,vis,det: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'response') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and type(d.get('parallel_tool_calls')) in (bool,type(None)) and (d.get('temperature') is None or (type(d.get('temperature')) in (int,float) and 0 <= d.get('temperature') <= 2)) and (d.get('top_p') is None or (type(d.get('top_p')) in (int,float) and 0 <= d.get('top_p') <= 1)) and (d.get('max_output_tokens') is None or (type(d.get('max_output_tokens')) is int and d.get('max_output_tokens') > 0)) and d.get('service_tier') in (None,'auto','default','flex','priority','scale') and d.get('truncation') in (None,'auto','disabled') and (d.get('tool_choice') is None or d.get('tool_choice') in ('auto','none','required') or isinstance(d.get('tool_choice'),dict)) and (d.get('reasoning') is None or (isinstance(d.get('reasoning'),dict) and d['reasoning'].get('effort') in (None,'none','minimal','low','medium','high','xhigh','max') and d['reasoning'].get('summary') in (None,'auto','concise','detailed'))) and type(d.get('store')) in (bool,type(None)) and type(d.get('background')) in (bool,type(None)) and not (type(d.get('created_at')) is int and type(d.get('completed_at')) is int and d.get('completed_at') < d.get('created_at')) and not (isinstance(d.get('output'),list) and not d.get('output') and isinstance(d.get('output_text'),str) and d.get('output_text').strip()) and (d.get('created_at') is None or (type(d.get('created_at')) is int and d.get('created_at') >= 0)) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','total_tokens','cost_micros')) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and det(d['usage'].get('input_tokens_details'), d['usage'].get('input_tokens'), ('cached_tokens','cache_write_tokens','audio_tokens','text_tokens')) and det(d['usage'].get('output_tokens_details'), d['usage'].get('output_tokens'), ('reasoning_tokens','audio_tokens','text_tokens')) and not (type(d['usage'].get('input_tokens')) is int and type(d['usage'].get('output_tokens')) is int and type(d['usage'].get('total_tokens')) is int and d['usage'].get('total_tokens') != d['usage'].get('input_tokens') + d['usage'].get('output_tokens')) and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1))) and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and (o.get('error') or (o.get('id') is not None and not (vis(o.get('id')) and o.get('id') != '')) or o.get('status') not in (None,'completed') or o.get('type') in ('error','refusal') or (o.get('type')=='message' and o.get('role')!='assistant') or o.get('type') not in ('message','reasoning','function_call','function_call_output','custom_tool_call','custom_tool_call_output','web_search_call','file_search_call','computer_call','code_interpreter_call','image_generation_call','local_shell_call','shell_call','apply_patch_call','mcp_call','mcp_list_tools','mcp_approval_request','compaction','tool_search_call','tool_search_output','shell_call_output','local_shell_call_output','apply_patch_call_output') or (o.get('type')=='message' and (not isinstance(o.get('content'),list) or any(not isinstance(c,dict) or c.get('type') not in ('output_text','text','refusal') or (c.get('type') in ('output_text','text') and not isinstance(c.get('text'),str)) or (c.get('annotations') is not None and not (isinstance(c.get('annotations'),list) and all(isinstance(a,dict) and a.get('type') in ('url_citation','file_citation','container_file_citation','file_path') for a in c.get('annotations')))) for c in o.get('content',[])))) or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) and len({o.get('id') for o in out if isinstance(o,dict) and o.get('id') is not None}) == sum(1 for o in out if isinstance(o,dict) and o.get('id') is not None) and not (isinstance(d.get('output_text'),str) and d.get('output_text').strip() and out and d.get('output_text') != ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [], lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))), lambda det,side,keys: det is None or (isinstance(det,dict) and all(det.get(k) is None or (type(det.get(k)) is int and det.get(k) >= 0 and (type(side) is not int or det.get(k) <= side)) for k in keys)))")"
-  has_text "$TEXT" && headers_ok application/json && normalized_ok responses && pass "responses 200 with text" || fail "responses 200 but empty text"
+  # another model than requested scored 9/9. Wave
+  # 135 batch C: a created_at in year 2286 and a
+  # max_output_tokens past the 512 cap the proof
+  # requested (the echo states the requested cap)
+  # scored 9/9 too.
+  TEXT="$(printf '%s' "$BODY" | json_get "(lambda out,vis,det: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'response') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and type(d.get('parallel_tool_calls')) in (bool,type(None)) and (d.get('temperature') is None or (type(d.get('temperature')) in (int,float) and 0 <= d.get('temperature') <= 2)) and (d.get('top_p') is None or (type(d.get('top_p')) in (int,float) and 0 <= d.get('top_p') <= 1)) and (d.get('max_output_tokens') is None or (type(d.get('max_output_tokens')) is int and 0 < d.get('max_output_tokens') <= 512)) and d.get('service_tier') in (None,'auto','default','flex','priority','scale') and d.get('truncation') in (None,'auto','disabled') and (d.get('tool_choice') is None or d.get('tool_choice') in ('auto','none','required') or isinstance(d.get('tool_choice'),dict)) and (d.get('reasoning') is None or (isinstance(d.get('reasoning'),dict) and d['reasoning'].get('effort') in (None,'none','minimal','low','medium','high','xhigh','max') and d['reasoning'].get('summary') in (None,'auto','concise','detailed'))) and type(d.get('store')) in (bool,type(None)) and type(d.get('background')) in (bool,type(None)) and not (type(d.get('created_at')) is int and type(d.get('completed_at')) is int and d.get('completed_at') < d.get('created_at')) and (d.get('completed_at') is None or (type(d.get('completed_at')) is int and 0 <= d.get('completed_at') <= time.time() + 604800)) and not (isinstance(d.get('output'),list) and not d.get('output') and isinstance(d.get('output_text'),str) and d.get('output_text').strip()) and (d.get('created_at') is None or (type(d.get('created_at')) is int and 0 <= d.get('created_at') <= time.time() + 604800)) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','total_tokens','cost_micros')) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and det(d['usage'].get('input_tokens_details'), d['usage'].get('input_tokens'), ('cached_tokens','cache_write_tokens','audio_tokens','text_tokens')) and det(d['usage'].get('output_tokens_details'), d['usage'].get('output_tokens'), ('reasoning_tokens','audio_tokens','text_tokens')) and not (type(d['usage'].get('input_tokens')) is int and type(d['usage'].get('output_tokens')) is int and type(d['usage'].get('total_tokens')) is int and d['usage'].get('total_tokens') != d['usage'].get('input_tokens') + d['usage'].get('output_tokens')) and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1))) and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and (o.get('error') or (o.get('id') is not None and not (vis(o.get('id')) and o.get('id') != '')) or o.get('status') not in (None,'completed') or o.get('type') in ('error','refusal') or (o.get('type')=='message' and o.get('role')!='assistant') or o.get('type') not in ('message','reasoning','function_call','function_call_output','custom_tool_call','custom_tool_call_output','web_search_call','file_search_call','computer_call','code_interpreter_call','image_generation_call','local_shell_call','shell_call','apply_patch_call','mcp_call','mcp_list_tools','mcp_approval_request','compaction','tool_search_call','tool_search_output','shell_call_output','local_shell_call_output','apply_patch_call_output') or (o.get('type')=='message' and (not isinstance(o.get('content'),list) or any(not isinstance(c,dict) or c.get('type') not in ('output_text','text','refusal') or (c.get('type') in ('output_text','text') and not isinstance(c.get('text'),str)) or (c.get('annotations') is not None and not (isinstance(c.get('annotations'),list) and all(isinstance(a,dict) and a.get('type') in ('url_citation','file_citation','container_file_citation','file_path') for a in c.get('annotations')))) for c in o.get('content',[])))) or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) and len({o.get('id') for o in out if isinstance(o,dict) and o.get('id') is not None}) == sum(1 for o in out if isinstance(o,dict) and o.get('id') is not None) and not (isinstance(d.get('output_text'),str) and d.get('output_text').strip() and out and d.get('output_text') != ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [], lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))), lambda det,side,keys: det is None or (isinstance(det,dict) and all(det.get(k) is None or (type(det.get(k)) is int and det.get(k) >= 0 and (type(side) is not int or det.get(k) <= side)) for k in keys)))")"
+  has_text "$TEXT" && headers_ok application/json responses && normalized_ok responses && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
   fail "responses status=$STATUS code=$(sanitize_display "${CODE:-?}")"
@@ -1565,9 +1729,11 @@ if [ "$STATUS" = 200 ]; then
   # ending), and usage.cost contradicting
   # cost_micros scored 9/9 beside them. Wave 134
   # batch C: a model naming another model than
-  # requested scored 9/9 beside them.
-  TEXT="$(printf '%s' "$BODY" | json_get "(lambda vis: ''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and vis(d.get('stop_sequence')) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens','cost_micros')) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and (d['usage'].get('cache_creation') is None or (isinstance(d['usage'].get('cache_creation'),dict) and all(d['usage']['cache_creation'].get(k) is None or (type(d['usage']['cache_creation'].get(k)) is int and d['usage']['cache_creation'].get(k) >= 0) for k in ('ephemeral_5m_input_tokens','ephemeral_1h_input_tokens')))) and vis(d['usage'].get('service_tier')) and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1) and not (isinstance(d['usage'].get('cache_creation'),dict) and type(d['usage'].get('cache_creation_input_tokens')) is int and type(d['usage']['cache_creation'].get('ephemeral_5m_input_tokens')) is int and type(d['usage']['cache_creation'].get('ephemeral_1h_input_tokens')) is int and d['usage']['cache_creation'].get('ephemeral_5m_input_tokens') + d['usage']['cache_creation'].get('ephemeral_1h_input_tokens') != d['usage'].get('cache_creation_input_tokens')))) and d.get('type')=='message' and d.get('role')=='assistant' and isinstance(d.get('content'),list) and all(isinstance(b,dict) and b.get('type') in ('text','thinking','redacted_thinking','tool_use','server_tool_use','web_search_tool_result','web_fetch_tool_result','code_execution_tool_result','bash_code_execution_tool_result','text_editor_code_execution_tool_result','tool_search_tool_result','mcp_tool_use','mcp_tool_result','container_upload','compaction') and not b.get('error') and (b.get('type') != 'text' or isinstance(b.get('text'),str)) and (b.get('thinking') is None or isinstance(b.get('thinking'),str)) and (b.get('type') != 'tool_use' or ((b.get('id') is None or (vis(b.get('id')) and b.get('id') != '')) and (b.get('name') is None or (vis(b.get('name')) and b.get('name') != '')) and (b.get('input') is None or isinstance(b.get('input'),dict)))) for b in d.get('content',[])) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() in ('end_turn','stop_sequence','tool_use'))) and (not d.get('stop_sequence') or d.get('stop_reason') == 'stop_sequence') else '')(lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
-  has_text "$TEXT" && headers_ok application/json && normalized_ok messages && pass "messages 200 with text" || fail "messages 200 but empty text"
+  # requested scored 9/9 beside them. Wave 135 batch
+  # C: a usage service_tier of "banana" (the surface
+  # states standard/priority) scored 9/9 too.
+  TEXT="$(printf '%s' "$BODY" | json_get "(lambda vis: ''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and vis(d.get('stop_sequence')) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens','cost_micros')) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and (d['usage'].get('cache_creation') is None or (isinstance(d['usage'].get('cache_creation'),dict) and all(d['usage']['cache_creation'].get(k) is None or (type(d['usage']['cache_creation'].get(k)) is int and d['usage']['cache_creation'].get(k) >= 0) for k in ('ephemeral_5m_input_tokens','ephemeral_1h_input_tokens')))) and d['usage'].get('service_tier') in (None,'standard','priority') and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1) and not (isinstance(d['usage'].get('cache_creation'),dict) and type(d['usage'].get('cache_creation_input_tokens')) is int and type(d['usage']['cache_creation'].get('ephemeral_5m_input_tokens')) is int and type(d['usage']['cache_creation'].get('ephemeral_1h_input_tokens')) is int and d['usage']['cache_creation'].get('ephemeral_5m_input_tokens') + d['usage']['cache_creation'].get('ephemeral_1h_input_tokens') != d['usage'].get('cache_creation_input_tokens')))) and d.get('type')=='message' and d.get('role')=='assistant' and isinstance(d.get('content'),list) and all(isinstance(b,dict) and b.get('type') in ('text','thinking','redacted_thinking','tool_use','server_tool_use','web_search_tool_result','web_fetch_tool_result','code_execution_tool_result','bash_code_execution_tool_result','text_editor_code_execution_tool_result','tool_search_tool_result','mcp_tool_use','mcp_tool_result','container_upload','compaction') and not b.get('error') and (b.get('type') != 'text' or isinstance(b.get('text'),str)) and (b.get('thinking') is None or isinstance(b.get('thinking'),str)) and (b.get('type') != 'tool_use' or ((b.get('id') is None or (vis(b.get('id')) and b.get('id') != '')) and (b.get('name') is None or (vis(b.get('name')) and b.get('name') != '')) and (b.get('input') is None or isinstance(b.get('input'),dict)))) for b in d.get('content',[])) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() in ('end_turn','stop_sequence','tool_use'))) and (not d.get('stop_sequence') or d.get('stop_reason') == 'stop_sequence') else '')(lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
+  has_text "$TEXT" && headers_ok application/json messages && normalized_ok messages && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
   fail "messages status=$STATUS type=$(sanitize_display "${CODE:-?}")"
@@ -1585,7 +1751,7 @@ STREAM_STATUS="$(curl_config_for_key "$API_KEY" | curl -sS -m "$TIMEOUT" --max-f
   "$BASE/v1/chat/completions" 2>/dev/null)"
 STREAM_CURL=$?
 STREAM_VERDICT="$(PROOF_MODEL_VALUE="$MODEL" python3 - "$STREAM_FILE" <<'PYEOF2'
-import json, os, sys
+import json, os, sys, time
 try:
     text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 except Exception:
@@ -1712,7 +1878,10 @@ def dispatch():
     ):
         error = True
     created = frame.get("created")
-    if created is not None and not (type(created) is int and created >= 0):
+    if created is not None and not (
+        type(created) is int
+        and 0 <= created <= time.time() + 604800
+    ):
         error = True
     usage = frame.get("usage")
     if usage is not None:
@@ -1931,7 +2100,7 @@ if [ "$STREAM_CURL" -ne 0 ]; then
   fail "stream curl exit=$STREAM_CURL status=${STREAM_STATUS:-000} verdict=${STREAM_VERDICT:-?} (timeout/transport failure is not a pass)"
 elif [ "$STREAM_STATUS" != 200 ]; then
   fail "stream status=$STREAM_STATUS verdict=${STREAM_VERDICT:-?}"
-elif [ "$STREAM_VERDICT" = ok ] && headers_ok text/event-stream; then
+elif [ "$STREAM_VERDICT" = ok ] && headers_ok text/event-stream stream; then
   pass "stream delivered content and terminated cleanly"
 else
   fail "stream verdict=${STREAM_VERDICT:-?} (want content + finish/[DONE], no error frame)"
@@ -1962,8 +2131,8 @@ else
   # the successful completion's row — a row stating
   # status 500 / error_code beside the id PASSed,
   # proving a failure was recorded, not the proof.
-  if [ "$USTATUS" = 200 ] && headers_ok application/json && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" python3 -c '
-import json, os, sys
+  if [ "$USTATUS" = 200 ] && headers_ok application/json plain && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" python3 -c '
+import json, os, sys, time
 want = os.environ["REQ_ID_VALUE"]
 def strict_object(pairs):
     obj = {}
@@ -2025,6 +2194,13 @@ def clean_row(r):
     # its chain, attempt outcome/verdict "banana"
     # with an index past the chain, and affinity
     # outcome/source "banana" scored 9/9 beside them.
+    # Wave 135 batch C: a ts_ms in year 2286, an
+    # unpriced row stating a positive cost, flat
+    # combo_strategy "banana" with sticky_limit -3, a
+    # deadline trail for a deadline the proof never
+    # presented, a served attempt stating verdict
+    # fallback beside status 500, and an affinity
+    # promoted_from_index past its chain scored 9/9.
     # Wave 133 batch C: a row whose prompt/completion
     # token figures contradict the completion usage
     # they record, a negative total_tokens /
@@ -2050,6 +2226,7 @@ def clean_row(r):
             return False
     if r.get("ts_ms") is not None and not (
         type(r.get("ts_ms")) is int and r.get("ts_ms") > 0
+        and r.get("ts_ms") <= (time.time() + 604800) * 1000
     ):
         return False
     if (type(r.get("ttft_ms")) is int
@@ -2079,16 +2256,17 @@ def clean_row(r):
                 return False
         if route.get("combo_strategy") not in (None, "round_robin"):
             return False
-        if route.get("deadline_source") not in (None, "client", "operator"):
+        if route.get("sticky_limit") is not None and not (
+                route.get("combo_strategy") == "round_robin"
+                and type(route.get("sticky_limit")) is int
+                and route.get("sticky_limit") > 0):
             return False
-        if (route.get("deadline_source") is None) != (
-                route.get("deadline_ms") is None):
-            return False
-        if route.get("deadline_ms") is not None and not (
-                type(route.get("deadline_ms")) is int
-                and route.get("deadline_ms") > 0):
-            return False
-        if route.get("deadline_exhausted") is True:
+        # The proof presents no deadline, so no
+        # deadline trail states on its row (wave 135
+        # batch C, the header twin).
+        if (route.get("deadline_source") is not None
+                or route.get("deadline_ms") is not None
+                or route.get("deadline_exhausted") is not None):
             return False
         if (type(route.get("fell_back_past")) is int
                 and type(route.get("chain_len")) is int
@@ -2177,6 +2355,12 @@ def clean_row(r):
                             None, "blocked_cooldown",
                             "blocked_rate_limited", "budget_blocked")):
                     return False
+                if attempt.get("outcome") == "served" and (
+                        attempt.get("verdict") not in (None, "success")
+                        or attempt.get("contacted") is False
+                        or (type(attempt.get("status")) is int
+                            and not 200 <= attempt.get("status") <= 299)):
+                    return False
         affinity = route.get("affinity")
         if affinity is not None:
             if not isinstance(affinity, dict):
@@ -2198,6 +2382,10 @@ def clean_row(r):
             if promoted is not None and not (
                 type(promoted) is int and promoted >= 0
             ):
+                return False
+            if (type(promoted) is int
+                    and type(route.get("chain_len")) is int
+                    and promoted >= route.get("chain_len")):
                 return False
     if r.get("requested_model") not in (None, os.environ["PROOF_MODEL_VALUE"]):
         return False
@@ -2225,6 +2413,17 @@ def clean_row(r):
             and abs(cost * 1000000 - r.get("cost_micros")) > 1):
         return False
     if type(r.get("unpriced")) not in (bool, type(None)):
+        return False
+    if r.get("unpriced") is True and (
+            type(r.get("cost_micros")) is int
+            and r.get("cost_micros") > 0):
+        return False
+    if r.get("combo_strategy") not in (None, "round_robin"):
+        return False
+    if r.get("sticky_limit") is not None and not (
+            r.get("combo_strategy") == "round_robin"
+            and type(r.get("sticky_limit")) is int
+            and r.get("sticky_limit") > 0):
         return False
     if r.get("role") not in (None, "boss", "code", "debug", "chat"):
         return False

@@ -265,6 +265,181 @@ assert_ctype() { # $1 = expected media type, headers in $HDRS
     # the right media type completed the demo.
     _charset="$(grep -i '^content-type:' "$HDRS" | tr -d '\r' | head -n 1 | sed -n 's/.*[Cc][Hh][Aa][Rr][Ss][Ee][Tt]=\([^;]*\).*/\1/p' | sed 's/^ *//;s/ *$//;s/^"//;s/"$//' | tr 'A-Z' 'a-z')"
     [ -z "$_charset" ] || [ "$_charset" = "utf-8" ] || fail "expected content-type charset utf-8, got '$_charset'"
+    # A parameter the router never states beside its
+    # charset (wave 135 batch C, proof.sh twin).
+    _params="$(grep -i '^content-type:' "$HDRS" | tr -d '\r' | head -n 1 | cut -d';' -f2- -s | tr 'A-Z' 'a-z')"
+    case "$_params" in
+        ''|' charset=utf-8'|'charset=utf-8') ;;
+        *) fail "expected content-type charset utf-8, got '$_params'" ;;
+    esac
+}
+
+# Stated router headers judged like proof.sh (wave
+# 135 batch C): alias twins state together or not at
+# all, headers the demo never earns (deadline/tags/
+# trace echoes it never presented, count-tokens/
+# export/retry-after on a served 200, x-accel-
+# buffering off the stream beat) never state, only
+# the requests rate-limit trio states in the surface
+# spelling with a window-bounded reset, the
+# guardrails trio states whole, a served-model rides
+# its failover count, figures state canonically, the
+# dropped-fields list states sorted/deduplicated,
+# and plain beats (models/dashboard) carry no
+# inference telemetry.
+assert_headers_clean() { # $1 = plain|chat|messages|stream
+    python3 - "$HDRS" "$1" <<'PYEOF' || fail "stated headers are not the router's own ($1 beat)"
+import calendar, re, sys, time
+raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+surface = sys.argv[2]
+seen = {}
+for line in raw.splitlines():
+    if not line or line.startswith("HTTP/"):
+        continue
+    assert line[:1] not in (" ", "\t"), line
+    name, sep, value = line.partition(":")
+    if sep:
+        seen.setdefault(name.strip().lower(), []).append(value.strip())
+def stated(name):
+    values = seen.get(name, [])
+    assert len(values) <= 1, (name, values)
+    return values[0] if values else None
+for tail in ("provider", "served-model", "failovers",
+             "latency-ms", "cache", "cost-micros",
+             "affinity", "combo-strategy", "caveman",
+             "rtk-saved-bytes"):
+    long_v = stated("x-vibe-router-" + tail)
+    short_v = stated("x-vr-" + tail)
+    assert (long_v is None) == (short_v is None), tail
+    assert long_v is None or long_v == short_v, tail
+for tail in ("action", "matches", "kinds"):
+    long_v = stated("x-vibe-guardrails-" + tail)
+    short_v = stated("x-vr-guardrails-" + tail)
+    assert (long_v is None) == (short_v is None), tail
+    assert long_v is None or long_v == short_v, tail
+assert (stated("x-vibe-request-id") is None) == \
+    (stated("x-request-id") is None)
+assert stated("x-vibe-request-id") in \
+    (None, stated("x-request-id"))
+for name in ("x-vibe-deadline-ms", "x-vibe-router-tags",
+             "x-vibe-count-tokens", "x-vibe-export-rows",
+             "x-vibe-export-truncated",
+             "x-vibe-export-retention-truncated",
+             "retry-after", "x-vibe-trace-id",
+             "traceparent"):
+    assert stated(name) is None, name
+accel = stated("x-accel-buffering")
+assert accel is None or (accel == "no" and surface == "stream")
+if surface == "plain":
+    for prefix in ("x-vibe-router-", "x-vr-"):
+        for tail in ("served-model", "failovers",
+                     "latency-ms", "cache", "cost-micros",
+                     "affinity", "combo-strategy",
+                     "caveman", "rtk-saved-bytes"):
+            assert stated(prefix + tail) is None, prefix + tail
+    for prefix in ("x-vibe-guardrails-", "x-vr-guardrails-"):
+        for tail in ("action", "matches", "kinds"):
+            assert stated(prefix + tail) is None, prefix + tail
+    for name in ("x-vibe-response-healed",
+                 "x-vibe-response-healed-kinds",
+                 "x-vibe-dropped-fields",
+                 "x-vibe-finish-reason-normalized"):
+        assert stated(name) is None, name
+def canonical_int(value, positive=False):
+    return (value.isdigit() and str(int(value)) == value
+            and int(value) <= 18446744073709551615
+            and (not positive or int(value) > 0))
+for name in ("x-vibe-router-cost-micros",
+             "x-vibe-router-latency-ms",
+             "x-vibe-router-failovers",
+             "x-vibe-guardrails-matches"):
+    value = stated(name)
+    assert value is None or canonical_int(value), name
+value = stated("x-vibe-router-rtk-saved-bytes")
+assert value is None or canonical_int(value, True)
+guard = [stated("x-vibe-guardrails-" + tail)
+         for tail in ("action", "matches", "kinds")]
+assert all(v is None for v in guard) or \
+    all(v is not None for v in guard), guard
+served = stated("x-vibe-router-served-model")
+provider = stated("x-vibe-router-provider")
+if served is not None or \
+        stated("x-vibe-router-combo-strategy") is not None:
+    assert stated("x-vibe-router-failovers") is not None
+if served is not None:
+    assert provider is not None
+    assert served == "cache" or "/" in served, served
+    if "/" in served:
+        assert served.split("/", 1)[0] == provider, served
+for name in ("x-vibe-router-cache", "x-vibe-router-latency-ms",
+             "x-vibe-router-cost-micros"):
+    if stated(name) is not None:
+        assert stated("x-vibe-router-cache") is not None
+        assert stated("x-vibe-router-latency-ms") is not None
+        assert provider is not None
+dropped = stated("x-vibe-dropped-fields")
+if dropped is not None:
+    names = dropped.split(",")
+    body = names[:-1] if names and names[-1] == "+more" else names
+    assert names and len(names) <= 16, dropped
+    assert body == sorted(set(body)), dropped
+    assert all(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", n)
+               for n in body), dropped
+for trio in (("x-ratelimit-limit-tokens",
+              "x-ratelimit-remaining-tokens",
+              "x-ratelimit-reset-tokens"),
+             ("anthropic-ratelimit-tokens-limit",
+              "anthropic-ratelimit-tokens-remaining",
+              "anthropic-ratelimit-tokens-reset"),
+             ("x-ratelimit-limit", "x-ratelimit-remaining",
+              "x-ratelimit-reset"),
+             ("anthropic-ratelimit-input-tokens-limit",
+              "anthropic-ratelimit-input-tokens-remaining",
+              "anthropic-ratelimit-input-tokens-reset"),
+             ("anthropic-ratelimit-output-tokens-limit",
+              "anthropic-ratelimit-output-tokens-remaining",
+              "anthropic-ratelimit-output-tokens-reset")):
+    assert all(stated(n) is None for n in trio), trio
+openai_trio = ("x-ratelimit-limit-requests",
+               "x-ratelimit-remaining-requests",
+               "x-ratelimit-reset-requests")
+anthropic_trio = ("anthropic-ratelimit-requests-limit",
+                  "anthropic-ratelimit-requests-remaining",
+                  "anthropic-ratelimit-requests-reset")
+if surface == "messages":
+    trio, other, anthropic = anthropic_trio, openai_trio, True
+else:
+    trio, other, anthropic = openai_trio, anthropic_trio, False
+assert all(stated(n) is None for n in other), other
+limit, remaining, reset = (stated(n) for n in trio)
+if surface == "plain":
+    assert limit is None and remaining is None and reset is None
+assert (limit is None) == (remaining is None)
+assert reset is None or limit is not None
+for value in (limit, remaining):
+    assert value is None or canonical_int(value), value
+if limit is not None:
+    assert int(limit) >= 1 and int(remaining) <= int(limit)
+if reset is not None:
+    if anthropic:
+        match = re.fullmatch(
+            r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z",
+            reset)
+        assert match, reset
+        year, month, day, hour, minute, second = (
+            int(g) for g in match.groups())
+        leap = year % 4 == 0 and (year % 100 != 0
+                                  or year % 400 == 0)
+        days = [31, 29 if leap else 28, 31, 30, 31, 30,
+                31, 31, 30, 31, 30, 31]
+        assert 1 <= month <= 12 and 1 <= day <= days[month - 1]
+        assert hour <= 23 and minute <= 59 and second <= 59
+        epoch = calendar.timegm(
+            (year, month, day, hour, minute, second))
+        assert abs(epoch - time.time()) <= 604800, reset
+    else:
+        assert re.fullmatch(r"([1-9]|[1-5][0-9])s|1m0s", reset), reset
+PYEOF
 }
 
 # Preflight: every demo port must be free BEFORE anything starts.
@@ -555,6 +730,28 @@ for m in resp["data"]:
 assert ids == sorted(ids), ids
 assert len({m.get("created") for m in resp["data"]
             if m.get("created") is not None}) <= 1, resp
+import time as _time
+assert all(m.get("created") is None
+           or m["created"] <= _time.time() + 604800
+           for m in resp["data"]), resp
+for m in resp["data"]:
+    quality = m.get("quality_score")
+    assert quality is None or abs(
+        quality * 1000 - round(quality * 1000)) < 0.000001, resp
+    for key in ("latency_p50_ms", "ttft_p50_ms",
+                "throughput_p50_tps_milli"):
+        assert m.get(key) is None or (
+            type(m.get(key)) is int and m[key] >= 0), resp
+    if m.get("success_samples") is not None:
+        assert type(m.get("samples")) is int \
+            and m["samples"] >= 1, resp
+        assert m.get("success_rate") is not None, resp
+    if (m.get("ttft_p50_ms") is not None
+            or m.get("throughput_p50_tps_milli") is not None):
+        assert type(m.get("samples")) is int \
+            and m["samples"] >= 1, resp
+    assert m.get("rpm_reset_after_ms") is None \
+        or m["rpm_reset_after_ms"] <= 60000, resp
 by_id = {m["id"]: m for m in resp["data"]}
 ladder = ["minimal", "low", "medium", "high", "xhigh"]
 for m in resp["data"]:
@@ -610,6 +807,7 @@ for m in resp["data"]:
             assert m.get(key) == want, resp
 '
 assert_ctype application/json
+assert_headers_clean plain
 
 completion() { # $1 = model, $2 = header dump file
     curl -fsS -m 30 -D "$2" "$BASE/v1/chat/completions" \
@@ -675,8 +873,12 @@ for key in ("id", "model", "system_fingerprint"):
 for key in ("id", "model"):
     assert resp.get(key) is None or resp.get(key).strip(
         " \t\r\n\u00ad\u200b\u200c\u200d\ufeff"), resp
+import time as _time
 assert resp.get("created") is None or (
-    type(resp.get("created")) is int and resp.get("created") >= 0), resp
+    type(resp.get("created")) is int
+    and 0 <= resp.get("created") <= _time.time() + 604800), resp
+assert resp.get("service_tier") in (
+    None, "auto", "default", "flex", "priority", "scale"), resp
 usage = resp.get("usage")
 assert usage is None or (isinstance(usage, dict) and all(
     usage.get(k) is None
@@ -801,6 +1003,7 @@ assert_content "$BODY" "mock-backup" demo
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected failover to mock-backup"
 [ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected served-model mock-backup/demo-model"
 assert_ctype application/json
+assert_headers_clean chat
 assert_cost_zero
 
 beat "6. Same combo request again: still MISS, by design"
@@ -818,6 +1021,7 @@ echo "  so the primary is never replayed past once it recovers (it is"
 echo "  retried after its failure cooldown, not masked by a stale hit)."
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback answer must not be cached"
 assert_ctype application/json
+assert_headers_clean chat
 
 beat "7. Direct provider model twice: MISS, then cache HIT"
 BODY="$(completion mock-backup/demo-model "$HDRS")"
@@ -827,6 +1031,7 @@ assert_content "$BODY" "mock-backup" mock-backup/demo-model
 [ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected served-model mock-backup/demo-model"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "first direct request should MISS"
 assert_ctype application/json
+assert_headers_clean chat
 assert_cost_zero
 BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  second: provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
@@ -836,6 +1041,7 @@ assert_content "$BODY" "mock-backup" mock-backup/demo-model
 [ "$(header cache "$HDRS")" = "HIT" ] || fail "repeat direct request should HIT the cache"
 [ "$(header served-model "$HDRS")" = "cache" ] || fail "expected cache serve to state served-model cache"
 assert_ctype application/json
+assert_headers_clean chat
 assert_cost_zero
 
 beat "8. Streaming via combo \"demo\": full text, first word included"
@@ -949,8 +1155,11 @@ for event_type, payload in events:
         and fingerprint.strip(" \t\r\n\u00ad\u200b\u200c\u200d\ufeff")), frame
     assert frame.get("system_fingerprint") is None or isinstance(
         frame.get("system_fingerprint"), str), frame
+    import time as _time
     assert frame.get("created") is None or (
-        type(frame.get("created")) is int and frame.get("created") >= 0), frame
+        type(frame.get("created")) is int
+        and 0 <= frame.get("created")
+        <= _time.time() + 604800), frame
     usage = frame.get("usage")
     if usage is not None:
         assert isinstance(usage, dict), frame
@@ -1043,6 +1252,7 @@ assert done, "stream never sent [DONE]"
 assert text == "Hello from the mock-backup upstream, routed by Vibe Router.", text
 '
 assert_ctype text/event-stream
+assert_headers_clean stream
 # Wave 133 batch C: the stream beat judged no
 # provider/cache header, so a stream stating
 # provider mock-primary (the 503 member) or a cache
@@ -1120,6 +1330,8 @@ assert usage is None or (isinstance(usage, dict) and all(
               "cache_read_input_tokens",
               "cache_creation_input_tokens",
               "cost_micros"))), resp
+assert usage is None or usage.get("service_tier") in (
+    None, "standard", "priority"), resp
 # Wave 133 batch C: a cache_creation breakdown
 # contradicting its total, a stated stop_sequence
 # beside a non-stop_sequence ending, and usage.cost
@@ -1143,6 +1355,7 @@ assert not resp.get("stop_sequence") \
 assert "mock-backup" in text, text
 '
 assert_ctype application/json
+assert_headers_clean messages
 # Wave 133 batch C: the messages beat judged no
 # provider/cache/cost header (the stream twin).
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected messages failover to mock-backup"
@@ -1163,6 +1376,7 @@ for i in 1 2 3 4; do
     [ "$(header cache "$HDRS")" = "MISS" ] || fail "distinct prompts must not cache-hit during the rotation beat"
     assert_content "$BODY" "$(header provider "$HDRS")" demo-round-robin
     assert_ctype application/json
+    assert_headers_clean chat
     assert_cost_zero
     SEEN="$SEEN $(header provider "$HDRS")"
 done
@@ -1239,6 +1453,11 @@ entry_indexes = [e.get("index") for e in resp["data"]
 assert len(set(entry_indexes)) == len(entry_indexes), resp
 assert type(resp["usage"]["cost_micros"]) is int, resp
 assert resp["usage"]["cost_micros"] == 0, resp
+_cost = resp["usage"].get("cost")
+assert _cost is None or (
+    type(_cost) in (int, float) and 0 <= _cost < float("inf")
+    and abs(_cost * 1000000
+            - resp["usage"]["cost_micros"]) <= 1), resp
 print("  embedding:", resp["data"][0]["embedding"], " usage.cost_micros:", resp["usage"]["cost_micros"])
 '
 echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
@@ -1246,6 +1465,7 @@ echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback embeddings answer must not be cached"
 [ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected embeddings served-model mock-backup/demo-model"
 assert_ctype application/json
+assert_headers_clean chat
 assert_cost_zero
 
 beat "12. Dashboard"
@@ -1257,6 +1477,7 @@ beat "12. Dashboard"
 # dashboard's own shell markers must ride too.
 DASHBOARD="$(curl -fsS -m 30 -D "$HDRS" "$BASE/")" || fail "dashboard did not serve"
 assert_ctype text/html
+assert_headers_clean plain
 printf '%s' "$DASHBOARD" | grep -F "<title>Vibe Router</title>" >/dev/null || fail "dashboard did not serve"
 printf '%s' "$DASHBOARD" | grep -F 'href="app.css"' >/dev/null || fail "dashboard shell did not serve"
 printf '%s' "$DASHBOARD" | grep -F 'data-page="status"' >/dev/null || fail "dashboard shell did not serve"
