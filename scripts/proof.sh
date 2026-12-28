@@ -1662,6 +1662,162 @@ if isinstance(dependencies, list):
 '
 }
 
+# Closed vocabulary on the router-constructed
+# inference surfaces (wave 143 batch C): wave 141
+# closed the body vocabulary on health/assignment/
+# catalog/usage and left the inference bodies open
+# as upstream passthrough, but only chat/stream
+# pass through - the responses body is a snapshot
+# the router constructs field by field and the
+# messages body is converter-built the same way.
+# A hostile stub stating invented credits/billing
+# fields on either (top level, inside usage, on
+# the message item / text block), or echo fields
+# the proof request never presented (a
+# previous_response_id, store/background true,
+# instructions/tools/metadata/top_logprobs/
+# truncation/prompt-cache/safety echoes, a
+# container on messages), scored a full 9/9: a
+# server stating what this router never states
+# proved nothing about this router. The key sets
+# are the constructed shapes plus the tolerated
+# output_text/completed_at/error spellings;
+# absent fields stay tolerated for older stubs,
+# and a stated echo field states the proof
+# request (max_output_tokens 512) or the router
+# default beside it. Cited text blocks ride
+# verbatim from an Anthropic upstream, so a text
+# block may state citations; the responses
+# converter states annotations/logprobs empty.
+constructed_keys_ok() { # $1 = responses|messages, body on stdin
+  python3 -c '
+import json, sys
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj: raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+try:
+    d = json.load(sys.stdin, object_pairs_hook=strict_object)
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.exit(1)
+usage = d.get("usage")
+if sys.argv[1] == "responses":
+    known_keys = {
+        "id", "object", "created_at", "completed_at",
+        "status", "background", "error",
+        "incomplete_details", "instructions",
+        "max_output_tokens", "model", "output",
+        "output_text", "parallel_tool_calls",
+        "previous_response_id", "reasoning", "store",
+        "temperature", "text", "tool_choice", "tools",
+        "top_logprobs", "top_p", "truncation", "usage",
+        "metadata", "service_tier", "prompt_cache_key",
+        "safety_identifier"}
+    if not set(d) <= known_keys:
+        sys.exit(1)
+    echoes = {
+        "background": False, "store": False,
+        "previous_response_id": None,
+        "instructions": None, "tools": [],
+        "metadata": {}, "top_logprobs": 0,
+        "truncation": "disabled",
+        "prompt_cache_key": None,
+        "safety_identifier": None,
+        "parallel_tool_calls": True,
+        "tool_choice": "auto", "temperature": 1,
+        "top_p": 1, "max_output_tokens": 512,
+        "service_tier": "default",
+        "reasoning": {"effort": None, "summary": None},
+        "text": {"format": {"type": "text"},
+                 "verbosity": "medium"}}
+    for key, want in echoes.items():
+        if key not in d:
+            continue
+        # Type-exact where Python equates spellings
+        # (True == 1, False == 0): a boolean
+        # temperature is not the stated default.
+        if type(want) in (bool, int) \
+                and type(d[key]) is not type(want) \
+                and not (type(want) is int
+                         and type(d[key]) is float):
+            sys.exit(1)
+        if d[key] != want:
+            sys.exit(1)
+    if isinstance(usage, dict):
+        if not set(usage) <= {
+                "input_tokens", "input_tokens_details",
+                "output_tokens", "output_tokens_details",
+                "total_tokens", "cost", "cost_micros"}:
+            sys.exit(1)
+        for det_key, known_det in (
+                ("input_tokens_details",
+                 {"cached_tokens", "cache_write_tokens",
+                  "audio_tokens", "text_tokens"}),
+                ("output_tokens_details",
+                 {"reasoning_tokens", "audio_tokens",
+                  "text_tokens"})):
+            details = usage.get(det_key)
+            if isinstance(details, dict) and \
+                    not set(details) <= known_det:
+                sys.exit(1)
+    output = d.get("output")
+    if isinstance(output, list):
+        for item in output:
+            if not isinstance(item, dict) \
+                    or item.get("type") != "message":
+                continue
+            if not set(item) <= {
+                    "id", "type", "status", "role",
+                    "content"}:
+                sys.exit(1)
+            content = item.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict) \
+                            or block.get("type") \
+                            != "output_text":
+                        continue
+                    if not set(block) <= {
+                            "type", "text",
+                            "annotations", "logprobs"}:
+                        sys.exit(1)
+                    if block.get("annotations") \
+                            or block.get("logprobs"):
+                        sys.exit(1)
+else:
+    known_keys = {
+        "id", "type", "role", "content", "model",
+        "stop_reason", "stop_sequence", "usage",
+        "container", "error"}
+    if not set(d) <= known_keys:
+        sys.exit(1)
+    # The proof presents no container or tools; a
+    # stated container is an echo no step earns.
+    if d.get("container") is not None:
+        sys.exit(1)
+    if isinstance(usage, dict) and not set(usage) <= {
+            "input_tokens", "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "cache_creation", "server_tool_use",
+            "service_tier", "inference_geo",
+            "cost", "cost_micros"}:
+        sys.exit(1)
+    content = d.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) \
+                    and block.get("type") == "text" \
+                    and not set(block) <= {
+                        "type", "text", "citations"}:
+                sys.exit(1)
+' "$1"
+}
+
 # 1. Health probes (unauthenticated by design). The
 # body must state ok too (wave 122 batch C): a 200
 # whose body says {"status":"error"} is some other
@@ -2352,7 +2508,7 @@ if [ "$STATUS" = 200 ]; then
   RESP_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COST_OK=1
   if [ -n "$RESP_COST_HDR" ] && [ -n "$RESP_COST" ] && [ "$RESP_COST" != None ] && [ "$RESP_COST_HDR" != "$RESP_COST" ]; then COST_OK=0; fi
-  has_text "$TEXT" && [ "$COST_OK" = 1 ] && headers_ok application/json responses "$(printf '%s' "$BODY" | wc -c)" && normalized_ok responses && pass "responses 200 with text" || fail "responses 200 but empty text"
+  has_text "$TEXT" && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok responses && headers_ok application/json responses "$(printf '%s' "$BODY" | wc -c)" && normalized_ok responses && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
   fail "responses status=$STATUS code=$(sanitize_display "${CODE:-?}")"
@@ -2393,7 +2549,7 @@ if [ "$STATUS" = 200 ]; then
   MSG_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COST_OK=1
   if [ -n "$MSG_COST_HDR" ] && [ -n "$MSG_COST" ] && [ "$MSG_COST" != None ] && [ "$MSG_COST_HDR" != "$MSG_COST" ]; then COST_OK=0; fi
-  has_text "$TEXT" && [ "$COST_OK" = 1 ] && headers_ok application/json messages "$(printf '%s' "$BODY" | wc -c)" && normalized_ok messages && pass "messages 200 with text" || fail "messages 200 but empty text"
+  has_text "$TEXT" && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok messages && headers_ok application/json messages "$(printf '%s' "$BODY" | wc -c)" && normalized_ok messages && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
   fail "messages status=$STATUS type=$(sanitize_display "${CODE:-?}")"

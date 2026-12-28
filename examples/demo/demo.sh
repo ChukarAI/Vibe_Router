@@ -1776,6 +1776,17 @@ print("  type:", resp.get("type"), " model:", resp.get("model"))
 print("  content:  " + text)
 assert not resp.get("error"), resp
 assert resp.get("type") == "message", resp
+# Wave 143 batch C (proof.sh twin): the messages
+# body is converter-built, not passthrough, yet
+# invented credits/billing fields (top level,
+# inside usage, on the text block) and a container
+# this beat never presented completed the demo.
+known_message_keys = {
+    "id", "type", "role", "content", "model",
+    "stop_reason", "stop_sequence", "usage",
+    "container", "error"}
+assert set(resp) <= known_message_keys, resp
+assert resp.get("container") is None, resp
 assert resp.get("_vibe_stated_prompt") is None, resp
 assert resp.get("model") in (None, "demo"), resp
 # Wave 131 batch C: numeric id/model/stop_sequence
@@ -1817,6 +1828,18 @@ assert all(isinstance(b, dict) and b.get("type") in (
 # Wave 130 batch C: negative usage figures beside
 # the expected text completed the demo.
 usage = resp.get("usage")
+# Wave 143 batch C (proof.sh twin): the usage
+# object and text blocks are converter-built too.
+assert not isinstance(usage, dict) or set(usage) <= {
+    "input_tokens", "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens", "cache_creation",
+    "server_tool_use", "service_tier",
+    "inference_geo", "cost", "cost_micros"}, resp
+assert all(not isinstance(b, dict)
+           or b.get("type") != "text"
+           or set(b) <= {"type", "text", "citations"}
+           for b in resp.get("content", [])), resp
 assert not isinstance(usage, dict) \
     or usage.get("cost_details") is None, resp
 assert usage is None or (isinstance(usage, dict) and all(
