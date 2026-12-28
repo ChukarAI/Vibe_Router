@@ -2711,6 +2711,19 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "input length is too long",
         "context length is too long",
         "context length too long",
+        // Wave 133 batch A: the messages-
+        // too-long / messages-are-too-long
+        // / message-is-too-long overflow
+        // forms and exceeds-the-maximum-
+        // length / exceeds-max-length
+        // beside message too long /
+        // exceeds maximum length.
+        "messages too long",
+        "messages are too long",
+        "message is too long",
+        "messages_too_long",
+        "exceeds the maximum length",
+        "exceeds max length",
         "context is too long",
     ];
     let lower = text.to_ascii_lowercase();
@@ -5574,7 +5587,20 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
     // wording is the message evidence, exactly as the
     // top-level-error normalizer treats it.
     let message = message_parts.join(" ").to_ascii_lowercase();
-    let combined = format!("{vocabulary} {message}");
+    // Wave 133 batch A: vocabulary and message
+    // judge together, but no phrase spans the
+    // boundary between them: a typed
+    // `unsupported_model` / `invalid_model` code
+    // beside a generic "error" message stated the
+    // phantom transient phrase "model error"
+    // across the join, defeating the dead-model-
+    // only verdict below (in-stream generic 502,
+    // pre-stream candidate 400, so the known-dead
+    // candidate cooled as a provider fault and
+    // re-burned attempts). The separator breaks
+    // cross-boundary phrases while each side's
+    // own verdicts still judge together.
+    let combined = format!("{vocabulary} | {message}");
     // Typed content-filter vocabulary is the 403
     // failover-without-cooldown verdict whatever generic
     // numeric rides beside it (wave 90 batch A) —
@@ -7072,6 +7098,25 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "national id",
         "national_id",
         "backup_key",
+        // Wave 133 batch A: the driver-
+        // license, license-number, social-
+        // security-number, date-of-birth,
+        // iban-number, swift-code, wallet-
+        // address, and recovery-phrase
+        // labels beside ssn / iban / seed
+        // phrase leaked whole.
+        "driver license",
+        "drivers license",
+        "license number",
+        "social security number",
+        "social_security_number",
+        "date of birth",
+        "birth date",
+        "dob",
+        "iban number",
+        "swift code",
+        "wallet address",
+        "recovery phrase",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -7587,6 +7632,16 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("sort_code", false),
         ("tax_id", false),
         ("national_id", false),
+        // Wave 133 batch A: see the field list.
+        ("social_security_number", false),
+        ("date_of_birth", false),
+        ("birth_date", false),
+        ("dob", false),
+        ("license_number", false),
+        ("driver_license", false),
+        ("swift_code", false),
+        ("wallet_address", false),
+        ("recovery_phrase", false),
         ("backup_key", false),
         ("cookie", true),
     ] {
@@ -9367,6 +9422,97 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "plan is inactive",
     "membership is inactive",
     "trial is inactive",
+    // Wave 133 batch A: the low-account-
+    // balance / credits-low, credits/funds/
+    // balance-have-been-depleted/exhausted,
+    // payment-method/charge-has-been-
+    // declined, invoice-has-not-been-paid,
+    // balance-outstanding, credit-
+    // insufficient, budget-has-been/is/was-
+    // exceeded, suspended-due-to-non-
+    // payment, account/organization/
+    // workspace/user/project/billing-is-
+    // suspended/disabled/deactivated/
+    // banned/blocked/closed/locked,
+    // user-has-been-suspended/disabled/
+    // deactivated/banned/blocked/locked,
+    // plan/subscription/membership/trial/
+    // account-is-not-active, membership/
+    // trial-not-active, user-is-inactive,
+    // and subscription/trial/plan-has-
+    // been-expired account states beside
+    // low balance / credits depleted /
+    // payment declined / unpaid invoice /
+    // outstanding balance / insufficient
+    // credit / budget exceeded / account
+    // suspended / user suspended /
+    // subscription not active / trial
+    // expired stated no verdict, so a 400
+    // envelope stopped terminal, no key
+    // rotated or cooled, and siblings
+    // re-burned the account (the
+    // billing_is_suspended code booked 402
+    // in-stream, terminal pre-stream).
+    "low account balance",
+    "low_account_balance",
+    "credits low",
+    "credits have been depleted",
+    "credits_have_been_depleted",
+    "credits have been exhausted",
+    "funds have been depleted",
+    "funds have been exhausted",
+    "balance has been exhausted",
+    "payment method has been declined",
+    "charge has been declined",
+    "invoice has not been paid",
+    "balance outstanding",
+    "credit insufficient",
+    "credit is insufficient",
+    "credits are insufficient",
+    "no credit remaining",
+    "budget has been exceeded",
+    "budget is exceeded",
+    "budget was exceeded",
+    "suspended due to non-payment",
+    "suspended due to nonpayment",
+    "account is deactivated",
+    "account is disabled",
+    "organization is disabled",
+    "organization is deactivated",
+    "organization is blocked",
+    "workspace is disabled",
+    "workspace is deactivated",
+    "workspace is banned",
+    "workspace is blocked",
+    "workspace is closed",
+    "user is deactivated",
+    "user is suspended",
+    "user_is_suspended",
+    "user is disabled",
+    "user is blocked",
+    "user is locked",
+    "user has been deactivated",
+    "user has been banned",
+    "user has been disabled",
+    "user has been blocked",
+    "user has been locked",
+    "user has been suspended",
+    "project is suspended",
+    "project is deactivated",
+    "billing is suspended",
+    "billing_is_suspended",
+    "billing is disabled",
+    "account is not active",
+    "plan is not active",
+    "membership is not active",
+    "trial is not active",
+    "membership not active",
+    "trial not active",
+    "user is inactive",
+    "subscription has been expired",
+    "trial has been expired",
+    "plan has been expired",
+    "account_is_suspended",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -9917,6 +10063,30 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "quota was reached",
     "quota_is_exhausted",
     "quota_is_depleted",
+    // Wave 133 batch A: the exceeded-quota
+    // (in-stream 429, pre-stream terminal
+    // beside exceeded your quota), quota-
+    // is-reached/hit, rate-limits-reached,
+    // allowance-has-been-depleted, usage-
+    // cap-is/has-been-reached and its
+    // usage_cap_reached code (the message
+    // twin books 429, the code stated
+    // nothing), and usage-limits-exceeded
+    // quota forms beside quota reached /
+    // allowance depleted / usage cap
+    // reached / usage limit exceeded.
+    "exceeded quota",
+    "exceeded_quota",
+    "quota is reached",
+    "quota is hit",
+    "rate limits reached",
+    "allowance has been depleted",
+    "usage cap is reached",
+    "usage cap has been reached",
+    "usage_cap_reached",
+    "usage limits exceeded",
+    "quota remaining: 0",
+    "quota remaining is 0",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -10616,6 +10786,27 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "limit was exceeded",
         "limit was reached",
         "limit is exceeded",
+        // Wave 133 batch A: the requests-
+        // limit-exceeded/reached, limits-
+        // exceeded/reached, limit-is-
+        // reached/hit, limit-hit, exceeded-
+        // limit, and hit/reached-the/your-
+        // limit pacing forms beside request
+        // limit exceeded / limit exceeded /
+        // exceeded the limit.
+        "requests limit exceeded",
+        "requests limit reached",
+        "limits exceeded",
+        "limits_exceeded",
+        "limits reached",
+        "limit is reached",
+        "limit is hit",
+        "limit hit",
+        "exceeded limit",
+        "hit the limit",
+        "hit your limit",
+        "reached the limit",
+        "reached your limit",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -11251,6 +11442,13 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "host is busy",
         "api is busy",
         "proxy is busy",
+        // Wave 133 batch A: the instance-
+        // is-busy and host/api-busy forms
+        // beside backend is busy / backend
+        // busy.
+        "instance is busy",
+        "host busy",
+        "api busy",
         "gpu_busy",
     ];
     let lower = text.to_ascii_lowercase();
@@ -12324,6 +12522,32 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "could not reach upstream",
         "cannot reach upstream",
         "connection to server failed",
+        // Wave 133 batch A: the network-
+        // is-unreachable/down, failed/
+        // could-not/cannot-resolve-host,
+        // name-resolution-error, upstream/
+        // provider-request-failed, request-
+        // to-upstream-failed, and internal/
+        // server-error transient sentences
+        // (in-stream 502, pre-stream
+        // terminal beside network error /
+        // dns resolution failed / upstream
+        // connection failed. Bare internal/
+        // server error stays generic: a 500
+        // stating it records nothing.
+        "network is unreachable",
+        "network is down",
+        "network down",
+        "failed to resolve host",
+        "failed to resolve hostname",
+        "could not resolve host",
+        "cannot resolve host",
+        "name resolution error",
+        "upstream request failed",
+        "provider request failed",
+        "request to upstream failed",
+        "upstream request error",
+        "provider request error",
         "internal error occurred",
     ];
     let lower = text.to_ascii_lowercase();
@@ -13162,6 +13386,40 @@ pub fn is_auth_wording(text: &str) -> bool {
         "auth header missing",
         "auth header invalid",
         "missing auth header",
+        // Wave 133 batch A: the invalid-
+        // apikey / apikey-invalid / invalid-
+        // api_key spellings beside invalid
+        // api key, the api-key-is-required,
+        // auth/access-token-required,
+        // credentials-required, login-is-
+        // required, and sign-in/signin-
+        // required forms beside api key
+        // required / login required, and
+        // not authorised beside not
+        // authorized stated no verdict, so
+        // a 400 envelope stopped terminal
+        // and no key rotated.
+        "invalid apikey",
+        "invalid_apikey",
+        "apikey invalid",
+        "apikey is invalid",
+        "invalid api_key",
+        "api key is required",
+        "auth token required",
+        "access token required",
+        "credentials required",
+        "login is required",
+        "sign-in required",
+        "not authorised",
+        "not_authorised",
+        // Wave 133 batch A: the detail scrub
+        // states "api key is required" as
+        // "api key is [redacted]" (the value
+        // after the label), so the scrubbed
+        // form is the bounded needle the
+        // pre-stream/config readers judge,
+        // as missing bearer states its head.
+        "api key is [redacted]",
         "invalid auth",
     ];
     let lower = text.to_ascii_lowercase();
@@ -13780,6 +14038,38 @@ pub fn is_permission_wording(text: &str) -> bool {
         "access was denied",
         "access has been denied",
         "permission has been denied",
+        // Wave 133 batch A: the request/
+        // action-forbidden and request/
+        // action/operation/access-is-
+        // forbidden forms beside access
+        // forbidden, the permissions-are-
+        // required form beside permission
+        // required, the action/operation/
+        // request/access-not-permitted
+        // forms beside access not allowed,
+        // request not allowed beside
+        // operation not allowed, and the
+        // ip-is/has-been-blocked and ip-
+        // banned forms beside ip blocked
+        // stated no verdict, so a 400
+        // envelope stopped terminal.
+        "request forbidden",
+        "action forbidden",
+        "request is forbidden",
+        "action is forbidden",
+        "operation is forbidden",
+        "access is forbidden",
+        "permissions are required",
+        "action not permitted",
+        "operation not permitted",
+        "request not permitted",
+        "access not permitted",
+        "request not allowed",
+        "request_not_allowed",
+        "ip is blocked",
+        "ip has been blocked",
+        "ip address has been blocked",
+        "ip is banned",
         "not enabled on your account",
     ];
     let lower = text.to_ascii_lowercase();
@@ -14113,6 +14403,28 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         // unsupported / model not found.
         "model is unsupported",
         "no model found",
+        // Wave 133 batch A: the model-has-
+        // been/is-retired/discontinued,
+        // model-is-no-longer-available,
+        // model-no-longer-supported, and
+        // deployment/endpoint-is-not-found
+        // dead-candidate forms and the
+        // unsupported_model code beside
+        // model retired / model no longer
+        // available / deployment not found
+        // / unsupported model (the code
+        // stated nothing where the message
+        // books the candidate verdict).
+        "model has been retired",
+        "model is retired",
+        "model_is_retired",
+        "model has been discontinued",
+        "model is discontinued",
+        "model is no longer available",
+        "model no longer supported",
+        "model is no longer supported",
+        "deployment is not found",
+        "endpoint is not found",
         "model is not enabled",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
@@ -16076,6 +16388,111 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "workspace closed",
         "workspace terminated",
         "account is terminated",
+        // Wave 133 batch A: the account
+        // states above, and the balance-is-
+        // insufficient, credit-depleted,
+        // organization/workspace-is-
+        // suspended, user-deactivated/
+        // suspended/banned, account-not-
+        // active, insufficient-credit,
+        // card/payment-has-been-declined,
+        // account-is-suspended/banned/
+        // blocked, project-has-been-
+        // suspended, billing-account-is-
+        // suspended, user/organization/
+        // workspace-inactive, and
+        // allowance-has-been-depleted
+        // states that already booked 402
+        // (or the allowance 429) as
+        // billing/quota wording, stated no
+        // clear-account verdict, so the
+        // sibling skip never engaged and
+        // siblings re-burned the account.
+        "low account balance",
+        "low_account_balance",
+        "credits low",
+        "credits have been depleted",
+        "credits_have_been_depleted",
+        "credits have been exhausted",
+        "funds have been depleted",
+        "funds have been exhausted",
+        "balance has been exhausted",
+        "payment method has been declined",
+        "charge has been declined",
+        "invoice has not been paid",
+        "balance outstanding",
+        "credit insufficient",
+        "credit is insufficient",
+        "credits are insufficient",
+        "no credit remaining",
+        "budget has been exceeded",
+        "budget is exceeded",
+        "budget was exceeded",
+        "suspended due to non-payment",
+        "suspended due to nonpayment",
+        "account is deactivated",
+        "account is disabled",
+        "organization is disabled",
+        "organization is deactivated",
+        "organization is blocked",
+        "workspace is disabled",
+        "workspace is deactivated",
+        "workspace is banned",
+        "workspace is blocked",
+        "workspace is closed",
+        "user is deactivated",
+        "user is suspended",
+        "user_is_suspended",
+        "user is disabled",
+        "user is blocked",
+        "user is locked",
+        "user has been deactivated",
+        "user has been banned",
+        "user has been disabled",
+        "user has been blocked",
+        "user has been locked",
+        "user has been suspended",
+        "project is suspended",
+        "project is deactivated",
+        "billing is suspended",
+        "billing_is_suspended",
+        "billing is disabled",
+        "account is not active",
+        "plan is not active",
+        "membership is not active",
+        "trial is not active",
+        "membership not active",
+        "trial not active",
+        "user is inactive",
+        "subscription has been expired",
+        "trial has been expired",
+        "plan has been expired",
+        "account_is_suspended",
+        "balance is insufficient",
+        "account balance is too low",
+        "credit depleted",
+        "credit card has been declined",
+        "organization is suspended",
+        "workspace is suspended",
+        "user deactivated",
+        "user suspended",
+        "user banned",
+        "account not active",
+        "account balance insufficient",
+        "card has been declined",
+        "payment has been declined",
+        "account is suspended",
+        "account is banned",
+        "account is blocked",
+        "organization is banned",
+        "project has been suspended",
+        "project deactivated",
+        "billing account is suspended",
+        "billing account has been suspended",
+        "user inactive",
+        "organization inactive",
+        "workspace inactive",
+        "allowance has been depleted",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -25639,6 +26056,400 @@ mod in_stream_error_status_tests {
             }
         }
         for prose in ["account number is invalid", "tax id is invalid"] {
+            assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
+        }
+    }
+
+    #[test]
+    fn low_account_balance_is_suspended_and_friends_wave133() {
+        // Wave 133 batch A: the low-account-
+        // balance / credits-low, credits/funds/
+        // balance-have-been-depleted/exhausted,
+        // payment-method/charge-has-been-
+        // declined, invoice-has-not-been-paid,
+        // balance-outstanding, credit-
+        // insufficient, budget-has-been/is/was-
+        // exceeded, suspended-due-to-non-
+        // payment, account/organization/
+        // workspace/user/project/billing-is-
+        // suspended/disabled/deactivated/
+        // banned/blocked/closed/locked,
+        // user-has-been-suspended/disabled/
+        // deactivated/banned/blocked/locked,
+        // plan/membership/trial/account-is-not-
+        // active, membership/trial-not-active,
+        // user-is-inactive, and subscription/
+        // trial/plan-has-been-expired account
+        // states beside low balance / credits
+        // depleted / payment declined / unpaid
+        // invoice / outstanding balance /
+        // insufficient credit / budget exceeded
+        // / account suspended / user suspended
+        // / subscription not active / trial
+        // expired, the exceeded-quota (in-stream
+        // 429, pre-stream terminal beside
+        // exceeded your quota), quota-is-
+        // reached/hit, rate-limits-reached,
+        // allowance-has-been-depleted, usage-
+        // cap-is/has-been-reached, usage-limits-
+        // exceeded, and quota-remaining-zero
+        // quota forms, the requests-limit-
+        // exceeded/reached, limits-exceeded/
+        // reached, limit-is-reached/hit, limit-
+        // hit, exceeded-limit, and hit/reached-
+        // the/your-limit pacing forms, the
+        // instance-is-busy and instance/host/
+        // api-busy overload forms, the network-
+        // is-unreachable/down, resolve-host,
+        // name-resolution-error, upstream/
+        // provider-request-failed/error
+        // transient sentences (in-stream 502,
+        // pre-stream
+        // terminal), the invalid-apikey /
+        // apikey-invalid / invalid-api_key,
+        // api-key-is-required (the detail scrub
+        // states it "api key is [redacted]"),
+        // auth/access-token-required,
+        // credentials-required, login-is-
+        // required, sign-in/signin-required,
+        // and not-authorised auth forms, and
+        // the request/action-forbidden, is-
+        // forbidden, permissions-are-required,
+        // not-permitted, request-not-allowed,
+        // and ip-blocked/banned permission
+        // forms stated no verdict or the wrong
+        // one beside their twins, so a 400
+        // envelope stopped terminal, no key
+        // rotated or cooled, and siblings
+        // re-burned the account. The balance-
+        // is-insufficient, credit-depleted,
+        // organization/workspace-is-suspended,
+        // user-deactivated/suspended/banned,
+        // account-not-active, card/payment-
+        // has-been-
+        // declined, account-is-suspended/
+        // banned/blocked, project-has-been-
+        // suspended, billing-account-is-
+        // suspended, user/organization/
+        // workspace-inactive, and allowance-
+        // has-been-depleted states already
+        // booked 402/429 but stated no clear-
+        // account verdict, so the sibling skip
+        // never engaged. A typed
+        // unsupported_model / invalid_model
+        // code beside a generic "error" message
+        // stated the phantom transient phrase
+        // "model error" across the vocabulary/
+        // message join, defeating the dead-
+        // model-only verdict in-stream (generic
+        // 502) where pre-stream books the
+        // candidate 400. Each shape proven
+        // failing pre-fix by differential probe
+        // (400 terminal / generic 502 /
+        // clear=false).
+        for (message, want) in [
+            ("low account balance", 402u16),
+            ("credits low", 402),
+            ("credits have been depleted", 402),
+            ("credits have been exhausted", 402),
+            ("funds have been depleted", 402),
+            ("funds have been exhausted", 402),
+            ("balance has been exhausted", 402),
+            ("payment method has been declined", 402),
+            ("charge has been declined", 402),
+            ("invoice has not been paid", 402),
+            ("balance outstanding", 402),
+            ("credit insufficient", 402),
+            ("credit is insufficient", 402),
+            ("credits are insufficient", 402),
+            ("no credit remaining", 402),
+            ("budget has been exceeded", 402),
+            ("budget is exceeded", 402),
+            ("budget was exceeded", 402),
+            ("suspended due to non-payment", 402),
+            ("suspended due to nonpayment", 402),
+            ("account is deactivated", 402),
+            ("account is disabled", 402),
+            ("organization is disabled", 402),
+            ("organization is deactivated", 402),
+            ("organization is blocked", 402),
+            ("workspace is disabled", 402),
+            ("workspace is deactivated", 402),
+            ("workspace is banned", 402),
+            ("workspace is blocked", 402),
+            ("workspace is closed", 402),
+            ("user is deactivated", 402),
+            ("user is suspended", 402),
+            ("user is disabled", 402),
+            ("user is blocked", 402),
+            ("user is locked", 402),
+            ("user has been deactivated", 402),
+            ("user has been banned", 402),
+            ("user has been disabled", 402),
+            ("user has been blocked", 402),
+            ("user has been locked", 402),
+            ("user has been suspended", 402),
+            ("project is suspended", 402),
+            ("project is deactivated", 402),
+            ("billing is suspended", 402),
+            ("billing is disabled", 402),
+            ("account is not active", 402),
+            ("plan is not active", 402),
+            ("membership is not active", 402),
+            ("trial is not active", 402),
+            ("membership not active", 402),
+            ("trial not active", 402),
+            ("user is inactive", 402),
+            ("subscription has been expired", 402),
+            ("trial has been expired", 402),
+            ("plan has been expired", 402),
+            ("exceeded quota", 429),
+            ("quota is reached", 429),
+            ("quota is hit", 429),
+            ("rate limits reached", 429),
+            ("allowance has been depleted", 429),
+            ("usage cap is reached", 429),
+            ("usage cap has been reached", 429),
+            ("usage limits exceeded", 429),
+            ("quota remaining: 0", 429),
+            ("requests limit exceeded", 429),
+            ("requests limit reached", 429),
+            ("limits exceeded", 429),
+            ("limits reached", 429),
+            ("limit is reached", 429),
+            ("limit is hit", 429),
+            ("limit hit", 429),
+            ("exceeded limit", 429),
+            ("hit the limit", 429),
+            ("hit your limit", 429),
+            ("reached the limit", 429),
+            ("reached your limit", 429),
+            ("instance is busy", 529),
+            ("instance busy", 529),
+            ("host busy", 529),
+            ("api busy", 529),
+            ("network is unreachable", 502),
+            ("network is down", 502),
+            ("network down", 502),
+            ("failed to resolve host", 502),
+            ("failed to resolve hostname", 502),
+            ("could not resolve host", 502),
+            ("cannot resolve host", 502),
+            ("name resolution error", 502),
+            ("upstream request failed", 502),
+            ("provider request failed", 502),
+            ("request to upstream failed", 502),
+            ("upstream request error", 502),
+            ("provider request error", 502),
+            ("invalid apikey", 401),
+            ("apikey invalid", 401),
+            ("apikey is invalid", 401),
+            ("invalid api_key", 401),
+            ("api key is required", 401),
+            ("auth token required", 401),
+            ("access token required", 401),
+            ("credentials required", 401),
+            ("login is required", 401),
+            ("sign-in required", 401),
+            ("signin required", 401),
+            ("not authorised", 401),
+            ("request forbidden", 403),
+            ("action forbidden", 403),
+            ("request is forbidden", 403),
+            ("action is forbidden", 403),
+            ("operation is forbidden", 403),
+            ("access is forbidden", 403),
+            ("permissions are required", 403),
+            ("action not permitted", 403),
+            ("operation not permitted", 403),
+            ("request not permitted", 403),
+            ("access not permitted", 403),
+            ("request not allowed", 403),
+            ("ip is blocked", 403),
+            ("ip has been blocked", 403),
+            ("ip address has been blocked", 403),
+            ("ip is banned", 403),
+            ("ip banned", 403),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {message} detail {detail}"
+            );
+        }
+        for (code, want) in [
+            ("low_account_balance", 402u16),
+            ("credits_have_been_depleted", 402),
+            ("billing_is_suspended", 402),
+            ("account_is_suspended", 402),
+            ("user_is_suspended", 402),
+            ("usage_cap_reached", 429),
+            ("exceeded_quota", 429),
+            ("limits_exceeded", 429),
+            ("invalid_apikey", 401),
+            ("not_authorised", 401),
+            ("request_not_allowed", 403),
+        ] {
+            let body = json!({"error": {"message": "error", "code": code}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {code}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {code} detail {detail}"
+            );
+        }
+        // Overflow / dead-candidate forms book the
+        // candidate-scoped 400 on both surfaces,
+        // including a typed dead-model code beside
+        // a generic "error" message (no phantom
+        // "model error" transient phrase across
+        // the vocabulary/message join).
+        for message in [
+            "model has been retired",
+            "model is retired",
+            "model has been discontinued",
+            "model is discontinued",
+            "model is no longer available",
+            "model no longer supported",
+            "model is no longer supported",
+            "deployment is not found",
+            "endpoint is not found",
+            "messages too long",
+            "messages are too long",
+            "message is too long",
+            "exceeds the maximum length",
+            "exceeds max length",
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::candidate_scoped_verdict_status(400, &detail),
+                Some(400),
+                "candidate {message} detail {detail}"
+            );
+        }
+        for code in ["unsupported_model", "invalid_model", "unknown_model"] {
+            let body = json!({"error": {"message": "error", "code": code}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "in-stream {code} beside generic error"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::candidate_scoped_verdict_status(400, &detail),
+                Some(400),
+                "candidate {code} detail {detail}"
+            );
+        }
+        // The account sentences skip siblings as
+        // their canonical twins do, including the
+        // billing states that booked 402 without a
+        // clear-account verdict.
+        for message in [
+            "low account balance",
+            "credits have been depleted",
+            "billing is suspended",
+            "account is deactivated",
+            "user is suspended",
+            "user has been banned",
+            "account is not active",
+            "balance is insufficient",
+            "account balance is too low",
+            "credit depleted",
+            "credit card has been declined",
+            "organization is suspended",
+            "workspace is suspended",
+            "user deactivated",
+            "user suspended",
+            "user banned",
+            "account not active",
+            "account balance insufficient",
+            "card has been declined",
+            "payment has been declined",
+            "account is suspended",
+            "account is banned",
+            "account is blocked",
+            "organization is banned",
+            "project has been suspended",
+            "project deactivated",
+            "billing account is suspended",
+            "user inactive",
+            "organization inactive",
+            "workspace inactive",
+            "allowance has been depleted",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        // Parameter complaints and bare-word prose
+        // stay the client's / unjudged.
+        assert_eq!(
+            super::pre_stream_effective_status(400, "invalid model parameter"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "limit parameter is invalid"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "billing address is invalid"),
+            400
+        );
+    }
+
+    #[test]
+    fn scrub_license_birth_wallet_labels_wave133() {
+        // Wave 133 batch A: the driver-license,
+        // license-number, social-security-
+        // number, date-of-birth, iban-number,
+        // swift-code, wallet-address, and
+        // recovery-phrase labels beside ssn /
+        // iban / seed phrase leaked whole, in
+        // colon, is, equals, and quoted forms
+        // alike.
+        let tail = "q8mNvK2xR7tYwZ4p";
+        for label in [
+            "driver license",
+            "drivers license",
+            "license number",
+            "social security number",
+            "social_security_number",
+            "date of birth",
+            "birth date",
+            "dob",
+            "iban number",
+            "swift code",
+            "wallet address",
+            "recovery phrase",
+        ] {
+            for input in [
+                format!("error {label}: {tail} end"),
+                format!("error {label} is {tail} end"),
+                format!("error {label}={tail} end"),
+                format!("error \"{label}\": \"{tail}\" end"),
+            ] {
+                let scrubbed = scrub_upstream_error_message(&input);
+                assert!(!scrubbed.contains(tail), "{input} -> {scrubbed}");
+            }
+        }
+        for prose in ["date of birth is invalid", "license number is invalid"] {
             assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
         }
     }

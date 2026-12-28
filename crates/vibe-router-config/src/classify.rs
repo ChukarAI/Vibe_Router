@@ -4020,4 +4020,73 @@ mod tests {
             Outcome::ClientError { .. }
         ));
     }
+
+    #[test]
+    fn low_account_balance_is_suspended_and_friends_wave133() {
+        // Wave 133 batch A: the low-account-
+        // balance, credits-have-been-depleted,
+        // billing-is-suspended, account-is-
+        // deactivated, user-is-suspended, and
+        // account-is-not-active account states
+        // stopped terminal on a 400 envelope in
+        // the classifier too, where the
+        // in-stream twin books 402; they book
+        // the provider-scoped account verdict
+        // as their low-balance / credits-
+        // depleted / account-suspended twins
+        // do. The quota, pacing, overload,
+        // transient, auth, permission, dead-
+        // candidate, and overflow sentences
+        // book their candidate verdicts
+        // likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "low account balance",
+            "credits have been depleted",
+            "billing is suspended",
+            "account is deactivated",
+            "user is suspended",
+            "account is not active",
+            "request failed (code: low_account_balance)",
+            "request failed (code: billing_is_suspended)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "exceeded quota",
+            "usage cap is reached",
+            "limits exceeded",
+            "instance is busy",
+            "network is unreachable",
+            "invalid apikey",
+            "api key is [redacted]",
+            "request forbidden",
+            "model is retired",
+            "messages too long",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
 }
