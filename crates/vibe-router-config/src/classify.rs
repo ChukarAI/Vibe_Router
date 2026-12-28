@@ -4089,4 +4089,71 @@ mod tests {
             Outcome::ClientError { .. }
         ));
     }
+
+    #[test]
+    fn account_has_expired_was_suspended_and_friends_wave134() {
+        // Wave 134 batch A: the account-has-
+        // expired, billing-has-been-suspended,
+        // account-was-suspended, and
+        // subscription-was-cancelled account
+        // states stopped terminal on a 400
+        // envelope in the classifier too, where
+        // the in-stream twin books 402; they
+        // book the provider-scoped account
+        // verdict as their account-suspended /
+        // subscription-cancelled twins do. The
+        // quota, pacing, overload, transient,
+        // auth, permission, dead-candidate, and
+        // overflow sentences book their
+        // candidate verdicts likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "account has expired",
+            "billing has been suspended",
+            "account was suspended",
+            "subscription was cancelled",
+            "card is declined",
+            "balance is running low",
+            "request failed (code: account_has_expired)",
+            "request failed (code: billing_has_been_suspended)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "quota cap reached",
+            "exceeding your quota",
+            "over the limit",
+            "system under load",
+            "service is unavailable",
+            "connection error",
+            "expired key",
+            "permissions required",
+            "model has been removed",
+            "request is too long",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
 }
