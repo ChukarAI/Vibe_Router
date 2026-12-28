@@ -4156,4 +4156,75 @@ mod tests {
             Outcome::ClientError { .. }
         ));
     }
+
+    #[test]
+    fn account_is_expired_was_terminated_and_friends_wave135() {
+        // Wave 135 batch A: the account-is-
+        // expired, organization-was-terminated,
+        // billing-was-suspended, transaction-
+        // declined, renewal-failed, and
+        // credits-are-exhausted account states
+        // stopped terminal on a 400 envelope
+        // in the classifier too, where the
+        // in-stream twin books 402; they book
+        // the provider-scoped account verdict
+        // as their account-has-expired /
+        // account-was-terminated twins do. The
+        // quota, pacing, overload, transient,
+        // auth, permission, and overflow
+        // sentences book their candidate
+        // verdicts likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "account is expired",
+            "organization was terminated",
+            "billing was suspended",
+            "transaction declined",
+            "renewal failed",
+            "credits are exhausted",
+            "request failed (code: account_is_expired)",
+            "request failed (code: billing_was_suspended)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "allowance is used up",
+            "hitting the rate limit",
+            "limit exceeded",
+            "traffic overload",
+            "overloaded",
+            "currently unavailable",
+            "api key is revoked",
+            "unverified email",
+            "too long for the context",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+        assert!(matches!(
+            c.classify(400, "request overloaded with parameters", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
 }
