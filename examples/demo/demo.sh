@@ -1355,6 +1355,42 @@ if isinstance(usage, dict):
             or (type(details.get(k)) is int and details.get(k) >= 0
                 and (type(side) is not int or details.get(k) <= side))
             for k in keys)), resp
+    # Wave 145 batch C (proof.sh twin): twin usage
+    # spellings beside the canonical sides, cache
+    # subsets summing past the prompt, and audio /
+    # prediction tokens no text beat earns
+    # completed the demo.
+    for canonical, twin in (("prompt_tokens", "input_tokens"),
+                            ("completion_tokens", "output_tokens")):
+        assert usage.get(canonical) is None \
+            or usage.get(twin) is None, resp
+    def _count(value):
+        return value if type(value) is int and value >= 0 else None
+    _det = usage.get("prompt_tokens_details")
+    _det = _det if isinstance(_det, dict) else {}
+    _read = max([v for v in (
+        _count(usage.get("cache_read_input_tokens")),
+        _count(_det.get("cached_tokens"))) if v is not None],
+        default=None)
+    _creation = max([v for v in (
+        _count(usage.get("cache_creation_input_tokens")),
+        _count(usage.get("cache_write_tokens")),
+        _count(_det.get("cache_write_tokens")))
+        if v is not None], default=None)
+    for _value in (usage.get("cache_read_input_tokens"),
+                   usage.get("cache_creation_input_tokens"),
+                   usage.get("cache_write_tokens")):
+        assert _value is None or _count(_value) is not None, resp
+    assert type(usage.get("prompt_tokens")) is not int \
+        or (_read or 0) + (_creation or 0) \
+        <= usage["prompt_tokens"], resp
+    _cdet = usage.get("completion_tokens_details")
+    _cdet = _cdet if isinstance(_cdet, dict) else {}
+    for _d in (_det, _cdet):
+        assert _d.get("audio_tokens") in (None, 0), resp
+    for _key in ("accepted_prediction_tokens",
+                 "rejected_prediction_tokens"):
+        assert _cdet.get(_key) in (None, 0), resp
 # Wave 136 batch C: a second clean choice for a
 # one-choice request and zero usage sides beside
 # the exact content completed the demo (proof twin).
@@ -1703,6 +1739,44 @@ for event_type, payload in events:
                         and (type(side) is not int
                              or details.get(k) <= side))
                     for k in keys)), frame
+        # Wave 145 batch C (proof.sh twin): twin
+        # spellings, cache subsets summing past the
+        # prompt, and audio / prediction tokens
+        # completed the demo beside clean text.
+        for canonical, twin in (
+                ("prompt_tokens", "input_tokens"),
+                ("completion_tokens", "output_tokens")):
+            assert usage.get(canonical) is None \
+                or usage.get(twin) is None, frame
+        def _count(value):
+            return value if type(value) is int \
+                and value >= 0 else None
+        _det = usage.get("prompt_tokens_details")
+        _det = _det if isinstance(_det, dict) else {}
+        _read = max([v for v in (
+            _count(usage.get("cache_read_input_tokens")),
+            _count(_det.get("cached_tokens")))
+            if v is not None], default=None)
+        _creation = max([v for v in (
+            _count(usage.get("cache_creation_input_tokens")),
+            _count(usage.get("cache_write_tokens")),
+            _count(_det.get("cache_write_tokens")))
+            if v is not None], default=None)
+        for _value in (usage.get("cache_read_input_tokens"),
+                       usage.get("cache_creation_input_tokens"),
+                       usage.get("cache_write_tokens")):
+            assert _value is None \
+                or _count(_value) is not None, frame
+        assert type(usage.get("prompt_tokens")) is not int \
+            or (_read or 0) + (_creation or 0) \
+            <= usage["prompt_tokens"], frame
+        _cdet = usage.get("completion_tokens_details")
+        _cdet = _cdet if isinstance(_cdet, dict) else {}
+        for _d in (_det, _cdet):
+            assert _d.get("audio_tokens") in (None, 0), frame
+        for _key in ("accepted_prediction_tokens",
+                     "rejected_prediction_tokens"):
+            assert _cdet.get(_key) in (None, 0), frame
     choices = frame.get("choices", [])
     assert isinstance(choices, list), frame
     frame_indexes = [c.get("index") for c in choices
@@ -1934,6 +2008,41 @@ if isinstance(usage, dict):
                 and type(usage.get("cost")) in (int, float)
                 and abs(usage["cost"] * 1000000
                         - usage["cost_micros"]) > 1), resp
+    # Wave 145 batch C (proof.sh twin): a positive
+    # cache_creation breakdown beside no stated
+    # total, server_tool_use counts beside no
+    # server block, and a numeric inference_geo
+    # completed the demo.
+    if isinstance(creation, dict):
+        assert set(creation) <= {
+            "ephemeral_5m_input_tokens",
+            "ephemeral_1h_input_tokens"}, resp
+        _leaves = [creation.get(k) for k in (
+            "ephemeral_5m_input_tokens",
+            "ephemeral_1h_input_tokens")]
+        _total = usage.get("cache_creation_input_tokens")
+        assert not any(type(v) is int and v > 0
+                       for v in _leaves) or (
+            type(_total) is int and sum(
+                v for v in _leaves if type(v) is int)
+            <= _total), resp
+    _geo = usage.get("inference_geo")
+    assert _geo is None or (
+        isinstance(_geo, str) and _geo.strip()), resp
+    _server_use = usage.get("server_tool_use")
+    if _server_use is not None:
+        assert isinstance(_server_use, dict) and all(
+            type(v) is int and v >= 0
+            for v in _server_use.values()), resp
+        assert not any(v > 0 for v in _server_use.values()) \
+            or any(isinstance(b, dict) and b.get("type") in (
+                "server_tool_use", "web_search_tool_result",
+                "web_fetch_tool_result",
+                "code_execution_tool_result",
+                "bash_code_execution_tool_result",
+                "text_editor_code_execution_tool_result",
+                "tool_search_tool_result")
+                for b in resp.get("content", [])), resp
 assert not resp.get("stop_sequence") \
     or resp.get("stop_reason") == "stop_sequence", resp
 assert "mock-backup" in text, text

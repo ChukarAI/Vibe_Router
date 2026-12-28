@@ -1579,6 +1579,107 @@ normalized_ok() { # $1 = chat|responses|messages, body in $BODY
   esac
 }
 
+# Chat/stream usage relations (wave 145 batch C):
+# wave 144 closed the terminal labels and left the
+# usage object judged figure by figure, so a hostile
+# stub scored 9/9 stating the input/output twin
+# spellings beside prompt/completion (the usage
+# normalizer drops the disagreeing twin), cache
+# reads plus creations past the prompt side (each
+# subset alone fit; the canonical clamp bounds
+# their sum), top-level cache figures past the
+# prompt, accepted plus rejected prediction tokens
+# past the completion, and audio tokens for a
+# text-only proof that presented no audio or
+# prediction. Absent usage/fields stay tolerated.
+chat_usage_ok() { # body on stdin
+  python3 -c '
+import json, sys
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj: raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+try:
+    d = json.load(sys.stdin, object_pairs_hook=strict_object)
+except Exception:
+    sys.exit(1)
+usage = d.get("usage") if isinstance(d, dict) else None
+if usage is None:
+    sys.exit(0)
+if not isinstance(usage, dict):
+    sys.exit(1)
+def count(value):
+    return value if type(value) is int and value >= 0 else None
+for canonical, twin in (("prompt_tokens", "input_tokens"),
+                        ("completion_tokens", "output_tokens")):
+    if usage.get(canonical) is not None \
+            and usage.get(twin) is not None:
+        sys.exit(1)
+prompt = count(usage.get("prompt_tokens"))
+details = usage.get("prompt_tokens_details")
+details = details if isinstance(details, dict) else {}
+read = max([v for v in (count(usage.get(
+    "cache_read_input_tokens")),
+    count(details.get("cached_tokens"))) if v is not None],
+    default=None)
+creation = max([v for v in (count(usage.get(
+    "cache_creation_input_tokens")),
+    count(usage.get("cache_write_tokens")),
+    count(details.get("cache_write_tokens")))
+    if v is not None], default=None)
+for value in (usage.get("cache_read_input_tokens"),
+              usage.get("cache_creation_input_tokens"),
+              usage.get("cache_write_tokens")):
+    if value is not None and count(value) is None:
+        sys.exit(1)
+if prompt is not None and (read or 0) + (creation or 0) > prompt:
+    sys.exit(1)
+completion_details = usage.get("completion_tokens_details")
+completion_details = completion_details \
+    if isinstance(completion_details, dict) else {}
+for det in (details, completion_details):
+    if det.get("audio_tokens") not in (None, 0):
+        sys.exit(1)
+for key in ("accepted_prediction_tokens",
+            "rejected_prediction_tokens"):
+    if completion_details.get(key) not in (None, 0):
+        sys.exit(1)
+'
+}
+
+# The served candidate is a catalog entry (wave 145
+# batch C): assignment roles met the catalog in
+# wave 136, but the served-model header never did,
+# so a completion served by banana/model beside a
+# one-entry catalog scored 9/9. A stated
+# served-model (cache hits state "cache") names an
+# entry the catalog step listed; an absent header
+# or an unlisted catalog stays tolerated.
+CATALOG_IDS="[]"
+CATALOG_CREATED=""
+served_in_catalog() { # headers in $HDRS
+  CATALOG_IDS_VALUE="$CATALOG_IDS" python3 - "$HDRS" <<'PYEOF'
+import json, os, sys
+try:
+    ids = json.loads(os.environ.get("CATALOG_IDS_VALUE") or "[]")
+    raw = open(sys.argv[1], encoding="utf-8",
+               errors="replace").read()
+except Exception:
+    sys.exit(0)
+if not ids:
+    sys.exit(0)
+for line in raw.splitlines():
+    name, sep, value = line.partition(":")
+    if sep and name.strip().lower() == \
+            "x-vibe-router-served-model":
+        served = value.strip()
+        if served and served != "cache" and served not in ids:
+            sys.exit(1)
+PYEOF
+}
+
 echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 
 # Closed body vocabulary (wave 141 batch C): wave
@@ -1753,16 +1854,30 @@ if sys.argv[1] == "responses":
                 "output_tokens", "output_tokens_details",
                 "total_tokens", "cost", "cost_micros"}:
             sys.exit(1)
+        # Wave 145 batch C: the converter constructs
+        # the details field by field (cached /
+        # cache_write in, reasoning out), yet audio /
+        # text token figures it never states, and
+        # cache reads plus writes past the input
+        # side (the canonical clamp bounds their
+        # sum), scored 9/9 beside them.
         for det_key, known_det in (
                 ("input_tokens_details",
-                 {"cached_tokens", "cache_write_tokens",
-                  "audio_tokens", "text_tokens"}),
+                 {"cached_tokens", "cache_write_tokens"}),
                 ("output_tokens_details",
-                 {"reasoning_tokens", "audio_tokens",
-                  "text_tokens"})):
+                 {"reasoning_tokens"})):
             details = usage.get(det_key)
             if isinstance(details, dict) and \
                     not set(details) <= known_det:
+                sys.exit(1)
+        det_in = usage.get("input_tokens_details")
+        if isinstance(det_in, dict) \
+                and type(usage.get("input_tokens")) is int:
+            cache_sum = sum(
+                det_in.get(k) for k in
+                ("cached_tokens", "cache_write_tokens")
+                if type(det_in.get(k)) is int)
+            if cache_sum > usage["input_tokens"]:
                 sys.exit(1)
     output = d.get("output")
     if isinstance(output, list):
@@ -1868,6 +1983,53 @@ else:
             "service_tier", "inference_geo",
             "cost", "cost_micros"}:
         sys.exit(1)
+    # Wave 145 batch C: the usage extras beside the
+    # closed vocabulary were unjudged - a positive
+    # cache_creation breakdown beside no stated
+    # creation total (the normalizer clamps the
+    # leaves to that total), server_tool_use counts
+    # beside no server block, and a numeric
+    # inference_geo scored 9/9.
+    if isinstance(usage, dict):
+        breakdown = usage.get("cache_creation")
+        if isinstance(breakdown, dict):
+            if not set(breakdown) <= {
+                    "ephemeral_5m_input_tokens",
+                    "ephemeral_1h_input_tokens"}:
+                sys.exit(1)
+            leaves = [breakdown.get(k) for k in (
+                "ephemeral_5m_input_tokens",
+                "ephemeral_1h_input_tokens")]
+            total = usage.get("cache_creation_input_tokens")
+            if any(type(v) is int and v > 0 for v in leaves) \
+                    and not (type(total) is int
+                             and sum(v for v in leaves
+                                     if type(v) is int)
+                             <= total):
+                sys.exit(1)
+        geo = usage.get("inference_geo")
+        if geo is not None and not (
+                isinstance(geo, str) and geo.strip()):
+            sys.exit(1)
+        server_use = usage.get("server_tool_use")
+        if server_use is not None:
+            if not isinstance(server_use, dict) or any(
+                    type(v) is not int or v < 0
+                    for v in server_use.values()):
+                sys.exit(1)
+            if any(v > 0 for v in server_use.values()):
+                blocks = d.get("content")
+                if not isinstance(blocks, list) or not any(
+                        isinstance(b, dict) and b.get("type")
+                        in ("server_tool_use",
+                            "web_search_tool_result",
+                            "web_fetch_tool_result",
+                            "code_execution_tool_result",
+                            "bash_code_execution_tool_result",
+                            "text_editor_code_execution_tool_result",
+                            "tool_search_tool_result")
+                        for b in blocks):
+                    sys.exit(1)
     content = d.get("content")
     if isinstance(content, list):
         for block in content:
@@ -1937,6 +2099,11 @@ BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
 # Capture the live identity; the ready probe must
 # agree on every identity field both state.
 HEALTH_IDENTITY="$(printf '%s' "$BODY" | json_get "json.dumps({k: d[k] for k in ('version','name','service','build','commit','started_at','started_at_unix') if isinstance(d,dict) and d.get(k) is not None}) if isinstance(d,dict) else '{}'")"
+# Wave 145 batch C: the health start instant and
+# the catalog created figure are the one process
+# start stated twice; capture it for the catalog
+# step, where the two surfaces finally meet.
+HEALTH_STARTED="$(printf '%s' "$BODY" | json_get "d.get('started_at_unix') if isinstance(d,dict) and type(d.get('started_at_unix')) in (int,float) else (calendar.timegm((int(d['started_at'][:4]),int(d['started_at'][5:7]),int(d['started_at'][8:10]),int(d['started_at'][11:13]),int(d['started_at'][14:16]),int(d['started_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('started_at'),str) and len(d.get('started_at'))==20 and (d['started_at'][:4]+d['started_at'][5:7]+d['started_at'][8:10]+d['started_at'][11:13]+d['started_at'][14:16]+d['started_at'][17:19]).isdigit() else '')")"
 HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (lambda v: v is None or (isinstance(v,str) and len(v.split('-')[0].split('.'))>=3 and all(p.isdigit() and int(p)<=9999 for p in v.split('-')[0].split('.')[:3])))(d.get('version')) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') <= 3155760000)) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') <= 3155760000)) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and 0 <= d.get('ready_count') <= 1000000)) and (lambda st,up: st is None or (type(st) in (int,float) and 946684800 <= st <= time.time()+300 and (type(up) not in (int,float) or abs(time.time()-st-up) <= 300)))(d.get('started_at_unix'), d.get('uptime_secs')) and (lambda s: s is None or (isinstance(s,str) and len(s)==20 and s[4]=='-' and s[7]=='-' and s[10]=='T' and s[13]==':' and s[16]==':' and s[19]=='Z' and (s[:4]+s[5:7]+s[8:10]+s[11:13]+s[14:16]+s[17:19]).isdigit() and 1<=int(s[5:7])<=12 and 1<=int(s[8:10])<=31 and int(s[11:13])<=23 and int(s[14:16])<=59 and int(s[17:19])<=60 and 946684800 <= calendar.timegm((int(s[:4]),int(s[5:7]),int(s[8:10]),int(s[11:13]),int(s[14:16]),int(s[17:19]))) <= time.time()+300))(d.get('started_at')) and (d.get('build') is None or (isinstance(d.get('build'),str) and d.get('build').strip())) and (d.get('commit') is None or (isinstance(d.get('commit'),str) and d.get('commit').strip())) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True and not v.get('error')) for v in d.get('checks').values()))) and d.get('error_code') is None and d.get('code') in (None,200) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) and (x.get('ok') is None or x.get('ok') is True) and type(x.get('down')) in (bool,type(None)) and x.get('down') is not True and not x.get('error') for x in d.get('dependencies')))) and (lambda sa,su,up,ups: (lambda epoch: (up is None or ups is None or type(up) not in (int,float) or type(ups) not in (int,float) or abs(up-ups) <= 2) and (epoch is None or su is None or type(su) not in (int,float) or abs(epoch-su) <= 2) and (epoch is None or all(type(u) not in (int,float) or abs(time.time()-epoch-u) <= 300 for u in (up,ups))) and (su is None or type(su) not in (int,float) or type(up) not in (int,float) or abs(time.time()-su-up) <= 300))(calendar.timegm((int(sa[:4]),int(sa[5:7]),int(sa[8:10]),int(sa[11:13]),int(sa[14:16]),int(sa[17:19]))) if isinstance(sa,str) and len(sa)==20 and (sa[:4]+sa[5:7]+sa[8:10]+sa[11:13]+sa[14:16]+sa[17:19]).isdigit() else None))(d.get('started_at'),d.get('started_at_unix'),d.get('uptime'),d.get('uptime_secs'))")"
 if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && printf '%s' "$BODY" | health_keys_ok && headers_ok application/json health "$(printf '%s' "$BODY" | wc -c)"; then
   pass "health/live 200"
@@ -1975,6 +2142,7 @@ fi
 # 2. Assignment: every role named and ready, readiness basis stated.
 ASSIGN_MODELS=""
 ASSIGN_ROLES="{}"
+ASSIGN_REFRESHED=""
 BODY="$(req GET /v1/assignment)"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" != 200 ]; then
   fail "assignment status=$STATUS"
@@ -2045,6 +2213,7 @@ else
   # entry for the model being proved) scored 9/9.
   ASSIGN_MODELS="$(printf '%s' "$BODY" | json_get "'\\n'.join(sorted({v.get('model') for v in d.get('roles',{}).values() if isinstance(v,dict) and isinstance(v.get('model'),str)})) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else ''")"
   ASSIGN_ROLES="$(printf '%s' "$BODY" | json_get "json.dumps({k: {f: v[f] for f in ('model', 'name', 'tier', 'quality_score', 'offer') if f in v} for k, v in d.get('roles', {}).items() if isinstance(v, dict)}) if isinstance(d, dict) and isinstance(d.get('roles'), dict) else '{}'")"
+  ASSIGN_REFRESHED="$(printf '%s' "$BODY" | json_get "calendar.timegm((int(d['refreshed_at'][:4]),int(d['refreshed_at'][5:7]),int(d['refreshed_at'][8:10]),int(d['refreshed_at'][11:13]),int(d['refreshed_at'][14:16]),int(d['refreshed_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('refreshed_at'),str) and len(d.get('refreshed_at'))==20 and (d['refreshed_at'][:4]+d['refreshed_at'][5:7]+d['refreshed_at'][8:10]+d['refreshed_at'][11:13]+d['refreshed_at'][14:16]+d['refreshed_at'][17:19]).isdigit() else ''")"
   [ "$READY" = True ] && [ "$ASSIGN_KEYS" = True ] && headers_ok application/json plain "$(printf '%s' "$BODY" | wc -c)" && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
 
@@ -2135,7 +2304,7 @@ else
   # (measured figures state whole-block), ttft
   # figures with no measured samples behind them,
   # and an rpm reset past the 60s window scored 9/9.
-  CATALOG_REL="$(printf '%s' "$BODY" | PROOF_MODEL_VALUE="$MODEL" ASSIGN_MODELS_VALUE="$ASSIGN_MODELS" ASSIGN_ROLES_VALUE="$ASSIGN_ROLES" python3 -c '
+  CATALOG_REL="$(printf '%s' "$BODY" | PROOF_MODEL_VALUE="$MODEL" ASSIGN_MODELS_VALUE="$ASSIGN_MODELS" ASSIGN_ROLES_VALUE="$ASSIGN_ROLES" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" ASSIGN_REFRESHED_VALUE="${ASSIGN_REFRESHED:-}" python3 -c '
 import calendar, json, os, sys, time
 try:
     d = json.load(sys.stdin)
@@ -2246,6 +2415,29 @@ try:
     assert all(m.get("created") is None
                or m["created"] <= time.time() + 604800
                for m in data)
+    # Wave 145 batch C: created is the process
+    # start, the same instant health states as
+    # started_at and the floor the assignment
+    # refreshed_at cannot precede; the surfaces
+    # never met, so a catalog created a month
+    # before the health start (or an assignment
+    # refreshed an hour before the process
+    # started) scored 9/9.
+    created_values = {m.get("created") for m in data
+                      if type(m.get("created")) is int}
+    if len(created_values) == 1:
+        created = next(iter(created_values))
+        for env_key, slack in (
+                ("HEALTH_STARTED_VALUE", 300),):
+            stated = os.environ.get(env_key) or ""
+            if stated.replace(".", "", 1).isdigit():
+                assert abs(float(stated) - created) <= slack, \
+                    (env_key, stated, created)
+        refreshed = os.environ.get(
+            "ASSIGN_REFRESHED_VALUE") or ""
+        if refreshed.isdigit():
+            assert int(refreshed) >= created - 300, \
+                (refreshed, created)
     by_id = {m["id"]: m for m in data}
     ladder = ["minimal", "low", "medium", "high", "xhigh"]
     for m in data:
@@ -2434,6 +2626,8 @@ try:
 except Exception:
     print("False")
 ')"
+  CATALOG_IDS="$(printf '%s' "$BODY" | json_get "json.dumps([m['id'] for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str)]) if isinstance(d,dict) and isinstance(d.get('data'),list) else '[]'")"
+  CATALOG_CREATED="$(printf '%s' "$BODY" | json_get "next((m['created'] for m in d.get('data',[]) if isinstance(m,dict) and type(m.get('created')) is int), '') if isinstance(d,dict) and isinstance(d.get('data'),list) else ''")"
   [ "$CATALOG_OK" = True ] && [ "$CATALOG_REL" = True ] && headers_ok application/json plain "$(printf '%s' "$BODY" | wc -c)" && pass "catalog non-empty" || fail "catalog empty or malformed"
 fi
 
@@ -2520,9 +2714,9 @@ if [ "$STATUS" = 200 ]; then
   fi
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
-  if has_text "$CONTENT" && [ -n "$SERVED" ] && [ "$COST_OK" = 1 ] && headers_ok application/json chat "$(printf '%s' "$BODY" | wc -c)" && normalized_ok chat; then
+  if has_text "$CONTENT" && [ -n "$SERVED" ] && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | chat_usage_ok && served_in_catalog && headers_ok application/json chat "$(printf '%s' "$BODY" | wc -c)" && normalized_ok chat; then
     pass "completion 200 with content"
-  elif has_text "$CONTENT" && { ! headers_ok application/json chat "$(printf '%s' "$BODY" | wc -c)" || [ "$COST_OK" = 0 ] || ! normalized_ok chat; }; then
+  elif has_text "$CONTENT" && { ! headers_ok application/json chat "$(printf '%s' "$BODY" | wc -c)" || [ "$COST_OK" = 0 ] || ! normalized_ok chat || ! printf '%s' "$BODY" | chat_usage_ok || ! served_in_catalog; }; then
     fail "completion 200 carried malformed stated headers"
   elif has_text "$CONTENT"; then
     fail "completion 200 carried no x-vibe-router-provider header"
@@ -2584,7 +2778,7 @@ if [ "$STATUS" = 200 ]; then
   RESP_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COST_OK=1
   if [ -n "$RESP_COST_HDR" ] && [ -n "$RESP_COST" ] && [ "$RESP_COST" != None ] && [ "$RESP_COST_HDR" != "$RESP_COST" ]; then COST_OK=0; fi
-  has_text "$TEXT" && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok responses && headers_ok application/json responses "$(printf '%s' "$BODY" | wc -c)" && normalized_ok responses && pass "responses 200 with text" || fail "responses 200 but empty text"
+  has_text "$TEXT" && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok responses && served_in_catalog && headers_ok application/json responses "$(printf '%s' "$BODY" | wc -c)" && normalized_ok responses && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
   fail "responses status=$STATUS code=$(sanitize_display "${CODE:-?}")"
@@ -2630,7 +2824,7 @@ if [ "$STATUS" = 200 ]; then
   MSG_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COST_OK=1
   if [ -n "$MSG_COST_HDR" ] && [ -n "$MSG_COST" ] && [ "$MSG_COST" != None ] && [ "$MSG_COST_HDR" != "$MSG_COST" ]; then COST_OK=0; fi
-  has_text "$TEXT" && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok messages && headers_ok application/json messages "$(printf '%s' "$BODY" | wc -c)" && normalized_ok messages && pass "messages 200 with text" || fail "messages 200 but empty text"
+  has_text "$TEXT" && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok messages && served_in_catalog && headers_ok application/json messages "$(printf '%s' "$BODY" | wc -c)" && normalized_ok messages && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
   fail "messages status=$STATUS type=$(sanitize_display "${CODE:-?}")"
@@ -2878,6 +3072,52 @@ def dispatch():
                         and (type(side) is not int or value <= side)
                     ):
                         error = True
+            # Wave 145 batch C (chat twin): twin
+            # usage spellings beside the canonical
+            # sides, cache subsets summing past the
+            # prompt, and audio/prediction tokens
+            # no text-only stream earns scored 9/9.
+            for canonical, twin in (
+                    ("prompt_tokens", "input_tokens"),
+                    ("completion_tokens", "output_tokens")):
+                if usage.get(canonical) is not None \
+                        and usage.get(twin) is not None:
+                    error = True
+            def _count(value):
+                return value if type(value) is int \
+                    and value >= 0 else None
+            _det = usage.get("prompt_tokens_details")
+            _det = _det if isinstance(_det, dict) else {}
+            _read = max([v for v in (
+                _count(usage.get("cache_read_input_tokens")),
+                _count(_det.get("cached_tokens")))
+                if v is not None], default=None)
+            _creation = max([v for v in (
+                _count(usage.get(
+                    "cache_creation_input_tokens")),
+                _count(usage.get("cache_write_tokens")),
+                _count(_det.get("cache_write_tokens")))
+                if v is not None], default=None)
+            for _value in (
+                    usage.get("cache_read_input_tokens"),
+                    usage.get("cache_creation_input_tokens"),
+                    usage.get("cache_write_tokens")):
+                if _value is not None \
+                        and _count(_value) is None:
+                    error = True
+            if type(usage.get("prompt_tokens")) is int and \
+                    (_read or 0) + (_creation or 0) \
+                    > usage["prompt_tokens"]:
+                error = True
+            _cdet = usage.get("completion_tokens_details")
+            _cdet = _cdet if isinstance(_cdet, dict) else {}
+            for _d in (_det, _cdet):
+                if _d.get("audio_tokens") not in (None, 0):
+                    error = True
+            for _key in ("accepted_prediction_tokens",
+                         "rejected_prediction_tokens"):
+                if _cdet.get(_key) not in (None, 0):
+                    error = True
     choices = frame.get("choices")
     if choices is not None and not isinstance(choices, list):
         # A stated choices that is not a list (wave
@@ -3078,7 +3318,7 @@ if [ "$STREAM_CURL" -ne 0 ]; then
   fail "stream curl exit=$STREAM_CURL status=${STREAM_STATUS:-000} verdict=${STREAM_VERDICT:-?} (timeout/transport failure is not a pass)"
 elif [ "$STREAM_STATUS" != 200 ]; then
   fail "stream status=$STREAM_STATUS verdict=${STREAM_VERDICT:-?}"
-elif case "$STREAM_VERDICT" in ok|ok:*) true;; *) false;; esac && headers_ok text/event-stream stream "$(wc -c < "$STREAM_FILE")" && { STREAM_COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"; [ -z "$STREAM_COST_HDR" ] || [ "$STREAM_VERDICT" = ok ] || [ "$STREAM_COST_HDR" = "${STREAM_VERDICT#ok:}" ]; }; then
+elif case "$STREAM_VERDICT" in ok|ok:*) true;; *) false;; esac && served_in_catalog && headers_ok text/event-stream stream "$(wc -c < "$STREAM_FILE")" && { STREAM_COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"; [ -z "$STREAM_COST_HDR" ] || [ "$STREAM_VERDICT" = ok ] || [ "$STREAM_COST_HDR" = "${STREAM_VERDICT#ok:}" ]; }; then
   pass "stream delivered content and terminated cleanly"
 else
   fail "stream verdict=${STREAM_VERDICT:-?} (want content + finish/[DONE], no error frame)"
@@ -3109,7 +3349,7 @@ else
   # the successful completion's row — a row stating
   # status 500 / error_code beside the id PASSed,
   # proving a failure was recorded, not the proof.
-  if [ "$USTATUS" = 200 ] && headers_ok application/json plain "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
+  if [ "$USTATUS" = 200 ] && headers_ok application/json plain "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
 import json, os, sys, time
 want = os.environ["REQ_ID_VALUE"]
 def strict_object(pairs):
@@ -3608,6 +3848,25 @@ def clean_row(r):
                     and last.get("candidate") not in (
                         None, route.get("served"))):
                 return False
+    # Wave 145 batch C: the served candidate on the row
+    # is a catalog entry and its timestamp cannot
+    # precede the process start the catalog states
+    # as created; both scored 9/9 unchecked.
+    try:
+        catalog_ids = json.loads(
+            os.environ.get("CATALOG_IDS_VALUE") or "[]")
+    except Exception:
+        catalog_ids = []
+    if catalog_ids and r.get("served_model") not in (
+            None, "cache") \
+            and r.get("served_model") not in catalog_ids:
+        return False
+    catalog_created = os.environ.get(
+        "CATALOG_CREATED_VALUE") or ""
+    if catalog_created.isdigit() \
+            and type(r.get("ts_ms")) is int \
+            and r["ts_ms"] < (int(catalog_created) - 300) * 1000:
+        return False
     if r.get("operation") not in (None, "chat"):
         return False
     for key in ("id", "prompt_tokens", "completion_tokens",
