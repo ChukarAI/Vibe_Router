@@ -16094,8 +16094,11 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         // hyphen/dotted slug now normalizes to it).
         // Wave 143 batch A: the empty/blank-message, no-content,
         // truncated/cut-off output, stream-ended-early,
-        // internal/server/upstream/temporary-error,
-        // temporary-failure, premature-eof, partial-response,
+        // temporary-error/failure, premature-eof, partial-response,
+        // (generic internal/server/upstream-error prose stays
+        // unjudged: it is the bare 5xx wording itself, and
+        // judging it overrode a typed 401 code beside it and
+        // recorded a generic count_tokens 500, wave 96/102)
         // and zero-tokens-generated transient sentences beside
         // blank response / empty output / garbled completion
         // stated no verdict (400 terminal).
@@ -16109,9 +16112,6 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "output_truncated",
         "stream ended early",
         "stream_ended_early",
-        "internal error",
-        "server error",
-        "upstream error",
         "temporary error",
         "temporary_error",
         "temporary failure",
@@ -36078,7 +36078,6 @@ mod in_stream_error_status_tests {
             ("empty message", 502),
             ("response truncated", 502),
             ("stream ended early", 502),
-            ("internal error", 502),
             ("temporary failure", 502),
             ("premature eof", 502),
             ("blank message", 502),
