@@ -2167,12 +2167,23 @@ fn assignment_payload_sync(
     let debug_present = present(debug_cfg.is_some(), &debug_model);
     let chat_present = present(chat_cfg.is_some(), &chat_model);
     // Stated display name for a role's model, when known.
+    // The alias target's entry judges first, like
+    // tier/quality and offer below (wave 139 batch B):
+    // the registry list is sorted and the alias entry
+    // itself is identity-only (name null), so matching
+    // model-or-target in list order reported name null
+    // whenever the alias sorted before its target, and
+    // the target's stated name when it sorted after -
+    // the same route stating different metadata by
+    // spelling. The models listing copies the target
+    // name onto the alias entry; state the same here.
     let display_name = |model: &Option<String>| -> Option<String> {
         let model = model.as_ref()?;
         let target = state.registry.resolve_alias(model);
         models_list
             .iter()
-            .find(|m| &m.id == model || m.id == target)
+            .find(|m| m.id == target)
+            .or_else(|| models_list.iter().find(|m| &m.id == model))
             .and_then(|m| m.name.clone())
     };
 
@@ -3559,6 +3570,50 @@ mod tests {
         assert_eq!(v["roles"]["boss"]["context_window"], 424242, "{v}");
         assert_eq!(v["roles"]["boss"]["context_window_defaulted"], false);
         assert_eq!(v["roles"]["debug"]["context_window"], 111111, "{v}");
+    }
+
+    /// Wave 139 batch B: an alias role's stated display
+    /// name resolved order-dependently. The registry list
+    /// is sorted and the alias entry itself is
+    /// identity-only (name null), so the display-name
+    /// find matching `id == model || id == target` hit
+    /// the alias entry first whenever the alias sorted
+    /// before its target and reported name null, while
+    /// an alias sorting after the same target reported
+    /// the target's stated name - beside tier/quality
+    /// and offer, which already judge the target entry
+    /// first. The models listing copies the target name
+    /// onto the alias entry; assignment must state the
+    /// same name either way.
+    #[tokio::test]
+    async fn alias_role_display_name_target_first_wave139() {
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"P Model\"\n\
+             [roles.boss]\nmodel = \"p/m\"\n\
+             [roles.code]\nmodel = \"p/m\"\n\
+             [roles.debug]\nmodel = \"p/m\"\n\
+             [roles.chat]\nmodel = \"p/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        // One alias sorting before the target, one after.
+        state.registry.set_alias("aaa-alias", "p/m");
+        state.registry.set_alias("zzz-alias", "p/m");
+        {
+            let mut roles = state.roles.write();
+            let roles = roles.as_mut().expect("roles configured");
+            roles.boss.as_mut().expect("boss").model = "aaa-alias".to_string();
+            roles.chat.as_mut().expect("chat").model = "zzz-alias".to_string();
+        }
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["model"], "aaa-alias");
+        assert_eq!(v["roles"]["boss"]["name"], "P Model", "{v}");
+        assert_eq!(v["roles"]["chat"]["model"], "zzz-alias");
+        assert_eq!(v["roles"]["chat"]["name"], "P Model", "{v}");
+        // A concrete role keeps its own stated name.
+        assert_eq!(v["roles"]["code"]["name"], "P Model", "{v}");
     }
 
     #[tokio::test]
