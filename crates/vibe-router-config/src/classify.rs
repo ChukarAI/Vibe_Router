@@ -4832,4 +4832,69 @@ mod tests {
             Outcome::ClientError { .. }
         ));
     }
+    #[test]
+    fn membership_blocked_and_friends_wave143() {
+        // Wave 143 batch A: membership blocked/banned
+        // booked the permission failover verdict on the
+        // `ip blocked` substring, and the account-
+        // revoked, payment-rejected, quota-hit, server-
+        // full, response-truncated, revoked-key,
+        // license-required, and endpoint-unknown forms
+        // stopped terminal on a 400 envelope in the
+        // classifier too, where the in-stream twin
+        // books the verdict; they book their candidate/
+        // provider verdicts as their twins do.
+        let c = classifier(default_error_rules());
+        for body in [
+            "membership blocked",
+            "membership banned",
+            "account revoked",
+            "workspace blacklisted",
+            "payment rejected",
+            "balance zero",
+            "request failed (code: membership_blocked)",
+            "request failed (code: account-revoked)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "quota hit",
+            "server full",
+            "node unavailable",
+            "response truncated",
+            "revoked key",
+            "endpoint unknown",
+            "blocked by policy",
+            "request failed (code: quota_hit)",
+            "request failed (code: server_full)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+        assert!(matches!(
+            c.classify(400, "membership parameter is invalid", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
 }
