@@ -1581,6 +1581,67 @@ normalized_ok() { # $1 = chat|responses|messages, body in $BODY
 
 echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 
+# Closed body vocabulary (wave 141 batch C): wave
+# 140 closed the header vocabulary, but the next
+# layer scored a full 9/9 against a hostile stub
+# stating invented body fields on the surfaces the
+# router itself constructs - a credits/billing
+# figure on health (and inside its checks /
+# dependencies), assignment (top level, role,
+# readiness, offer), catalog (top level, entry,
+# price/unit/offer/policy/observed-limit), and the
+# usage row (wrapper, row, route, attempt,
+# affinity). A stated field the router never
+# states is a figure no proof step earns, whatever
+# it claims; absent fields stay tolerated for
+# older stubs, and the inference bodies stay open
+# (the router passes upstream fields through).
+# The health set is the judged tolerance set
+# plus live/name/service, live judged like alive.
+health_keys_ok() { # body on stdin
+  python3 -c '
+import json, sys
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj: raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+try:
+    d = json.load(sys.stdin, object_pairs_hook=strict_object)
+except Exception:
+    sys.exit(1)
+known_health_keys = {
+    "status", "error", "reason", "ok", "ready",
+    "alive", "live", "healthy", "degraded",
+    "draining", "up", "available", "down", "state",
+    "status_code", "version", "uptime",
+    "uptime_secs", "ready_count", "started_at",
+    "started_at_unix", "build", "commit", "checks",
+    "dependencies", "error_code", "code", "name",
+    "service"}
+known_check_keys = {
+    "status", "healthy", "ok", "down", "error",
+    "name"}
+if not isinstance(d, dict) or not set(d) <= known_health_keys:
+    sys.exit(1)
+if d.get("live") is not None and d.get("live") is not True:
+    sys.exit(1)
+checks = d.get("checks")
+if isinstance(checks, dict):
+    for value in checks.values():
+        if isinstance(value, dict) and \
+                not set(value) <= known_check_keys:
+            sys.exit(1)
+dependencies = d.get("dependencies")
+if isinstance(dependencies, list):
+    for value in dependencies:
+        if isinstance(value, dict) and \
+                not set(value) <= known_check_keys:
+            sys.exit(1)
+'
+}
+
 # 1. Health probes (unauthenticated by design). The
 # body must state ok too (wave 122 batch C): a 200
 # whose body says {"status":"error"} is some other
@@ -1623,7 +1684,7 @@ echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 # dependency stating down/error scored 9/9 too.
 BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
 HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (lambda v: v is None or (isinstance(v,str) and len(v.split('-')[0].split('.'))>=3 and all(p.isdigit() and int(p)<=9999 for p in v.split('-')[0].split('.')[:3])))(d.get('version')) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') <= 3155760000)) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') <= 3155760000)) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and 0 <= d.get('ready_count') <= 1000000)) and (lambda st,up: st is None or (type(st) in (int,float) and 946684800 <= st <= time.time()+300 and (type(up) not in (int,float) or abs(time.time()-st-up) <= 300)))(d.get('started_at_unix'), d.get('uptime_secs')) and (lambda s: s is None or (isinstance(s,str) and len(s)==20 and s[4]=='-' and s[7]=='-' and s[10]=='T' and s[13]==':' and s[16]==':' and s[19]=='Z' and (s[:4]+s[5:7]+s[8:10]+s[11:13]+s[14:16]+s[17:19]).isdigit() and 1<=int(s[5:7])<=12 and 1<=int(s[8:10])<=31 and int(s[11:13])<=23 and int(s[14:16])<=59 and int(s[17:19])<=60 and 946684800 <= calendar.timegm((int(s[:4]),int(s[5:7]),int(s[8:10]),int(s[11:13]),int(s[14:16]),int(s[17:19]))) <= time.time()+300))(d.get('started_at')) and (d.get('build') is None or (isinstance(d.get('build'),str) and d.get('build').strip())) and (d.get('commit') is None or (isinstance(d.get('commit'),str) and d.get('commit').strip())) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True and not v.get('error')) for v in d.get('checks').values()))) and d.get('error_code') is None and d.get('code') in (None,200) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) and (x.get('ok') is None or x.get('ok') is True) and type(x.get('down')) in (bool,type(None)) and x.get('down') is not True and not x.get('error') for x in d.get('dependencies')))) and (lambda sa,su,up,ups: (lambda epoch: (up is None or ups is None or type(up) not in (int,float) or type(ups) not in (int,float) or abs(up-ups) <= 2) and (epoch is None or su is None or type(su) not in (int,float) or abs(epoch-su) <= 2) and (epoch is None or all(type(u) not in (int,float) or abs(time.time()-epoch-u) <= 300 for u in (up,ups))) and (su is None or type(su) not in (int,float) or type(up) not in (int,float) or abs(time.time()-su-up) <= 300))(calendar.timegm((int(sa[:4]),int(sa[5:7]),int(sa[8:10]),int(sa[11:13]),int(sa[14:16]),int(sa[17:19]))) if isinstance(sa,str) and len(sa)==20 and (sa[:4]+sa[5:7]+sa[8:10]+sa[11:13]+sa[14:16]+sa[17:19]).isdigit() else None))(d.get('started_at'),d.get('started_at_unix'),d.get('uptime'),d.get('uptime_secs'))")"
-if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && headers_ok application/json health "$(printf '%s' "$BODY" | wc -c)"; then
+if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && printf '%s' "$BODY" | health_keys_ok && headers_ok application/json health "$(printf '%s' "$BODY" | wc -c)"; then
   pass "health/live 200"
 else
   fail "health/live status=$STATUS body=$(sanitize_display "$BODY")"
@@ -1633,7 +1694,7 @@ HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('statu
 # The health body is server-derived like the values
 # wave 117 sanitised; printing it raw let a newline
 # inject fake PASS lines (wave 118 batch C).
-if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && headers_ok application/json health "$(printf '%s' "$BODY" | wc -c)"; then
+if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && printf '%s' "$BODY" | health_keys_ok && headers_ok application/json health "$(printf '%s' "$BODY" | wc -c)"; then
   pass "health/ready 200"
 else
   fail "health/ready status=$STATUS body=$(sanitize_display "$BODY")"
@@ -1701,6 +1762,10 @@ else
   # YYYY-MM-DDTHH:MM:SSZ, now), a quality_score of
   # 0.1234 (scores state in milli steps) scored 9/9.
   READY="$(printf '%s' "$BODY" | json_get "(lambda vis: isinstance(d,dict) and not d.get('error') and type(d.get('offline_fallback_recommended')) in (bool,type(None)) and d.get('offline_fallback_recommended') is not True and type(d.get('catalog_replay_pending')) in (bool,type(None)) and (lambda ts: ts is None or (isinstance(ts,str) and len(ts) == 20 and ts[4] == '-' and ts[7] == '-' and ts[10] == 'T' and ts[13] == ':' and ts[16] == ':' and ts[19] == 'Z' and time.time() - 86400 <= calendar.timegm((int(ts[:4]),int(ts[5:7]),int(ts[8:10]),int(ts[11:13]),int(ts[14:16]),int(ts[17:19]))) <= time.time() + 604800 and ts[:4].isdigit() and ts[5:7].isdigit() and ts[8:10].isdigit() and ts[11:13].isdigit() and ts[14:16].isdigit() and ts[17:19].isdigit() and 1 <= int(ts[5:7]) <= 12 and 1 <= int(ts[8:10]) <= 31 and int(ts[11:13]) <= 23 and int(ts[14:16]) <= 59 and int(ts[17:19]) <= 59 and int(ts[8:10]) <= (29 if int(ts[5:7]) == 2 and int(ts[:4]) % 4 == 0 and (int(ts[:4]) % 100 != 0 or int(ts[:4]) % 400 == 0) else 28 if int(ts[5:7]) == 2 else 30 if int(ts[5:7]) in (4,6,9,11) else 31)))(d.get('refreshed_at')) and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0') and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and v['readiness'].get('basis') in ('observed_success','observed_success_not_ready_member','evidence_unavailable','never_observed') and v['readiness'].get('retry_after_secs') is None and not (v['readiness'].get('basis') in ('never_observed','evidence_unavailable','observed_success_not_ready_member') and v['readiness'].get('last_success_age_secs') is not None) and (v['readiness'].get('last_success_age_secs') is None or (type(v['readiness'].get('last_success_age_secs')) is int and 0 <= v['readiness'].get('last_success_age_secs') <= 3155760000)) and (v['readiness'].get('last_error_age_secs') is None or (type(v['readiness'].get('last_error_age_secs')) is int and 0 <= v['readiness'].get('last_error_age_secs') <= 3155760000)) and (v['readiness'].get('last_error_status') is None or (type(v['readiness'].get('last_error_status')) is int and 100 <= v['readiness'].get('last_error_status') <= 599)) and v.get('tier') in (None,'weak','standard','strong') and (v.get('quality_score') is None or (type(v.get('quality_score')) in (int,float) and 0 <= v.get('quality_score') <= 1 and abs(v.get('quality_score') * 1000 - round(v.get('quality_score') * 1000)) < 0.000001)) and (v.get('context_window') is None or (type(v.get('context_window')) is int and 0 < v.get('context_window') <= 1000000000)) and type(v.get('context_window_defaulted')) in (bool,type(None)) and (r in ('boss','code') or v.get('context_window_defaulted') is not True) and vis(v.get('name')) and vis(v.get('class')) and vis(v.get('recommended_ticket_size')) and (r == 'code' or v.get('recommended_ticket_size') is None) and (v.get('context_window_defaulted') is not True or v.get('context_window') == (131072 if r == 'boss' else 65536)) and (v.get('offer') is None or (isinstance(v.get('offer'),dict) and v['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and (v['offer'].get('grant_tokens_total') is None or (v['offer'].get('type') == 'one_time_credit' and type(v['offer'].get('grant_tokens_total')) is int and 0 < v['offer'].get('grant_tokens_total') <= 1000000000000000)) and vis(v['offer'].get('note')))) for r,v in d.get('roles',{}).items()))(lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
+  # Closed assignment vocabulary (wave 141 batch
+  # C, health_keys_ok twin): invented top-level /
+  # role / readiness / offer fields scored 9/9.
+  ASSIGN_KEYS="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and set(d) <= {'roles','refreshed_at','offline_fallback_recommended','catalog_replay_pending','error'} and isinstance(d.get('roles'),dict) and all(isinstance(v,dict) and set(v) <= {'model','name','class','tier','quality_score','offer','context_window','context_window_defaulted','recommended_ticket_size','status','readiness'} and (v.get('readiness') is None or (isinstance(v.get('readiness'),dict) and set(v['readiness']) <= {'basis','last_success_age_secs','last_error_status','last_error_age_secs','retry_after_secs'})) and (v.get('offer') is None or (isinstance(v.get('offer'),dict) and set(v['offer']) <= {'type','grant_tokens_total','note'})) for v in d.get('roles',{}).values())")"
   echo "     $(sanitize_display "$SUMMARY")"
   # Wave 136 batch C: the assignment and catalog
   # steps never met, so ready roles naming a model
@@ -1708,7 +1773,7 @@ else
   # entry for the model being proved) scored 9/9.
   ASSIGN_MODELS="$(printf '%s' "$BODY" | json_get "'\\n'.join(sorted({v.get('model') for v in d.get('roles',{}).values() if isinstance(v,dict) and isinstance(v.get('model'),str)})) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else ''")"
   ASSIGN_ROLES="$(printf '%s' "$BODY" | json_get "json.dumps({k: {f: v[f] for f in ('model', 'name', 'tier', 'quality_score', 'offer') if f in v} for k, v in d.get('roles', {}).items() if isinstance(v, dict)}) if isinstance(d, dict) and isinstance(d.get('roles'), dict) else '{}'")"
-  [ "$READY" = True ] && headers_ok application/json plain "$(printf '%s' "$BODY" | wc -c)" && pass "assignment all roles ready" || fail "assignment roles not all ready"
+  [ "$READY" = True ] && [ "$ASSIGN_KEYS" = True ] && headers_ok application/json plain "$(printf '%s' "$BODY" | wc -c)" && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
 
 # 3. Catalog counts: models, stated tier, stated latency.
@@ -1806,6 +1871,48 @@ try:
     assert isinstance(data, list) and data
     ids = [m["id"] for m in data]
     assert ids == sorted(ids), ids
+    # Closed catalog vocabulary (wave 141 batch C,
+    # health_keys_ok twin): invented top-level /
+    # entry / nested fields (an rpm_remaining or
+    # credits figure the listing never states)
+    # scored 9/9 beside the judged figures.
+    assert set(d) <= {"object", "data", "has_more",
+                      "first_id", "last_id", "error"}, d
+    known_catalog_keys = {
+        "id", "object", "created", "owned_by", "name",
+        "context_length", "max_output",
+        "supports_tools", "supports_vision",
+        "capabilities", "data_policy", "free", "offer",
+        "price_micros", "unit_price_micros", "tier",
+        "quality_score", "quality_source",
+        "latency_p50_ms", "success_rate", "samples",
+        "success_samples", "ttft_p50_ms",
+        "ttft_samples", "throughput_p50_tps_milli",
+        "throughput_samples", "rpm_used", "rpm_limit",
+        "rpm_reset_after_ms", "observed_limit",
+        "effort_levels", "models"}
+    known_nested_keys = {
+        "price_micros": {"prompt", "completion"},
+        "unit_price_micros": {
+            "image", "speech_char",
+            "transcription_second", "search_unit"},
+        "offer": {"type", "grant_tokens_total", "note"},
+        "data_policy": {
+            "training", "retention", "retention_days",
+            "regions", "source", "as_of", "declared_by"},
+        "observed_limit": {
+            "limit_requests", "remaining_requests",
+            "limit_tokens", "remaining_tokens",
+            "reset_after_ms", "reset_tokens_after_ms",
+            "retry_after_ms", "reset_clamped",
+            "reset_tokens_clamped", "observed_at_ms"}}
+    for m in data:
+        assert set(m) <= known_catalog_keys, m
+        for field, known in known_nested_keys.items():
+            nested = m.get(field)
+            assert nested is None or (
+                isinstance(nested, dict)
+                and set(nested) <= known), m
     # The catalog states the model being proved
     # (the full id, which may itself carry a
     # `:free` suffix, or a variant suffix naming
@@ -2684,6 +2791,36 @@ try:
 except Exception:
     sys.exit(1)
 rows = data if isinstance(data, list) else data.get("rows") or data.get("data") or [data]
+# Closed usage vocabulary (wave 141 batch C,
+# health_keys_ok twin): invented wrapper / row /
+# route / attempt / affinity fields scored 9/9.
+# The row set is the recent-row shape plus the
+# export spellings judged above as stated figures.
+known_usage_keys = {
+    "id", "request_id", "trace_id", "tags", "ts_ms",
+    "requested_model", "served_model", "provider",
+    "combo", "status", "streamed", "prompt_tokens",
+    "completion_tokens", "cache_read_input_tokens",
+    "cache_creation_input_tokens", "images_returned",
+    "speech_input_chars", "transcription_millis",
+    "search_units_micro", "usage_estimated",
+    "latency_ms", "ttft_ms", "failovers",
+    "error_code", "cached", "operation", "route",
+    "total_tokens", "cost_micros", "cost", "unpriced",
+    "role", "combo_strategy", "sticky_limit"}
+known_route_keys = {
+    "v", "combo", "chain_len", "served",
+    "fell_back_past", "failovers", "truncated",
+    "combo_strategy", "sticky_limit",
+    "deadline_source", "deadline_ms",
+    "deadline_exhausted", "affinity", "attempts"}
+known_attempt_keys = {
+    "candidate", "provider", "model", "index",
+    "outcome", "status", "contacted", "verdict",
+    "cooldown_ms", "blocked_for_ms", "sends",
+    "member_budget_exhausted"}
+known_affinity_keys = {
+    "outcome", "source", "promoted_from_index"}
 # Wave 130 batch C: the matching row could state a
 # different requested_model, an embeddings
 # operation, and negative token/latency/failover
@@ -2703,6 +2840,22 @@ def clean_row(r):
             and type(r.get("status")) is int and r.get("status") == 200
             and not r.get("error_code")):
         return False
+    if not set(r) <= known_usage_keys:
+        return False
+    route_keys = r.get("route")
+    if isinstance(route_keys, dict):
+        if not set(route_keys) <= known_route_keys:
+            return False
+        affinity_keys = route_keys.get("affinity")
+        if isinstance(affinity_keys, dict) and \
+                not set(affinity_keys) <= known_affinity_keys:
+            return False
+        attempts_keys = route_keys.get("attempts")
+        if isinstance(attempts_keys, list):
+            for attempt_keys in attempts_keys:
+                if isinstance(attempt_keys, dict) and \
+                        not set(attempt_keys) <= known_attempt_keys:
+                    return False
     if r.get("streamed") is True:
         return False
     # Wave 136 batch C: a trace_id, tags, and a role
@@ -3171,6 +3324,9 @@ def clean_row(r):
 matching = [r for r in rows
             if isinstance(r, dict) and r.get("request_id") == want]
 sys.exit(0 if not (isinstance(data, dict) and data.get("error"))
+         and not (isinstance(data, dict)
+                  and not set(data) <= {"rows", "data", "error"}
+                  and ("rows" in data or "data" in data))
          and len(matching) == 1 and clean_row(matching[0]) else 1)
 '; then
     pass "usage row recorded for $(sanitize_display "$REQ_ID")"

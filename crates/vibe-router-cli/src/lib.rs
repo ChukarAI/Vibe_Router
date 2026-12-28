@@ -18966,6 +18966,137 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave141_proof_closed_body_vocabulary() {
+        // Wave 141 batch C: wave 140 closed the
+        // header vocabulary, but the next layer
+        // scored a full 9/9 against a hostile stub
+        // stating invented body fields on the
+        // surfaces the router itself constructs: a
+        // credits figure on health (and inside its
+        // checks/dependencies), assignment (top
+        // level, role, readiness, offer), catalog
+        // (top level, entry rpm_remaining/credits,
+        // price/unit/offer/policy/observed-limit),
+        // and the usage row (wrapper, row, route,
+        // attempt, affinity). The body vocabulary
+        // is closed now on those surfaces; absent
+        // fields stay tolerated and the inference
+        // bodies stay open (upstream passthrough).
+        // demo.sh carries the catalog twin.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave141");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion='{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}'
+responses='{"id":"resp_1","object":"response","created_at":1700000000,"model":"m","status":"completed","incomplete_details":null,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK"}]}],"output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}'
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health='{"status":"ok"}'
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream='data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+'
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+case "$PROOF_STUB_MODE" in
+  health_invented) health='{"status":"ok","credits":999,"banana":1,"checks":{"storage":{"status":"ok","credits":999}},"dependencies":[{"status":"ok","credits":999}]}' ;;
+  assign_invented)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"offer":{"type":"free_tier","grant_tokens_total":null,"note":null}}]}'
+    role='{"model":"m","status":"ready","credits_remaining":999,"readiness":{"basis":"observed_success","credits":999},"offer":{"type":"free_tier","grant_tokens_total":null,"note":null,"credits":999}}'
+    assign="{\"credits\":999,\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}" ;;
+  catalog_invented) models='{"object":"list","credits":999,"data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"free":true,"rpm_remaining":999,"credits":999,"price_micros":{"prompt":0,"completion":0,"credits":999},"unit_price_micros":{"image":0,"speech_char":0,"transcription_second":0,"search_unit":0,"credits":999},"offer":{"type":"free_tier","grant_tokens_total":null,"note":null,"credits":999},"data_policy":{"training":false,"retention":"zero","credits":999},"observed_limit":{"limit_requests":10,"remaining_requests":9,"credits":999}}]}' ;;
+  usage_invented) usage='{"credits":999,"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1,"credits":999,"route":{"v":1,"credits":999,"attempts":[{"candidate":"stub/m","provider":"stub","model":"m","index":0,"outcome":"served","credits":999}],"affinity":{"outcome":"miss","source":"prefix","credits":999}}}]}' ;;
+esac
+if [ -n "$hdrs" ]; then
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+fi
+case "$url" in
+  */health/*) out=$health;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else printf '%s\n200' "$out"; fi"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for (mode, needle) in [
+            ("health_invented", "FAIL health/live"),
+            ("assign_invented", "FAIL assignment roles not all ready"),
+            ("catalog_invented", "FAIL catalog empty or malformed"),
+            ("usage_invented", "FAIL usage row lookup status=200"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(needle),
+                "{mode} must fail with {needle:?}: {text}"
+            );
+        }
+        // demo.sh twin (static: the demo beats run
+        // against the real binary in the gate).
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        for needle in ["known_catalog_keys", "known_nested_keys"] {
+            assert!(demo.contains(needle), "demo judges {needle:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn loopback_host_trailing_dot_wave85() {
         // Wave 85 batch B: `localhost.` (FQDN root dot) was

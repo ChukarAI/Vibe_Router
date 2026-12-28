@@ -1033,6 +1033,48 @@ for m in resp["data"]:
 # levels out of ladder order, and a combo whose
 # figures contradict its members completed the demo.
 assert ids == sorted(ids), ids
+# Closed catalog vocabulary (wave 141 batch C,
+# proof.sh twin): invented top-level / entry /
+# nested fields (an rpm_remaining or credits
+# figure the listing never states) completed the
+# demo beside the demo ids.
+assert set(resp) <= {"object", "data", "has_more",
+                     "first_id", "last_id", "error"}, resp
+known_catalog_keys = {
+    "id", "object", "created", "owned_by", "name",
+    "context_length", "max_output",
+    "supports_tools", "supports_vision",
+    "capabilities", "data_policy", "free", "offer",
+    "price_micros", "unit_price_micros", "tier",
+    "quality_score", "quality_source",
+    "latency_p50_ms", "success_rate", "samples",
+    "success_samples", "ttft_p50_ms",
+    "ttft_samples", "throughput_p50_tps_milli",
+    "throughput_samples", "rpm_used", "rpm_limit",
+    "rpm_reset_after_ms", "observed_limit",
+    "effort_levels", "models"}
+known_nested_keys = {
+    "price_micros": {"prompt", "completion"},
+    "unit_price_micros": {
+        "image", "speech_char",
+        "transcription_second", "search_unit"},
+    "offer": {"type", "grant_tokens_total", "note"},
+    "data_policy": {
+        "training", "retention", "retention_days",
+        "regions", "source", "as_of", "declared_by"},
+    "observed_limit": {
+        "limit_requests", "remaining_requests",
+        "limit_tokens", "remaining_tokens",
+        "reset_after_ms", "reset_tokens_after_ms",
+        "retry_after_ms", "reset_clamped",
+        "reset_tokens_clamped", "observed_at_ms"}}
+for m in resp["data"]:
+    assert set(m) <= known_catalog_keys, resp
+    for field, known in known_nested_keys.items():
+        nested = m.get(field)
+        assert nested is None or (
+            isinstance(nested, dict)
+            and set(nested) <= known), resp
 assert len({m.get("created") for m in resp["data"]
             if m.get("created") is not None}) <= 1, resp
 import time as _time
