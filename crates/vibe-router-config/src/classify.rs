@@ -4227,4 +4227,89 @@ mod tests {
             Outcome::ClientError { .. }
         ));
     }
+
+    #[test]
+    fn subscription_was_terminated_and_friends_wave136() {
+        // Wave 136 batch A: the subscription-
+        // was-terminated, organisation-
+        // terminated, overdue-balance, billing-
+        // problem, payment-method-failed, on-
+        // hold, membership-cancelled, license-
+        // expired, spending/service-suspended,
+        // premium-required, and not-subscribed
+        // account states stopped terminal on a
+        // 400 envelope in the classifier too,
+        // where the in-stream twin books 402;
+        // they book the provider-scoped account
+        // verdict as their subscription-
+        // cancelled / organization-was-
+        // terminated twins do. The quota,
+        // pacing, overload, transient, auth,
+        // permission, dead-model, and overflow
+        // sentences book their candidate
+        // verdicts likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "subscription was terminated",
+            "subscription is suspended",
+            "organisation was terminated",
+            "overdue balance",
+            "billing problem",
+            "payment method failed",
+            "account on hold",
+            "membership cancelled",
+            "license expired",
+            "spending suspended",
+            "service is suspended",
+            "usage suspended",
+            "premium required",
+            "not subscribed",
+            "paid users only",
+            "request failed (code: subscription_was_terminated)",
+            "request failed (code: premium_required)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "exceeding quota",
+            "reached the rate limit",
+            "provider busy",
+            "connection was reset",
+            "empty response",
+            "malformed api key",
+            "key is disabled",
+            "not entitled",
+            "verify your email",
+            "model no longer exists",
+            "context overflow",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+        assert!(matches!(
+            c.classify(400, "request overloaded with parameters", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
 }

@@ -224,6 +224,13 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         // verb beside unlocks-in stated no
         // wait, so the key reopened inside
         // the stated window.
+        // Wave 136 batch A: the lockout-for
+        // and paused-for stated waits beside
+        // locked for / blocked for stated no
+        // window, so the key reopened inside
+        // the stated lockout/pause.
+        "lockout for ",
+        "paused for ",
         "unlock in ",
         "unlocks in ",
         "reopens in ",
@@ -2750,6 +2757,44 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         // beside context is too long stated
         // no candidate verdict.
         "too long for the context",
+        // Wave 136 batch A: the context-size-exceeded, longer-
+        // than-context, too-long-for-context/
+        // this-model, prompt/input-length,
+        // context-window-too-small, exceeds-
+        // context, than-context-window, and
+        // context-overflow forms beside
+        // context length exceeded / prompt
+        // is too long / too long for the
+        // context stated no candidate
+        // verdict, so a 400 envelope stopped
+        // terminal instead of failing over
+        // to a larger window.
+        "context size exceeded",
+        "exceeds context size",
+        "longer than context",
+        "exceeds model context",
+        "too long for context",
+        "prompt length exceeded",
+        "exceeds input length",
+        "context window too small",
+        "context window is too small",
+        "input length too long",
+        "prompt length too long",
+        "exceeds prompt length",
+        "prompt exceeds length limit",
+        "input exceeds length limit",
+        "exceeds prompt limit",
+        "message exceeds context",
+        "messages exceed context",
+        "conversation exceeds context",
+        "history exceeds context",
+        "too long for this model",
+        "larger than context window",
+        "bigger than context window",
+        "greater than context window",
+        "context overflow",
+        "context window overflow",
+        "overflowed context",
         "context is too long",
     ];
     let lower = text.to_ascii_lowercase();
@@ -3996,6 +4041,41 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             // instant beside unlocks_at/unblock_at.
             "unblocks_at",
             "unblocksAt",
+            // Wave 136 batch A: the bare
+            // quota/limit/window/allowance/
+            // usage/credit/billing/daily/
+            // monthly/hourly/throttle-reset
+            // epoch instants beside
+            // rate_limit_reset / reset_at, and
+            // an RFC 3339 retry_after beside
+            // retry_at, paced nothing (the
+            // instant reader judges magnitude,
+            // so a small count states no wait).
+            "quota_reset",
+            "quotaReset",
+            "limit_reset",
+            "limitReset",
+            "window_reset",
+            "windowReset",
+            "allowance_reset",
+            "allowanceReset",
+            "usage_reset",
+            "usageReset",
+            "credit_reset",
+            "creditReset",
+            "billing_reset",
+            "billingReset",
+            "daily_reset",
+            "dailyReset",
+            "monthly_reset",
+            "monthlyReset",
+            "hourly_reset",
+            "hourlyReset",
+            "throttle_reset",
+            "throttleReset",
+            "retry_after",
+            "retryAfter",
+            "retry-after",
             "ratelimit-reset",
         ] {
             if let Some(value) = container.get(field) {
@@ -7172,6 +7252,28 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "security question",
         "recovery seed",
         "serial key",
+        // Wave 136 batch A: the reset-code,
+        // backup-codes, security-key, cd-key,
+        // gift-card(-code), recovery-words,
+        // private-phrase, two-factor/sms/
+        // email-code, and cookie-value labels
+        // beside verification code / backup
+        // code / security code / product key
+        // / debit card / recovery phrase /
+        // secret phrase / authenticator code
+        // / cookie leaked whole.
+        "reset code",
+        "backup codes",
+        "security key",
+        "cd key",
+        "gift card",
+        "gift card code",
+        "recovery words",
+        "private phrase",
+        "two-factor code",
+        "sms code",
+        "email code",
+        "cookie value",
         "recovery phrase",
     ] {
         for (start, _) in lower.match_indices(name) {
@@ -7716,6 +7818,19 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("security_question", false),
         ("recovery_seed", false),
         ("serial_key", false),
+        // Wave 136 batch A: see the field list.
+        ("reset_code", false),
+        ("backup_codes", false),
+        ("security_key", false),
+        ("cd_key", false),
+        ("gift_card", false),
+        ("gift_card_code", false),
+        ("recovery_words", false),
+        ("private_phrase", false),
+        ("two_factor_code", false),
+        ("sms_code", false),
+        ("email_code", false),
+        ("cookie_value", false),
         ("backup_key", false),
         ("cookie", true),
     ] {
@@ -9745,6 +9860,123 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "low_credit_balance",
     "credit is zero",
     "funds are zero",
+    // Wave 136 batch A: the subscription-was-terminated /
+    // is/was/has-been-suspended, organisation-
+    // terminated, overdue-balance, out-of-
+    // credit, funds-are/credit-is-exhausted,
+    // zero-credit/funds, billing-problem/
+    // failure, no-remaining-credits, payment-
+    // method/autopay-failed, on-hold, account-
+    // is-frozen/restricted/limited, charge/
+    // renewal-has-failed, used-up/ran-out,
+    // membership/license/spending/service/
+    // access account states, and the premium-
+    // required / not-subscribed / paid-users-
+    // only plan states beside subscription
+    // cancelled / organization was terminated
+    // / balance overdue / out of credits /
+    // credits are exhausted / credits are
+    // zero / billing issue / no credits
+    // remaining / payment failed / account
+    // on hold / account frozen / renewal
+    // failed / credits used up / membership
+    // expired / paid plan required stated no
+    // verdict, so a 400 envelope stopped
+    // terminal, no key rotated or cooled,
+    // and siblings re-burned the account.
+    "subscription was terminated",
+    "subscription_was_terminated",
+    "subscription is suspended",
+    "subscription_is_suspended",
+    "subscription was suspended",
+    "subscription is disabled",
+    "subscription has been suspended",
+    "subscription has been terminated",
+    "subscription has been disabled",
+    "subscription has been deactivated",
+    "organisation was terminated",
+    "organisation terminated",
+    "overdue balance",
+    "out of credit",
+    "funds are exhausted",
+    "credit is exhausted",
+    "credit_is_exhausted",
+    "funds zero",
+    "credit zero",
+    "zero credits",
+    "zero credit",
+    "zero funds",
+    "billing problem",
+    "billing failure",
+    "no remaining credits",
+    "payment method failed",
+    "payment method has failed",
+    "autopay failed",
+    "auto pay failed",
+    "billing on hold",
+    "subscription on hold",
+    "account is on hold",
+    "billing is on hold",
+    "subscription is on hold",
+    "account is frozen",
+    "funds frozen",
+    "charge has failed",
+    "renewal has failed",
+    "funds used up",
+    "balance used up",
+    "credit ran out",
+    "funds ran out",
+    "balance ran out",
+    "credits have been used up",
+    "credit_used_up",
+    "membership cancelled",
+    "membership canceled",
+    "membership suspended",
+    "membership inactive",
+    "license expired",
+    "licence expired",
+    "license has expired",
+    "license is expired",
+    "licence is expired",
+    "license suspended",
+    "license revoked",
+    "license is revoked",
+    "spending suspended",
+    "spending is suspended",
+    "spending disabled",
+    "spending is disabled",
+    "service suspended",
+    "service is suspended",
+    "service was suspended",
+    "service is disabled",
+    "access is terminated",
+    "account is restricted",
+    "account is limited",
+    "premium required",
+    "premium_required",
+    "not subscribed",
+    "not_subscribed",
+    "requires paid subscription",
+    "upgrade to pro",
+    "plan upgrade is required",
+    "subscription upgrade required",
+    "higher tier required",
+    "upper tier required",
+    "paid users only",
+    "premium users only",
+    "pro users only",
+    "subscribers only",
+    "only for paid users",
+    "only available to paid users",
+    "only available on paid plans",
+    "available on paid plans only",
+    "not available for free users",
+    "not available to free users",
+    "free users cannot access",
+    "usage suspended",
+    "usage is suspended",
+    "payment on hold",
+    "payment is on hold",
     "account_is_suspended",
 ];
 
@@ -10339,6 +10571,24 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "usage is exceeded",
     "usage_is_exceeded",
     "exceeded usage",
+    // Wave 136 batch A: the exceeding-quota, usage-has-
+    // (been-)exceeded, allowance-is/has-
+    // exceeded, allowance-has-been-used-up,
+    // and monthly/daily-token-limit-exceeded
+    // quota forms beside exceeding your
+    // quota / usage exceeded / allowance
+    // used up stated no verdict (in-stream
+    // booked exceeding quota 429 on the
+    // bare quota token).
+    "exceeding quota",
+    "exceeding_quota",
+    "usage has exceeded",
+    "usage has been exceeded",
+    "allowance is exceeded",
+    "allowance has exceeded",
+    "allowance has been used up",
+    "monthly token limit exceeded",
+    "daily token limit exceeded",
     "quota remaining is 0",
 ];
 
@@ -11090,6 +11340,17 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "above the limit",
         "beyond the limit",
         "past the limit",
+        // Wave 136 batch A: the reached/reaching-the-rate-
+        // limit, rate-limiting, and too-
+        // frequent-requests pacing forms
+        // beside hit the rate limit / rate
+        // limited / requests too frequent
+        // (in-stream booked the rate-limit
+        // forms 429, pre-stream terminal).
+        "reached the rate limit",
+        "reaching the rate limit",
+        "rate limiting",
+        "too frequent requests",
         "reached your limit",
     ];
     let lower = text.to_ascii_lowercase();
@@ -11773,6 +12034,19 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "load too high",
         "upstream is unavailable",
         "provider is unavailable",
+        // Wave 136 batch A: the provider-busy, overloaded-
+        // with-requests, inference-busy, and
+        // backend/gateway/engine-is-
+        // unavailable overload forms beside
+        // server busy / overloaded / upstream
+        // is unavailable stated no verdict.
+        "provider busy",
+        "provider_busy",
+        "overloaded with requests",
+        "inference busy",
+        "backend is unavailable",
+        "gateway is unavailable",
+        "engine is unavailable",
         "gpu_busy",
     ];
     let lower = text.to_ascii_lowercase();
@@ -11797,10 +12071,26 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         // states the same permission verdict.
         || lower.contains("not available in your area")
         || lower.contains("not available in this area")
+        // Wave 136 batch A: the this-country,
+        // unavailable-in-region/country, free-
+        // plan/tier, and not-included-in-plan
+        // forms state the same permission
+        // verdict beside model-not-available /
+        // model-unavailable overload needles.
+        || lower.contains("not available in this country")
+        || lower.contains("unavailable in your region")
+        || lower.contains("unavailable in your country")
+        || lower.contains("unavailable in this region")
+        || lower.contains("not available on free plan")
+        || lower.contains("not available on the free tier")
+        || lower.contains("not available for your tier")
+        || lower.contains("not included in your plan")
     {
         let rest = lower
             .replace("model is not available", "")
-            .replace("model not available", "");
+            .replace("model not available", "")
+            .replace("model is unavailable", "")
+            .replace("model unavailable", "");
         return NEEDLES.iter().any(|needle| rest.contains(needle));
     }
     // Wave 135 batch A: the exact bare
@@ -12936,6 +13226,70 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "provider is down",
         "provider_is_down",
         "backend is down",
+        // Wave 136 batch A: the connection-was-reset, network-
+        // issue, stream/response/generation/
+        // completion-terminated/aborted/
+        // interrupted, connection-failure/
+        // has-dropped, disconnected,
+        // premature-close, incomplete/empty-
+        // response, and gateway/engine/
+        // cluster/node/worker-is-down
+        // transient sentences beside
+        // connection reset / network error /
+        // stream interrupted / connection
+        // failed / upstream disconnected /
+        // no response from upstream / server
+        // is down stated no verdict.
+        "connection was reset",
+        "network issue",
+        "stream terminated",
+        "stream aborted",
+        "response aborted",
+        "generation interrupted",
+        "generation was interrupted",
+        "generation has been interrupted",
+        "generation aborted",
+        "generation was aborted",
+        "completion interrupted",
+        "completion aborted",
+        "connection failure",
+        "connection has been dropped",
+        "connection has dropped",
+        "stream has been interrupted",
+        "stream has ended unexpectedly",
+        "response has been interrupted",
+        "provider disconnected",
+        "connection disconnected",
+        "disconnected from upstream",
+        "premature close",
+        "prematurely closed",
+        "closed prematurely",
+        "ended prematurely",
+        "stream ended prematurely",
+        "response ended prematurely",
+        "incomplete response",
+        "response incomplete",
+        "empty response",
+        "empty_response",
+        "empty output",
+        "empty completion",
+        "no output from upstream",
+        "no completion returned",
+        "upstream returned no response",
+        "provider returned empty response",
+        "server returned empty response",
+        "model returned empty response",
+        "gateway is down",
+        "engine is down",
+        "cluster is down",
+        "node is down",
+        "worker is down",
+        "engine down",
+        "connection_failure",
+        "network_issue",
+        "stream_terminated",
+        "stream_aborted",
+        "engine unavailable",
         "internal error occurred",
     ];
     let lower = text.to_ascii_lowercase();
@@ -13829,6 +14183,49 @@ pub fn is_auth_wording(text: &str) -> bool {
         "token is revoked",
         "api_key_is_revoked",
         "no access token",
+        // Wave 136 batch A: the malformed-api-key, key/token-
+        // is/was/has-been-disabled/suspended/
+        // blocked, credentials-are-revoked/
+        // disabled, session-is-expired,
+        // expired-auth-token, invalid-secret/
+        // private-key, and scrubbed expired/
+        // revoked/disabled-bearer forms beside
+        // api key is revoked / key disabled /
+        // session expired / invalid api key /
+        // invalid bearer stated no verdict,
+        // so no key rotated or retired.
+        "malformed api key",
+        "malformed_api_key",
+        "api key malformed",
+        "key is disabled",
+        "token is disabled",
+        "key suspended",
+        "key_suspended",
+        "key is suspended",
+        "api key is blocked",
+        "api key was disabled",
+        "key was disabled",
+        "token was disabled",
+        "api key has been disabled",
+        "key has been disabled",
+        "api key was suspended",
+        "api key has been suspended",
+        "key has been suspended",
+        "api key was blocked",
+        "key was blocked",
+        "key has been blocked",
+        "token was blocked",
+        "token is blocked",
+        "credentials are revoked",
+        "credentials are disabled",
+        "session has been expired",
+        "session is expired",
+        "expired auth token",
+        "invalid secret key",
+        "invalid private key",
+        "expired bearer token",
+        "revoked bearer token",
+        "disabled bearer token",
         "invalid auth",
     ];
     let lower = text.to_ascii_lowercase();
@@ -14529,6 +14926,64 @@ pub fn is_permission_wording(text: &str) -> bool {
         "region is not supported",
         "region_is_not_supported",
         "country is not supported",
+        // Wave 136 batch A: the not-entitled, free-plan/tier,
+        // blocked-in-region/country, verify-
+        // email/account, account/email/
+        // identity/phone-unverified, denied-
+        // access/permission, restricted-model-
+        // access, don't-have-access, this-
+        // country, unavailable-in-region/
+        // country, region/country-is-blocked,
+        // and geo/regional/country/region-
+        // restriction permission forms beside
+        // not available on your plan / region
+        // blocked / email not verified /
+        // access denied / access restricted /
+        // not available in your region stated
+        // no verdict.
+        "not entitled",
+        "not_entitled",
+        "not available on free plan",
+        "not available on the free tier",
+        "not available for your tier",
+        "blocked in your region",
+        "blocked in your country",
+        "verify your email",
+        "verify_your_email",
+        "verify your account",
+        "account unverified",
+        "access to model restricted",
+        "not included in your plan",
+        "denied access",
+        "denied permission",
+        "access to this model is restricted",
+        "model access is restricted",
+        "restricted model access",
+        "you don't have access",
+        "not available in this country",
+        "unavailable in your region",
+        "unavailable in your country",
+        "unavailable in this region",
+        "region is blocked",
+        "country is blocked",
+        "geo restriction",
+        "regional restriction",
+        "country restriction",
+        "region restriction",
+        "email must be verified",
+        "account must be verified",
+        "please verify your email",
+        "please verify your account",
+        "verify email address",
+        "email address not verified",
+        "email address is not verified",
+        "account is unverified",
+        "email is unverified",
+        "identity not verified",
+        "identity is not verified",
+        "phone number not verified",
+        "not available in this area",
+        "account_not_verified",
         "not enabled on your account",
     ];
     let lower = text.to_ascii_lowercase();
@@ -14895,6 +15350,23 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "endpoint does not exist",
         "endpoint_does_not_exist",
         "route does not exist",
+        // Wave 136 batch A: the model-no-
+        // longer-exists, model-was-retired/
+        // discontinued, endpoint-was-not-
+        // found, resource/engine-does-not-
+        // exist, and unknown/invalid-engine
+        // dead-candidate forms beside model
+        // does not exist / model retired /
+        // endpoint not found / unknown model
+        // stated no candidate verdict.
+        "model no longer exists",
+        "model was retired",
+        "model was discontinued",
+        "endpoint was not found",
+        "resource does not exist",
+        "engine does not exist",
+        "unknown engine",
+        "invalid engine",
         "model is not enabled",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
@@ -17086,6 +17558,143 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "payment was declined",
         "allowance is used up",
         "allowance_is_used_up",
+        // Wave 136 batch A: the account states above skip
+        // siblings as their twins do; the
+        // balance/credit-balance-insufficient,
+        // organisation/organization-suspended,
+        // access-terminated, and credit-used-up
+        // states and the underscored account-
+        // suspended/deactivated/disabled/banned/
+        // closed/inactive/blocked/terminated/
+        // expired/locked, insufficient-funds/
+        // balance, and credit(s)-exhausted codes
+        // already booked 402 but stated no
+        // clear-account verdict beside their
+        // spaced twins, so the sibling skip
+        // never engaged. Insufficient credit(s)
+        // stays ambiguous (deferred pooled-402
+        // decision) and is not listed.
+        "subscription was terminated",
+        "subscription_was_terminated",
+        "subscription is suspended",
+        "subscription_is_suspended",
+        "subscription was suspended",
+        "subscription is disabled",
+        "subscription has been suspended",
+        "subscription has been terminated",
+        "subscription has been disabled",
+        "subscription has been deactivated",
+        "organisation was terminated",
+        "organisation terminated",
+        "overdue balance",
+        "out of credit",
+        "funds are exhausted",
+        "credit is exhausted",
+        "credit_is_exhausted",
+        "funds zero",
+        "credit zero",
+        "zero credits",
+        "zero credit",
+        "zero funds",
+        "billing problem",
+        "billing failure",
+        "no remaining credits",
+        "payment method failed",
+        "payment method has failed",
+        "autopay failed",
+        "auto pay failed",
+        "billing on hold",
+        "subscription on hold",
+        "account is on hold",
+        "billing is on hold",
+        "subscription is on hold",
+        "account is frozen",
+        "funds frozen",
+        "charge has failed",
+        "renewal has failed",
+        "funds used up",
+        "balance used up",
+        "credit ran out",
+        "funds ran out",
+        "balance ran out",
+        "credits have been used up",
+        "credit_used_up",
+        "membership cancelled",
+        "membership canceled",
+        "membership suspended",
+        "membership inactive",
+        "license expired",
+        "licence expired",
+        "license has expired",
+        "license is expired",
+        "licence is expired",
+        "license suspended",
+        "license revoked",
+        "license is revoked",
+        "spending suspended",
+        "spending is suspended",
+        "spending disabled",
+        "spending is disabled",
+        "service suspended",
+        "service is suspended",
+        "service was suspended",
+        "service is disabled",
+        "access is terminated",
+        "account is restricted",
+        "account is limited",
+        "premium required",
+        "premium_required",
+        "not subscribed",
+        "not_subscribed",
+        "requires paid subscription",
+        "upgrade to pro",
+        "plan upgrade is required",
+        "subscription upgrade required",
+        "higher tier required",
+        "upper tier required",
+        "paid users only",
+        "premium users only",
+        "pro users only",
+        "subscribers only",
+        "only for paid users",
+        "only available to paid users",
+        "only available on paid plans",
+        "available on paid plans only",
+        "not available for free users",
+        "not available to free users",
+        "free users cannot access",
+        "usage suspended",
+        "usage is suspended",
+        "payment on hold",
+        "payment is on hold",
+        "balance insufficient",
+        "balance_insufficient",
+        "credit balance insufficient",
+        "credit_balance_insufficient",
+        "organisation suspended",
+        "organisation is suspended",
+        "organisation_suspended",
+        "organization suspended",
+        "organization_suspended",
+        "access terminated",
+        "access_terminated",
+        "credit used up",
+        "account_suspended",
+        "account_deactivated",
+        "account_disabled",
+        "account_banned",
+        "account_closed",
+        "account_inactive",
+        "account_blocked",
+        "account_terminated",
+        "account_expired",
+        "account_locked",
+        "insufficient_funds",
+        "insufficient_balance",
+        "credit_exhausted",
+        "credits_exhausted",
+        "allowance used up",
+        "allowance has been used up",
         "allowance has been depleted",
     ];
     let lower = text.to_ascii_lowercase();
@@ -27680,6 +28289,530 @@ mod in_stream_error_status_tests {
             }
         }
         for prose in ["debit card is invalid", "serial key is invalid"] {
+            assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
+        }
+    }
+
+    #[test]
+    fn subscription_was_terminated_and_friends_wave136() {
+        // Wave 136 batch A: the subscription-
+        // was-terminated / is/was/has-been-
+        // suspended/disabled/deactivated,
+        // organisation-terminated, overdue-
+        // balance, out-of-credit, funds-are/
+        // credit-is-exhausted, zero-credit/
+        // funds, billing-problem/failure, no-
+        // remaining-credits, payment-method/
+        // autopay-failed, on-hold, account-is-
+        // frozen/restricted/limited, charge/
+        // renewal-has-failed, used-up/ran-out,
+        // membership/license/spending/service/
+        // usage/access account states, and the
+        // premium-required / not-subscribed /
+        // paid-users-only plan states; the
+        // exceeding-quota, usage/allowance-
+        // exceeded, allowance-has-been-used-
+        // up, monthly/daily-token-limit, and
+        // reached/reaching/rate-limiting/too-
+        // frequent pacing forms; the provider-
+        // busy, overloaded-with-requests,
+        // inference-busy, and backend/gateway/
+        // engine-is-unavailable overload forms;
+        // the connection/network/stream/
+        // generation/completion transient
+        // sentences; the malformed/key/token-
+        // disabled/suspended/blocked auth
+        // forms; the not-entitled, free-plan,
+        // verify-email, unverified, denied,
+        // restricted-access, region-blocked,
+        // and geo-restriction permission forms
+        // (model-not-available in this country
+        // / unavailable in your region / not
+        // available on free plan judged
+        // permission, not overload); and the
+        // dead-model and context-overflow
+        // forms stated no verdict beside their
+        // twins, so a 400 envelope stopped
+        // terminal, no key rotated or cooled,
+        // and siblings re-burned the account.
+        // The balance-insufficient, organisation/
+        // organization-suspended, access-
+        // terminated, credit-used-up, and
+        // underscored account-state codes
+        // already booked 402 but stated no
+        // clear-account verdict, so the sibling
+        // skip never engaged. The lockout-for /
+        // paused-for waits and the quota/limit/
+        // window-reset and RFC 3339 retry_after
+        // instants stated no window. Each shape
+        // proven failing pre-fix by differential
+        // probe (400 terminal / generic 502 /
+        // wrong 529 / clear=false / no wait).
+        for (message, want) in [
+            ("subscription was terminated", 402u16),
+            ("subscription is suspended", 402),
+            ("subscription was suspended", 402),
+            ("subscription is disabled", 402),
+            ("subscription has been suspended", 402),
+            ("subscription has been terminated", 402),
+            ("subscription has been disabled", 402),
+            ("subscription has been deactivated", 402),
+            ("organisation was terminated", 402),
+            ("organisation terminated", 402),
+            ("overdue balance", 402),
+            ("out of credit", 402),
+            ("funds are exhausted", 402),
+            ("credit is exhausted", 402),
+            ("funds zero", 402),
+            ("credit zero", 402),
+            ("zero credits", 402),
+            ("zero credit", 402),
+            ("zero funds", 402),
+            ("billing problem", 402),
+            ("billing failure", 402),
+            ("no remaining credits", 402),
+            ("payment method failed", 402),
+            ("payment method has failed", 402),
+            ("autopay failed", 402),
+            ("auto pay failed", 402),
+            ("billing on hold", 402),
+            ("subscription on hold", 402),
+            ("account on hold", 402),
+            ("account is on hold", 402),
+            ("billing is on hold", 402),
+            ("subscription is on hold", 402),
+            ("payment on hold", 402),
+            ("payment is on hold", 402),
+            ("account is frozen", 402),
+            ("funds frozen", 402),
+            ("charge has failed", 402),
+            ("renewal has failed", 402),
+            ("funds used up", 402),
+            ("balance used up", 402),
+            ("credit ran out", 402),
+            ("funds ran out", 402),
+            ("balance ran out", 402),
+            ("credits have been used up", 402),
+            ("membership cancelled", 402),
+            ("membership canceled", 402),
+            ("membership suspended", 402),
+            ("membership inactive", 402),
+            ("license expired", 402),
+            ("licence expired", 402),
+            ("license has expired", 402),
+            ("license is expired", 402),
+            ("licence is expired", 402),
+            ("license suspended", 402),
+            ("license revoked", 402),
+            ("license is revoked", 402),
+            ("spending suspended", 402),
+            ("spending is suspended", 402),
+            ("spending disabled", 402),
+            ("spending is disabled", 402),
+            ("service suspended", 402),
+            ("service is suspended", 402),
+            ("service was suspended", 402),
+            ("service is disabled", 402),
+            ("usage suspended", 402),
+            ("usage is suspended", 402),
+            ("access is terminated", 402),
+            ("account is restricted", 402),
+            ("account is limited", 402),
+            ("premium required", 402),
+            ("not subscribed", 402),
+            ("requires paid subscription", 402),
+            ("upgrade to pro", 402),
+            ("plan upgrade is required", 402),
+            ("subscription upgrade required", 402),
+            ("higher tier required", 402),
+            ("upper tier required", 402),
+            ("paid users only", 402),
+            ("premium users only", 402),
+            ("pro users only", 402),
+            ("subscribers only", 402),
+            ("only for paid users", 402),
+            ("only available to paid users", 402),
+            ("only available on paid plans", 402),
+            ("available on paid plans only", 402),
+            ("not available for free users", 402),
+            ("not available to free users", 402),
+            ("free users cannot access", 402),
+            ("exceeding quota", 429),
+            ("usage has exceeded", 429),
+            ("usage has been exceeded", 429),
+            ("allowance is exceeded", 429),
+            ("allowance has exceeded", 429),
+            ("allowance has been used up", 429),
+            ("monthly token limit exceeded", 429),
+            ("daily token limit exceeded", 429),
+            ("reached the rate limit", 429),
+            ("reaching the rate limit", 429),
+            ("rate limiting", 429),
+            ("too frequent requests", 429),
+            ("provider busy", 529),
+            ("overloaded with requests", 529),
+            ("inference busy", 529),
+            ("backend is unavailable", 529),
+            ("gateway is unavailable", 529),
+            ("engine is unavailable", 529),
+            ("connection was reset", 502),
+            ("network issue", 502),
+            ("stream terminated", 502),
+            ("stream aborted", 502),
+            ("response aborted", 502),
+            ("generation interrupted", 502),
+            ("generation was interrupted", 502),
+            ("generation has been interrupted", 502),
+            ("generation aborted", 502),
+            ("generation was aborted", 502),
+            ("completion interrupted", 502),
+            ("completion aborted", 502),
+            ("connection failure", 502),
+            ("connection has been dropped", 502),
+            ("connection has dropped", 502),
+            ("stream has been interrupted", 502),
+            ("stream has ended unexpectedly", 502),
+            ("response has been interrupted", 502),
+            ("provider disconnected", 502),
+            ("connection disconnected", 502),
+            ("disconnected from upstream", 502),
+            ("premature close", 502),
+            ("prematurely closed", 502),
+            ("closed prematurely", 502),
+            ("ended prematurely", 502),
+            ("stream ended prematurely", 502),
+            ("response ended prematurely", 502),
+            ("incomplete response", 502),
+            ("response incomplete", 502),
+            ("empty response", 502),
+            ("empty output", 502),
+            ("empty completion", 502),
+            ("no output from upstream", 502),
+            ("no completion returned", 502),
+            ("upstream returned no response", 502),
+            ("provider returned empty response", 502),
+            ("server returned empty response", 502),
+            ("model returned empty response", 502),
+            ("gateway is down", 502),
+            ("engine is down", 502),
+            ("cluster is down", 502),
+            ("node is down", 502),
+            ("worker is down", 502),
+            ("engine down", 502),
+            ("engine unavailable", 502),
+            ("malformed api key", 401),
+            ("api key malformed", 401),
+            ("key is disabled", 401),
+            ("token is disabled", 401),
+            ("key suspended", 401),
+            ("key is suspended", 401),
+            ("api key is blocked", 401),
+            ("api key was disabled", 401),
+            ("key was disabled", 401),
+            ("token was disabled", 401),
+            ("api key has been disabled", 401),
+            ("key has been disabled", 401),
+            ("api key was suspended", 401),
+            ("api key has been suspended", 401),
+            ("key has been suspended", 401),
+            ("api key was blocked", 401),
+            ("key was blocked", 401),
+            ("key has been blocked", 401),
+            ("token was blocked", 401),
+            ("token is blocked", 401),
+            ("credentials are revoked", 401),
+            ("credentials are disabled", 401),
+            ("session is expired", 401),
+            ("session has been expired", 401),
+            ("expired auth token", 401),
+            ("invalid secret key", 401),
+            ("invalid private key", 401),
+            ("expired bearer token", 401),
+            ("revoked bearer token", 401),
+            ("disabled bearer token", 401),
+            ("not entitled", 403),
+            ("not available on free plan", 403),
+            ("not available on the free tier", 403),
+            ("not available for your tier", 403),
+            ("blocked in your region", 403),
+            ("blocked in your country", 403),
+            ("verify your email", 403),
+            ("verify your account", 403),
+            ("account unverified", 403),
+            ("access to model restricted", 403),
+            ("not included in your plan", 403),
+            ("denied access", 403),
+            ("denied permission", 403),
+            ("access to this model is restricted", 403),
+            ("model access is restricted", 403),
+            ("restricted model access", 403),
+            ("you don't have access", 403),
+            ("not available in this country", 403),
+            ("not available in this area", 403),
+            ("unavailable in your region", 403),
+            ("unavailable in your country", 403),
+            ("unavailable in this region", 403),
+            ("region is blocked", 403),
+            ("country is blocked", 403),
+            ("geo restriction", 403),
+            ("regional restriction", 403),
+            ("country restriction", 403),
+            ("region restriction", 403),
+            ("email must be verified", 403),
+            ("account must be verified", 403),
+            ("please verify your email", 403),
+            ("please verify your account", 403),
+            ("verify email address", 403),
+            ("email address not verified", 403),
+            ("email address is not verified", 403),
+            ("account is unverified", 403),
+            ("email is unverified", 403),
+            ("identity not verified", 403),
+            ("identity is not verified", 403),
+            ("phone number not verified", 403),
+            ("model is not available in this country", 403),
+            ("model unavailable in your region", 403),
+            ("model not available on free plan", 403),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {message} detail {detail}"
+            );
+        }
+        for (code, want) in [
+            ("subscription_was_terminated", 402u16),
+            ("subscription_is_suspended", 402),
+            ("credit_is_exhausted", 402),
+            ("premium_required", 402),
+            ("not_subscribed", 402),
+            ("credit_used_up", 402),
+            ("exceeding_quota", 429),
+            ("provider_busy", 529),
+            ("empty_response", 502),
+            ("connection_failure", 502),
+            ("network_issue", 502),
+            ("stream_terminated", 502),
+            ("stream_aborted", 502),
+            ("malformed_api_key", 401),
+            ("key_suspended", 401),
+            ("not_entitled", 403),
+            ("verify_your_email", 403),
+            ("account_not_verified", 403),
+        ] {
+            let body = json!({"error": {"message": "error", "code": code}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {code}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {code} detail {detail}"
+            );
+        }
+        // Dead-model and overflow forms book the
+        // candidate-scoped 400 on both surfaces.
+        for message in [
+            "model no longer exists",
+            "model was retired",
+            "model was discontinued",
+            "endpoint was not found",
+            "resource does not exist",
+            "engine does not exist",
+            "unknown engine",
+            "invalid engine",
+            "context size exceeded",
+            "exceeds context size",
+            "longer than context",
+            "exceeds model context",
+            "too long for context",
+            "prompt length exceeded",
+            "exceeds input length",
+            "context window too small",
+            "context window is too small",
+            "input length too long",
+            "prompt length too long",
+            "exceeds prompt length",
+            "prompt exceeds length limit",
+            "input exceeds length limit",
+            "exceeds prompt limit",
+            "message exceeds context",
+            "messages exceed context",
+            "conversation exceeds context",
+            "history exceeds context",
+            "too long for this model",
+            "larger than context window",
+            "bigger than context window",
+            "greater than context window",
+            "context overflow",
+            "context window overflow",
+            "overflowed context",
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::candidate_scoped_verdict_status(400, &detail),
+                Some(400),
+                "candidate {message} detail {detail}"
+            );
+        }
+        // The account sentences and the states
+        // that booked 402 without a clear-account
+        // verdict skip siblings as their twins do.
+        for message in [
+            "subscription was terminated",
+            "subscription is suspended",
+            "organisation was terminated",
+            "overdue balance",
+            "out of credit",
+            "funds are exhausted",
+            "credit is exhausted",
+            "billing problem",
+            "no remaining credits",
+            "payment method failed",
+            "autopay failed",
+            "account on hold",
+            "account is frozen",
+            "charge has failed",
+            "funds used up",
+            "membership cancelled",
+            "license expired",
+            "spending suspended",
+            "service is suspended",
+            "usage suspended",
+            "premium required",
+            "not subscribed",
+            "paid users only",
+            "balance insufficient",
+            "credit balance insufficient",
+            "organisation suspended",
+            "organisation is suspended",
+            "organization suspended",
+            "access terminated",
+            "credit used up",
+            "allowance used up",
+            "allowance has been used up",
+            "error (code: account_suspended)",
+            "error (code: account_deactivated)",
+            "error (code: account_disabled)",
+            "error (code: account_banned)",
+            "error (code: account_closed)",
+            "error (code: account_inactive)",
+            "error (code: account_blocked)",
+            "error (code: account_terminated)",
+            "error (code: account_expired)",
+            "error (code: account_locked)",
+            "error (code: insufficient_funds)",
+            "error (code: insufficient_balance)",
+            "error (code: credit_exhausted)",
+            "error (code: credits_exhausted)",
+            "error (code: balance_insufficient)",
+            "error (code: organisation_suspended)",
+            "error (code: organization_suspended)",
+            "error (code: access_terminated)",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        // Insufficient credit(s) stays ambiguous:
+        // pooled 402 sibling contact is the
+        // deferred owner decision (wave 91/135).
+        assert!(!super::is_clear_account_wording("insufficient credits"));
+        assert!(!super::is_clear_account_wording("insufficient credit"));
+        for wait in ["lockout for 30 seconds", "paused for 30 seconds"] {
+            assert_eq!(
+                super::parse_stated_wait(wait),
+                Some(std::time::Duration::from_secs(30)),
+                "{wait}"
+            );
+        }
+        // Reset-epoch and RFC 3339 retry_after
+        // instants state the same window as
+        // reset_at / retry_at.
+        const NOW: u64 = 1_800_000_000;
+        for field in [
+            "quota_reset",
+            "limit_reset",
+            "window_reset",
+            "allowance_reset",
+        ] {
+            let body = json!({"error": {"message": "rate limit exceeded", field: NOW + 3600}});
+            assert_eq!(
+                super::body_stated_wait_at(&body, NOW),
+                Some(std::time::Duration::from_secs(3600)),
+                "{field}"
+            );
+        }
+        let body = json!({"error": {"message": "rate limit exceeded",
+            "retry_after": "2027-01-15T09:00:00Z"}});
+        assert_eq!(
+            super::body_stated_wait_at(&body, NOW).map(|d| d.as_secs()),
+            Some(3600)
+        );
+        // Parameter complaints stay the client's.
+        assert_eq!(
+            super::pre_stream_effective_status(400, "invalid model parameter"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "request overloaded with parameters"),
+            400
+        );
+    }
+
+    #[test]
+    fn scrub_reset_code_backup_codes_labels_wave136() {
+        // Wave 136 batch A: the reset-code,
+        // backup-codes, security-key, cd-key,
+        // gift-card(-code), recovery-words,
+        // private-phrase, two-factor/sms/
+        // email-code, and cookie-value labels
+        // beside verification code / backup
+        // code / security code / product key /
+        // debit card / recovery phrase /
+        // secret phrase / authenticator code /
+        // cookie leaked whole, in colon, is,
+        // equals, and quoted forms alike.
+        let tail = "q8mNvK2xR7tYwZ4p";
+        for label in [
+            "reset code",
+            "backup codes",
+            "security key",
+            "cd key",
+            "gift card",
+            "gift card code",
+            "recovery words",
+            "private phrase",
+            "two-factor code",
+            "sms code",
+            "email code",
+            "cookie value",
+        ] {
+            for input in [
+                format!("error {label}: {tail} end"),
+                format!("error {label} is {tail} end"),
+                format!("error {label}={tail} end"),
+                format!("error \"{label}\": \"{tail}\" end"),
+            ] {
+                let scrubbed = scrub_upstream_error_message(&input);
+                assert!(!scrubbed.contains(tail), "{input} -> {scrubbed}");
+            }
+        }
+        for prose in ["gift card is invalid", "security key is invalid"] {
             assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
         }
     }
