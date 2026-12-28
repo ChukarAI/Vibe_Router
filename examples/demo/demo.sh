@@ -257,7 +257,10 @@ assert_ctype() { # $1 = expected media type, headers in $HDRS
     _ct_count="$(grep -ci '^content-type:' "$HDRS" || true)"
     [ "$_ct_count" -le 1 ] || fail "duplicate content-type header"
     _ct="$(grep -i '^content-type:' "$HDRS" | tr -d '\r' | head -n 1 | cut -d: -f2- | sed 's/^ *//;s/;.*//;s/ *$//' | tr 'A-Z' 'a-z')"
-    [ -z "$_ct" ] || [ "$_ct" = "$1" ] || fail "expected content-type $1, got '$_ct'"
+    # Wave 133 batch C: an absent content-type passed
+    # every beat; the demo runs its own binary, which
+    # always states one, so absent proves nothing.
+    [ "$_ct" = "$1" ] || fail "expected content-type $1, got '${_ct:-<absent>}'"
 }
 
 # Preflight: every demo port must be free BEFORE anything starts.
@@ -480,6 +483,61 @@ for m in resp["data"]:
         assert regions is None or (
             isinstance(regions, list) and regions
             and all(isinstance(x, str) and x for x in regions)), resp
+    # Wave 133 batch C: the entry figures proof.sh
+    # judges were unjudged here, so tier "banana",
+    # quality_score 99, latency -5, free "banana"
+    # beside a positive price, capabilities stating
+    # tools beside supports_tools false, a combo
+    # naming itself, and a combo stating effort
+    # levels completed the demo beside the demo ids.
+    assert m.get("tier") in (None, "weak", "standard", "strong"), resp
+    for key in ("quality_score", "success_rate"):
+        value = m.get(key)
+        assert value is None or (
+            type(value) in (int, float) and 0 <= value <= 1), resp
+    for key in ("latency_p50_ms", "ttft_p50_ms"):
+        value = m.get(key)
+        assert value is None or (
+            type(value) in (int, float)
+            and 0 <= value < float("inf")), resp
+    for key in ("samples", "success_samples", "rpm_used",
+                "rpm_reset_after_ms", "created"):
+        value = m.get(key)
+        assert value is None or (
+            type(value) is int and value >= 0), resp
+    for key in ("context_length", "max_output", "rpm_limit",
+                "ttft_samples", "throughput_samples"):
+        value = m.get(key)
+        assert value is None or (
+            type(value) is int and value > 0), resp
+    for key in ("free", "supports_tools", "supports_vision"):
+        assert type(m.get(key)) in (bool, type(None)), resp
+    price = m.get("price_micros")
+    assert price is None or (isinstance(price, dict) and all(
+        type(price.get(k)) is int and price.get(k) >= 0
+        for k in ("prompt", "completion"))), resp
+    assert not (m.get("free") is True and isinstance(price, dict)
+                and any(price.get(k, 0) > 0
+                        for k in ("prompt", "completion"))), resp
+    offer = m.get("offer")
+    assert offer is None or (isinstance(offer, dict) and offer.get(
+        "type") in ("one_time_credit", "free_tier",
+                    "card_or_deposit", "unknown")), resp
+    assert not (m.get("free") is True and isinstance(offer, dict)
+                and offer.get("type") == "one_time_credit"), resp
+    caps = m.get("capabilities")
+    assert not (m.get("supports_tools") is False
+                and isinstance(caps, list) and "tools" in caps), resp
+    assert not (m.get("supports_vision") is False
+                and isinstance(caps, list) and "vision" in caps), resp
+    members = m.get("models")
+    assert not (isinstance(members, list)
+                and m.get("id") in members), resp
+    assert m.get("owned_by") != "combo" or (
+        isinstance(members, list) and members
+        and m.get("effort_levels") is None
+        and m.get("name") is None
+        and m.get("quality_source") is None), resp
 '
 assert_ctype application/json
 
@@ -609,6 +667,17 @@ assert clean_tool_calls(message.get("tool_calls")), resp
 indexes = [c.get("index") for c in resp["choices"]
            if isinstance(c, dict) and c.get("index") is not None]
 assert len(set(indexes)) == len(indexes), resp
+# Wave 133 batch C: a single choice stating index 5
+# and usage.cost contradicting cost_micros beside
+# the exact expected content completed the demo
+# (the proof.sh twin).
+assert len(indexes) != len(resp["choices"]) \
+    or sorted(indexes) == list(range(len(indexes))), resp
+if isinstance(usage, dict):
+    assert not (type(usage.get("cost_micros")) is int
+                and type(usage.get("cost")) in (int, float)
+                and abs(usage["cost"] * 1000000
+                        - usage["cost_micros"]) > 1), resp
 # Wave 129 batch C: only choices[0] was judged, so
 # a second choice stating error/content_filter or
 # a user-role echo beside the exact expected
@@ -662,6 +731,12 @@ beat "6. Same combo request again: still MISS, by design"
 BODY="$(completion demo "$HDRS")"
 echo "  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
 assert_content "$BODY" "mock-backup"
+# Wave 133 batch C: this beat printed the provider
+# without asserting it and never judged the cost
+# header, so a banana provider or a priced cost on
+# a priced-free mock completed the demo.
+[ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected failover to mock-backup"
+assert_cost_zero
 echo "  A fallback-served answer is never cached under the combo name,"
 echo "  so the primary is never replayed past once it recovers (it is"
 echo "  retried after its failure cooldown, not masked by a stale hit)."
@@ -672,6 +747,7 @@ beat "7. Direct provider model twice: MISS, then cache HIT"
 BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  first:  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
 assert_content "$BODY" "mock-backup"
+[ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected direct serve by mock-backup"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "first direct request should MISS"
 assert_ctype application/json
 assert_cost_zero
@@ -679,6 +755,7 @@ BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  second: provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 echo "  content:  $(printf '%s' "$BODY" | content_of)"
 assert_content "$BODY" "mock-backup"
+[ "$(header provider "$HDRS")" = "cache" ] || fail "expected cache serve to state provider cache"
 [ "$(header cache "$HDRS")" = "HIT" ] || fail "repeat direct request should HIT the cache"
 assert_ctype application/json
 assert_cost_zero
@@ -779,6 +856,15 @@ for event_type, payload in events:
                 " \t\r\n\u00ad\u200b\u200c\u200d\ufeff"), frame
             assert frame_identity.setdefault(
                 key, frame.get(key)) == frame.get(key), frame
+    # Wave 133 batch C: an invisible-only
+    # system_fingerprint beside the exact text
+    # completed the demo (the proof.sh twin). (A
+    # restated created is not judged: the mock
+    # stamps it per chunk.)
+    fingerprint = frame.get("system_fingerprint")
+    assert fingerprint is None or (
+        isinstance(fingerprint, str)
+        and fingerprint.strip(" \t\r\n\u00ad\u200b\u200c\u200d\ufeff")), frame
     assert frame.get("system_fingerprint") is None or isinstance(
         frame.get("system_fingerprint"), str), frame
     assert frame.get("created") is None or (
@@ -795,6 +881,10 @@ for event_type, payload in events:
                  ("prompt_tokens", "completion_tokens", "total_tokens")]
         assert not (all(type(v) is int for v in sides)
                     and sides[2] != sides[0] + sides[1]), frame
+        assert not (type(usage.get("cost_micros")) is int
+                    and type(usage.get("cost")) in (int, float)
+                    and abs(usage["cost"] * 1000000
+                            - usage["cost_micros"]) > 1), frame
         for det_key, side, keys in (
                 ("prompt_tokens_details", sides[0],
                  ("cached_tokens", "cache_write_tokens",
@@ -814,6 +904,11 @@ for event_type, payload in events:
                     for k in keys)), frame
     choices = frame.get("choices", [])
     assert isinstance(choices, list), frame
+    frame_indexes = [c.get("index") for c in choices
+                     if isinstance(c, dict)
+                     and c.get("index") is not None]
+    assert len(set(map(repr, frame_indexes))) \
+        == len(frame_indexes), frame
     for choice in choices:
         assert isinstance(choice, dict), frame
         assert not choice.get("error"), frame
@@ -860,6 +955,12 @@ assert done, "stream never sent [DONE]"
 assert text == "Hello from the mock-backup upstream, routed by Vibe Router.", text
 '
 assert_ctype text/event-stream
+# Wave 133 batch C: the stream beat judged no
+# provider/cache header, so a stream stating
+# provider mock-primary (the 503 member) or a cache
+# HIT completed the demo claiming failover.
+[ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected stream failover to mock-backup"
+[ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback stream must not be cached"
 
 beat "9. Anthropic surface: POST /v1/messages with the same combo"
 curl -fsS -m 30 -D "$HDRS" "$BASE/v1/messages" \
@@ -929,9 +1030,34 @@ assert usage is None or (isinstance(usage, dict) and all(
               "cache_read_input_tokens",
               "cache_creation_input_tokens",
               "cost_micros"))), resp
+# Wave 133 batch C: a cache_creation breakdown
+# contradicting its total, a stated stop_sequence
+# beside a non-stop_sequence ending, and usage.cost
+# contradicting cost_micros beside the expected
+# text completed the demo (the proof.sh twin).
+if isinstance(usage, dict):
+    creation = usage.get("cache_creation")
+    assert not (isinstance(creation, dict)
+                and type(usage.get("cache_creation_input_tokens")) is int
+                and type(creation.get("ephemeral_5m_input_tokens")) is int
+                and type(creation.get("ephemeral_1h_input_tokens")) is int
+                and creation["ephemeral_5m_input_tokens"]
+                + creation["ephemeral_1h_input_tokens"]
+                != usage["cache_creation_input_tokens"]), resp
+    assert not (type(usage.get("cost_micros")) is int
+                and type(usage.get("cost")) in (int, float)
+                and abs(usage["cost"] * 1000000
+                        - usage["cost_micros"]) > 1), resp
+assert not resp.get("stop_sequence") \
+    or resp.get("stop_reason") == "stop_sequence", resp
 assert "mock-backup" in text, text
 '
 assert_ctype application/json
+# Wave 133 batch C: the messages beat judged no
+# provider/cache/cost header (the stream twin).
+[ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected messages failover to mock-backup"
+[ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback messages answer must not be cached"
+assert_cost_zero
 
 beat "10. Round-robin combo \"demo-round-robin\": backup and peer alternate per success (sticky_limit = 1)"
 # Distinct message per request: an identical repeat could answer from
@@ -992,6 +1118,11 @@ assert resp["data"][0]["embedding"] == [0.1, 0.2, 0.3], resp
 # demo (the second-choice twin); every stated
 # entry must be a clean numeric embedding.
 assert isinstance(resp["data"], list) and resp["data"], resp
+# Wave 133 batch C: a second clean embedding entry
+# beside the exact first completed the demo; one
+# input states one entry, index 0.
+assert len(resp["data"]) == 1, resp
+assert resp["data"][0].get("index") in (None, 0), resp
 for entry in resp["data"]:
     assert isinstance(entry, dict) and not entry.get("error"), resp
     assert entry.get("object") in (None, "embedding"), resp
@@ -1020,6 +1151,7 @@ print("  embedding:", resp["data"][0]["embedding"], " usage.cost_micros:", resp[
 '
 echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected embeddings failover to mock-backup"
+[ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback embeddings answer must not be cached"
 assert_ctype application/json
 assert_cost_zero
 
@@ -1035,6 +1167,13 @@ assert_ctype text/html
 printf '%s' "$DASHBOARD" | grep -F "<title>Vibe Router</title>" >/dev/null || fail "dashboard did not serve"
 printf '%s' "$DASHBOARD" | grep -F 'href="app.css"' >/dev/null || fail "dashboard shell did not serve"
 printf '%s' "$DASHBOARD" | grep -F 'data-page="status"' >/dev/null || fail "dashboard shell did not serve"
+# Wave 133 batch C: a page stating the title, the
+# stylesheet link, and one tab marker passed; the
+# dashboard shell also states its script and the
+# remaining page tabs.
+printf '%s' "$DASHBOARD" | grep -F 'src="app.js"' >/dev/null || fail "dashboard shell did not serve"
+printf '%s' "$DASHBOARD" | grep -F 'data-page="usage"' >/dev/null || fail "dashboard shell did not serve"
+printf '%s' "$DASHBOARD" | grep -F 'data-page="providers"' >/dev/null || fail "dashboard shell did not serve"
 echo "  Dashboard is live at $BASE/ (status, providers, combos, usage)."
 echo "  Counters now show this run: failovers served by mock-backup,"
 echo "  one cache hit, zero spend (mock models are declared free)."
