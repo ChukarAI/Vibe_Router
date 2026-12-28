@@ -310,7 +310,14 @@ assert_ctype() { # $1 = expected media type, headers in $HDRS
 # the guardrails/cache relations proof.sh judges
 # (kinds summing to matches, action relations, a
 # HIT stating cache identity and zero figures)
-# completed the demo beside them.
+# completed the demo beside them. Wave 139
+# batch C: the vendor/proxy/echo layer, invented
+# x-vibe-*/x-vr-* names outside the closed header
+# vocabulary, unknown anthropic-*/openai-* names,
+# a Date years stale, and a content-length past
+# the demo's own bounds (or on the chunked stream)
+# completed the demo beside them, dashboard beat
+# included.
 assert_headers_clean() { # $1 = plain|dashboard|chat|messages|stream
     python3 - "$HDRS" "$1" <<'PYEOF' || fail "stated headers are not the router's own ($1 beat)"
 import calendar, re, sys, time
@@ -356,6 +363,46 @@ accel = stated("x-accel-buffering")
 assert accel is None or (accel == "no" and surface == "stream")
 for name in seen:
     assert not name.startswith("access-control-"), name
+known_vibe = {
+    "x-vibe-request-id", "x-vibe-trace-id",
+    "x-vibe-deadline-ms", "x-vibe-router-tags",
+    "x-vibe-dropped-fields",
+    "x-vibe-finish-reason-normalized",
+    "x-vibe-response-healed",
+    "x-vibe-response-healed-kinds",
+    "x-vibe-count-tokens", "x-vibe-export-rows",
+    "x-vibe-export-truncated",
+    "x-vibe-export-retention-truncated",
+    "x-vibe-guardrails-action",
+    "x-vibe-guardrails-matches",
+    "x-vibe-guardrails-kinds",
+    "x-vibe-tags", "x-vibe-session", "x-vibe-role",
+    "x-vibe-affinity", "x-vibe-caveman", "x-vibe-rtk",
+    "x-vibe-guardrails", "x-vibe-retry",
+    "x-vibe-data-policy", "x-vibe-max-price",
+    "x-vibe-response-healing", "x-vibe-admin"}
+for tail in ("provider", "served-model", "failovers",
+             "latency-ms", "cache", "cost-micros",
+             "affinity", "combo-strategy", "caveman",
+             "rtk-saved-bytes"):
+    known_vibe.add("x-vibe-router-" + tail)
+    known_vibe.add("x-vr-" + tail)
+for tail in ("action", "matches", "kinds"):
+    known_vibe.add("x-vr-guardrails-" + tail)
+for name in seen:
+    assert not (name.startswith(("x-vibe-", "x-vr-"))
+                and name not in known_vibe), name
+    assert not (name.startswith(("anthropic-", "openai-"))
+                and name not in (
+                    "anthropic-ratelimit-requests-limit",
+                    "anthropic-ratelimit-requests-remaining",
+                    "anthropic-ratelimit-requests-reset")), name
+    assert not name.startswith((
+        "cf-", "x-amz-", "x-amzn-", "x-envoy-",
+        "x-b3-", "x-litellm-", "x-portkey-",
+        "helicone-", "x-helicone-", "x-quota-",
+        "x-credits-", "grpc-", "x-aspnet-",
+        "x-drupal-", "x-azure-", "x-goog-")), name
 for name in ("www-authenticate", "allow",
              "content-disposition", "vary", "tracestate",
              "baggage", "x-vibe-tags", "x-litellm-tags",
@@ -399,7 +446,18 @@ for name in ("www-authenticate", "allow",
              "x-forwarded-for", "x-forwarded-host",
              "x-forwarded-proto", "forwarded",
              "x-real-ip", "sec-fetch-site",
-             "upgrade-insecure-requests", "dnt"):
+             "upgrade-insecure-requests", "dnt",
+             "server", "x-powered-by", "via",
+             "x-served-by", "x-runtime",
+             "x-response-time", "x-correlation-id",
+             "x-trace-id", "x-span-id", "request-id",
+             "ratelimit", "ratelimit-policy",
+             "authorization", "cookie", "host",
+             "user-agent", "accept", "content-md5",
+             "warning", "mime-version", "connection",
+             "keep-alive", "te", "trailer", "upgrade",
+             "x-varnish", "x-backend", "x-upstream",
+             "x-cache-hits"):
     assert stated(name) is None, name
 csp = stated("content-security-policy")
 if surface == "dashboard":
@@ -447,6 +505,20 @@ value = stated("x-vibe-router-rtk-saved-bytes")
 assert value is None or canonical_int(value, True)
 latency = stated("x-vibe-router-latency-ms")
 assert latency is None or int(latency) <= 35000, latency
+date_value = stated("date")
+if date_value is not None:
+    parsed = time.strptime(
+        date_value, "%a, %d %b %Y %H:%M:%S GMT")
+    epoch = calendar.timegm(parsed)
+    assert abs(epoch - time.time()) <= 604800, date_value
+    assert date_value[:3] == ("Mon", "Tue", "Wed", "Thu",
+                              "Fri", "Sat", "Sun")[
+        time.gmtime(epoch).tm_wday], date_value
+length_value = stated("content-length")
+if length_value is not None:
+    assert surface != "stream", length_value
+    assert canonical_int(length_value), length_value
+    assert int(length_value) <= 16777216, length_value
 for name, vocab in (
         ("x-vibe-router-cache", ("HIT", "MISS")),
         ("x-vr-cache", ("HIT", "MISS")),
