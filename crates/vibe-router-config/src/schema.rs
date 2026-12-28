@@ -1941,7 +1941,26 @@ impl RouterConfig {
                     // role simply reports unavailable until the
                     // operator re-enables generation or repoints it.
                     let is_auto_model = vibe_router_core::is_auto_model(&rc.model);
-                    if !is_combo && !is_auto_model && self.model_known(&rc.model, &known).is_none()
+                    // A `:nitro` / `:floor` sort suffix on a
+                    // known base is a valid role spelling
+                    // (wave 140 batch B): ingress strips it
+                    // and sorts the base's chain, and
+                    // assignment judges the base, so the
+                    // config must not reject the route it
+                    // serves. A literal declared suffixed
+                    // name already passed above as itself;
+                    // a suffix on an unknown or chained
+                    // base stays rejected.
+                    let suffixed_base_known = vibe_router_core::ModelSortSuffix::parse(&rc.model)
+                        .is_some_and(|(base, _suffix)| {
+                            self.combos.iter().any(|c| c.name == base)
+                                || vibe_router_core::is_auto_model(base)
+                                || self.model_known(base, &known).is_some()
+                        });
+                    if !is_combo
+                        && !is_auto_model
+                        && !suffixed_base_known
+                        && self.model_known(&rc.model, &known).is_none()
                     {
                         return Err(ConfigError::invalid(format!(
                             "role `{name}` refers to unknown model or combo `{}`: {}",
@@ -4911,6 +4930,40 @@ id = "gpt-plain:free"
         // A genuinely unknown role model still rejects.
         let toml = format!("{MINIMAL_PROVIDER}[roles.code]\nmodel = \"auto/nope\"\n");
         assert!(RouterConfig::parse_str(&toml).is_err());
+    }
+
+    #[test]
+    fn sort_suffixed_role_models_parse_wave140() {
+        // Wave 140 batch B: a `:nitro` / `:floor` suffix
+        // on a known base is a valid request spelling
+        // ingress serves, so a role carrying one must
+        // load (assignment judges the base); a suffix on
+        // an unknown or chained base still rejects.
+        for model in [
+            "openai/gpt-x:nitro",
+            "openai/gpt-x:floor",
+            "auto/fast:nitro",
+        ] {
+            let toml = format!("{MINIMAL_PROVIDER}[roles.boss]\nmodel = \"{model}\"\n");
+            RouterConfig::parse_str(&toml)
+                .unwrap_or_else(|e| panic!("role model {model} must parse: {e}"));
+        }
+        let toml = format!(
+            "{MINIMAL_PROVIDER}[[combos]]\nname = \"spread\"\n\
+             models = [\"openai/gpt-x\"]\n[roles.boss]\nmodel = \"spread:floor\"\n"
+        );
+        RouterConfig::parse_str(&toml).expect("suffixed combo role parses");
+        for model in [
+            "openai/gpt-y:nitro",
+            "openai/gpt-x:nitro:floor",
+            "nope:nitro",
+        ] {
+            let toml = format!("{MINIMAL_PROVIDER}[roles.boss]\nmodel = \"{model}\"\n");
+            assert!(
+                RouterConfig::parse_str(&toml).is_err(),
+                "role model {model} must reject"
+            );
+        }
     }
 
     #[test]

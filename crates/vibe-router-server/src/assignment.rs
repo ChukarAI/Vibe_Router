@@ -184,6 +184,30 @@ fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
 
+/// The base name assignment judges for a model string
+/// (wave 140 batch B): a `:nitro` / `:floor` sort suffix
+/// is a request modifier ingress strips before routing,
+/// so a role carrying one on a declared model / combo /
+/// alias must judge the base it sorts -
+/// status, readiness, name, tier/quality, offer, and
+/// context beside the bare spelling, not unavailable
+/// with null metadata. Mirrors ingress exactly: a
+/// literal declared suffixed name judges itself, and
+/// a suffix on an unknown or chained base names
+/// nothing ingress would serve, so it stands as
+/// written and reads unavailable.
+fn assignment_base_name(model_str: &str, state: &AppState) -> String {
+    if state.registry.has_exact_model_name(model_str) {
+        return model_str.to_string();
+    }
+    if let Some((base, _suffix)) = vibe_router_core::ModelSortSuffix::parse(model_str) {
+        if state.registry.has_exact_model_name(base) {
+            return base.to_string();
+        }
+    }
+    model_str.to_string()
+}
+
 /// Resolvable concrete members behind a model string: an
 /// alias resolves to its target first, a combo expands to
 /// its concrete members, a concrete model is itself.
@@ -199,7 +223,9 @@ fn is_leap_year(year: i64) -> bool {
 /// would never contact. A concrete member whose provider
 /// is absent does not resolve and is likewise ignored.
 fn resolvable_members(model_str: &str, state: &AppState) -> Vec<String> {
-    let resolved = state.registry.resolve_alias(model_str);
+    let resolved = state
+        .registry
+        .resolve_alias(&assignment_base_name(model_str, state));
     if let Some(combo) = state.registry.combo(&resolved) {
         let mut seen: HashSet<&str> = HashSet::new();
         combo
@@ -771,6 +797,11 @@ fn model_snapshot(
     credential_cache: &CredentialCache,
     evidence_cache: &EvidenceCache,
 ) -> ModelSnapshot {
+    // Judge the sort-suffix base (wave 140 batch B):
+    // usage rows and health book the base ingress
+    // routed, never the suffixed spelling.
+    let base_name = assignment_base_name(model_str, state);
+    let model_str = base_name.as_str();
     let aggregates = persisted.aggregates;
     let aggregates_available = persisted.available;
     let SnapshotGates {
@@ -2179,7 +2210,9 @@ fn assignment_payload_sync(
     // name onto the alias entry; state the same here.
     let display_name = |model: &Option<String>| -> Option<String> {
         let model = model.as_ref()?;
-        let target = state.registry.resolve_alias(model);
+        let target = state
+            .registry
+            .resolve_alias(&assignment_base_name(model, state));
         models_list
             .iter()
             .find(|m| m.id == target)
@@ -2198,7 +2231,9 @@ fn assignment_payload_sync(
         let Some(model) = model.as_ref() else {
             return (None, None);
         };
-        let target = state.registry.resolve_alias(model);
+        let target = state
+            .registry
+            .resolve_alias(&assignment_base_name(model, state));
         let entry = models_list
             .iter()
             .find(|m| m.id == target)
@@ -2223,7 +2258,9 @@ fn assignment_payload_sync(
         let Some(model) = model.as_ref() else {
             return serde_json::Value::Null;
         };
-        let target = state.registry.resolve_alias(model);
+        let target = state
+            .registry
+            .resolve_alias(&assignment_base_name(model, state));
         let entry = models_list
             .iter()
             .find(|m| m.id == target)
@@ -3614,6 +3651,84 @@ mod tests {
         assert_eq!(v["roles"]["chat"]["name"], "P Model", "{v}");
         // A concrete role keeps its own stated name.
         assert_eq!(v["roles"]["code"]["name"], "P Model", "{v}");
+    }
+
+    /// Wave 140 batch B: a configured role carrying a
+    /// `:nitro` / `:floor` sort suffix is a valid request
+    /// spelling (ingress strips it and sorts the base's
+    /// chain), but assignment judged the suffixed string
+    /// as a literal name: a declared concrete model, a
+    /// combo, and an alias under the suffix all read
+    /// unavailable with name/tier/offer null and the
+    /// boss/code context defaulted, beside the same
+    /// routes bare reading ready with stated metadata.
+    /// The suffix is a request modifier, not a model:
+    /// assignment must judge the base it sorts, exactly
+    /// as ingress does (a literal declared suffixed id
+    /// still judges itself).
+    #[tokio::test]
+    async fn sort_suffixed_role_judges_base_wave140() {
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"P Model\"\ncontext = 424242\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"Q Model\"\ncontext = 111111\n\
+             [[combos]]\nname = \"chain\"\nmodels = [\"p/m\", \"q/m\"]\n\
+             [roles.boss]\nmodel = \"p/m:nitro\"\n\
+             [roles.code]\nmodel = \"chain:floor\"\n\
+             [roles.debug]\nmodel = \"p/m\"\n\
+             [roles.chat]\nmodel = \"p/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state.registry.set_alias("boss-alias", "p/m");
+        {
+            // An alias role is a runtime spelling (the
+            // file config cannot name a runtime alias);
+            // its suffixed form judges the target too.
+            let mut roles = state.roles.write();
+            let roles = roles.as_mut().expect("roles configured");
+            roles.debug.as_mut().expect("debug").model = "boss-alias:nitro".to_string();
+        }
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::Success);
+        let v = assignment_json(&state).await;
+        // Concrete suffixed role: same verdict/metadata
+        // as the bare chat control on the same route.
+        assert_eq!(v["roles"]["boss"]["model"], "p/m:nitro");
+        assert_eq!(v["roles"]["boss"]["status"], "ready", "{v}");
+        assert_eq!(
+            v["roles"]["boss"]["readiness"]["basis"], "observed_success",
+            "{v}"
+        );
+        assert_eq!(v["roles"]["boss"]["name"], "P Model", "{v}");
+        assert_eq!(v["roles"]["boss"]["context_window"], 424242, "{v}");
+        assert_eq!(v["roles"]["boss"]["context_window_defaulted"], false);
+        assert_eq!(v["roles"]["chat"]["status"], "ready", "{v}");
+        // Combo suffixed role: min member context, ready
+        // through the proven member.
+        assert_eq!(v["roles"]["code"]["status"], "ready", "{v}");
+        assert_eq!(v["roles"]["code"]["context_window"], 111111, "{v}");
+        assert_eq!(v["roles"]["code"]["context_window_defaulted"], false);
+        // Alias suffixed role: the alias target judges.
+        assert_eq!(v["roles"]["debug"]["status"], "ready", "{v}");
+        assert_eq!(v["roles"]["debug"]["name"], "P Model", "{v}");
+        assert_eq!(v["roles"]["debug"]["context_window"], 424242, "{v}");
+        // A chained suffix names nothing ingress would
+        // serve; it stays unavailable, never judged as
+        // its inner base.
+        {
+            let mut roles = state.roles.write();
+            let roles = roles.as_mut().expect("roles configured");
+            roles.boss.as_mut().expect("boss").model = "p/m:nitro:floor".to_string();
+        }
+        // Past the payload TTL, or the cached payload
+        // above answers this poll.
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["status"], "unavailable", "{v}");
     }
 
     #[tokio::test]
