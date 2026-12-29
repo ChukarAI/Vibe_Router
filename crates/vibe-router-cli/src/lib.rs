@@ -21143,6 +21143,188 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
     }
 
     #[test]
+    fn first_touch_wave153_proof_catalog_created_ceiling() {
+        // Wave 153 batch C: wave 151 floored every
+        // stated timestamp at either stated process
+        // start figure (health started_at, or the
+        // catalog created stating the same instant)
+        // and wave 152 added the ceiling twin, but
+        // the ceiling keyed on the health figure
+        // alone. With health stating no start, a
+        // catalog created at now beside a completion/
+        // responses/stream created, an assignment
+        // refreshed_at, a catalog observed_at_ms, or
+        // a usage ts_ms six days in the future scored
+        // proof 9/9, as did a catalog stating the
+        // process start itself six days ahead (the
+        // health-stated start is judged at most 300s
+        // ahead, created kept the week bound). The
+        // ceiling now keys on the same stated start
+        // as the floor, and created states the same
+        // bound whichever surface states it. Absent
+        // both figures keeps the week bound.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave153");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+now=$(date +%s)
+now=$((now - now % 3600 - 1800))
+future=$((now + 518400))
+past=$((now - 518400))
+future_ms=$((future * 1000))
+future_iso=$(python3 -c "import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))" "$future")
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models="{\"object\":\"list\",\"data\":[{\"id\":\"m\",\"object\":\"model\",\"created\":$now,\"tier\":\"strong\",\"latency_p50_ms\":1}]}"
+completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$now,\"completed_at\":$now,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health='{"status":"ok"}'
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream="data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+"
+case "$PROOF_STUB_MODE" in
+  completion_future)
+    completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}" ;;
+  responses_future)
+    responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$future,\"completed_at\":$future,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}" ;;
+  stream_future)
+    stream="data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+" ;;
+  refreshed_future)
+    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}" ;;
+  observed_future)
+    models="{\"object\":\"list\",\"data\":[{\"id\":\"m\",\"object\":\"model\",\"created\":$now,\"tier\":\"strong\",\"latency_p50_ms\":1,\"observed_limit\":{\"limit_requests\":1000000,\"remaining_requests\":999999,\"observed_at_ms\":$future_ms}}]}" ;;
+  usage_future)
+    usage="{\"rows\":[{\"request_id\":\"req-1\",\"ts_ms\":$future_ms,\"status\":200,\"error_code\":null,\"requested_model\":\"m\",\"operation\":\"chat\",\"provider\":\"stub\",\"prompt_tokens\":5,\"completion_tokens\":1}]}" ;;
+  created_future)
+    models="{\"object\":\"list\",\"data\":[{\"id\":\"m\",\"object\":\"model\",\"created\":$future,\"tier\":\"strong\",\"latency_p50_ms\":1}]}"
+    completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+    responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$future,\"completed_at\":$future,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+    stream="data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+"
+    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+    usage="{\"rows\":[{\"request_id\":\"req-1\",\"ts_ms\":$future_ms,\"status\":200,\"error_code\":null,\"requested_model\":\"m\",\"operation\":\"chat\",\"provider\":\"stub\",\"prompt_tokens\":5,\"completion_tokens\":1}]}" ;;
+  created_old_completion_future)
+    models="{\"object\":\"list\",\"data\":[{\"id\":\"m\",\"object\":\"model\",\"created\":$past,\"tier\":\"strong\",\"latency_p50_ms\":1}]}"
+    completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}" ;;
+  no_start_future)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+    completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}" ;;
+esac
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+if [ -n "$hdrs" ]; then
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+fi
+case "$url" in
+  */health/*) out=$health;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else printf '%s\n200' "$out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest catalog-created proof still passes 9/9: {text}"
+        );
+        let (ok, text) = run_proof("no_start_future");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "absent both start figures keeps the week bound: {text}"
+        );
+        for (mode, fail) in [
+            ("completion_future", "FAIL completion"),
+            ("responses_future", "FAIL responses"),
+            ("stream_future", "FAIL stream"),
+            ("refreshed_future", "FAIL catalog"),
+            ("observed_future", "FAIL catalog"),
+            ("usage_future", "FAIL usage"),
+            ("created_future", "FAIL catalog"),
+            ("created_old_completion_future", "FAIL completion"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(fail),
+                "{mode} must fail with \"{fail}\": {text}"
+            );
+        }
+        // demo.sh twins (static): the same-machine demo
+        // already ceilings catalog created at this
+        // clock plus 300s.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.contains("946684800 <= m[\"created\"]"),
+            "demo judges catalog created"
+        );
+        assert!(
+            !demo.contains("_time.time() + 604800"),
+            "demo keeps no week ceiling"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn loopback_host_trailing_dot_wave85() {
         // Wave 85 batch B: `localhost.` (FQDN root dot) was
         // treated as remote by the admin CLI, refusing the
