@@ -304,7 +304,7 @@ wave; no build was run):
 
 | Figure | Value | Source |
 |---|---|---|
-| Tests listed | 3071 (adjusted 3070 pass, 1 sandbox UDP-loopback environmental fail; one heartbeat timing flake green isolated) | wave-149 batch D full run |
+| Tests listed | 3073 (3072 pass, 1 sandbox UDP-loopback environmental fail, no flake) | wave-150 full run |
 | Binary | 19,630,328 bytes (19.63 MB / 18.72 MiB), sha256 `192f0c87…22ad1`, x86_64 Linux stripped, glibc-dynamic | wave 149; size re-verified on disk wave 150 |
 | Rust | 334,995 lines (crates `.rs`) | wave 149; re-counted wave 150 |
 | Catalog at deploy | 63 entries, tier 23 (strong 7), latency 53, offer 54 | wave-149 deploy; feed-dependent snapshot, never a fixed inventory |

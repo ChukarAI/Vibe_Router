@@ -1555,8 +1555,7 @@ Commands:
 ## Testing & Quality
 
 Vibe Router maintains a test suite across all crates. As of the
-wave-149 rehearsal (2026-12-29) it lists 3071 tests (adjusted
-3070 pass; the one remaining failure is a sandbox UDP-loopback
+wave-150 rehearsal (2026-12-29) it lists 3073 tests (3072 pass; the one remaining failure is a sandbox UDP-loopback
 test that cannot run in that environment), with `clippy
 -D warnings` and `fmt --check` clean:
 
