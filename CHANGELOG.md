@@ -6,6 +6,28 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 148 numbers/deploy** (owner queue item 3,
+  upstream instability proof): binary 19,630,200 bytes
+  (19.63 MB / 18.72 MiB, sha256
+  `737d9f48...e2a4b`), 3068 tests listed
+  (batch D full run 3067 pass, 1 fail: sandbox
+  UDP-loopback environmental only, no flakes;
+  adjusted 3067 pass, 1 environmental fail), local
+  models 62 entries (22 stated tier: strong 7; 52
+  latency p50, 53 offer), Rust 334,657 lines
+  (crates .rs). Pooled HTML auth-wall 404/410 now
+  skips siblings in-walk at provider scope (BOM HTML
+  stripped); cooling proven yields to ready proven
+  and credential-dead yields to cooling proven and
+  in the heuristic fallback; catalog tier-only
+  changes bump the assignment generation; README,
+  example config, and dashboard (en/fa) state plainly
+  that free upstreams are not stable capacity.
+  Local deploy runs the wave-148 binary (sha256
+  verified): assignment 200, models 200, all roles
+  ready `observed_success`, readiness 200; one
+  bounded `daily-free` completion answered exact OK
+  in 2.34s. External VM sync in the wave-148 delta.
 - **Wave 147 numbers/deploy** (owner queue item 2,
   deferred decisions): binary 19,624,952 bytes
   (19.62 MB / 18.71 MiB, sha256
