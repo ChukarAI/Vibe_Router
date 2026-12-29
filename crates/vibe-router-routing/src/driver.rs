@@ -2007,7 +2007,12 @@ where
                         outcome
                     };
                     if matches!(outcome, Outcome::Fallback(_)) {
-                        let recorded = if selected.provider_pool_less {
+                        // Wave 148 batch A: the dead
+                        // gateway keeps provider scope
+                        // pooled, generating-walk parity.
+                        let recorded = if selected.provider_pool_less
+                            || vibe_router_core::is_non_json_gateway_detail(effective, &detail)
+                        {
                             outcome
                         } else {
                             outcome.downgrade_to_model_scope()
@@ -5700,10 +5705,24 @@ where
                 | 451
                 | 500..=599
         ) && vibe_router_core::is_clear_account_wording(&detail);
+        // Wave 148 batch A: a non-JSON 404/410 dead
+        // gateway (HTML auth wall, kilo shape) on a pooled
+        // provider never rotates keys (not a key fault), so
+        // rotation-exhaustion evidence never arrives and
+        // every sibling burned an attempt on the same dead
+        // endpoint. The gateway fact is key-independent:
+        // siblings skip in-walk like clear-account, and the
+        // health record keeps provider scope below (no key
+        // or account behind the endpoint can serve), unlike
+        // a pooled quota verdict whose other keys may.
+        let dead_gateway = vibe_router_core::is_non_json_gateway_detail(envelope_status, &detail);
         let quota_dead_reopen = match &outcome {
             Outcome::Fallback(f)
                 if f.is_provider_scope()
-                    && (cand.provider_pool_less || rotation_exhausted || clear_account) =>
+                    && (cand.provider_pool_less
+                        || rotation_exhausted
+                        || clear_account
+                        || dead_gateway) =>
             {
                 let wait = f
                     .cooldown
@@ -5715,8 +5734,11 @@ where
         };
         // Health provider cooling is single-account only: a
         // multi-key pooled provider's other keys/accounts
-        // may still serve.
-        let recorded = if cand.provider_pool_less {
+        // may still serve. The dead gateway above is the
+        // exception (wave 148 batch A): the endpoint itself
+        // answered, so no key/account behind it can serve
+        // and assignment must not recommend a sibling.
+        let recorded = if cand.provider_pool_less || dead_gateway {
             outcome.clone()
         } else {
             outcome.clone().downgrade_to_model_scope()

@@ -6951,6 +6951,153 @@ async fn pooled_402_next_execute_uses_other_key_wave147() {
     assert_eq!(mock.request_count(), 3, "all-cooling pool sends nothing");
 }
 
+/// Wave 148 batch A (upstream instability): the dead
+/// second OpenRouter key shape. OpenRouter states a
+/// deleted/invalid key as 401 `User not found.` with a
+/// numeric code, no invalid-key wording. Arm 1: the dead
+/// key rotates to its healthy sibling inside the same
+/// execute, stays retired, and the pool still reads
+/// credential-servable (assignment may recommend the
+/// model; one dead key must not strand it). Arm 2: the
+/// first key is quota-dead (free allowance reached,
+/// hours-long stated wait) and the second is the dead
+/// key: the walk ends fast at the 401 with both keys
+/// cooling, the pool reads Cooling (assignment must not
+/// recommend it), and the next execute refuses locally
+/// sending nothing.
+#[tokio::test]
+async fn dead_second_key_user_not_found_wave148() {
+    // Arm 1: dead key first, healthy sibling serves.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            401,
+            r#"{"error":{"message":"User not found.","code":401}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "sibling key serves: {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 2, "one dead-key send, one serve");
+    let provider = registry.provider("mock").unwrap();
+    assert_eq!(provider.key_pool.healthy_keys(), 1, "dead key retired");
+    assert_eq!(
+        provider.credential_servability(),
+        crate::CredentialServability::Servable,
+        "one healthy key keeps the model recommendable"
+    );
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    assert_eq!(mock.request_count(), 3, "dead key never re-contacted");
+
+    // Arm 2: quota-dead first key, dead second key.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            429,
+            r#"{"error":{"message":"free allowance has been reached, retry in 9 hours","code":"quota_exceeded"}}"#
+                .into(),
+        ),
+        crate::mock::Reply::Json(
+            401,
+            r#"{"error":{"message":"User not found.","code":401}}"#.into(),
+        ),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone());
+    let start = std::time::Instant::now();
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "fast bounded terminal: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 401, .. }),
+        "dead second key surfaces: {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 2, "each key tried exactly once");
+    let provider = registry.provider("mock").unwrap();
+    assert_eq!(provider.key_pool.healthy_keys(), 0, "both keys cooling");
+    match provider.credential_servability() {
+        crate::CredentialServability::Cooling(reopen) => {
+            assert!(
+                reopen > Duration::ZERO && reopen <= Duration::from_secs(1800),
+                "bounded reopen: {reopen:?}"
+            );
+        }
+        other => panic!("credential-dead pool must read Cooling, got {other:?}"),
+    }
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NoCredential);
+            assert!(e.retry_after.is_some(), "earliest reopen stated");
+        }
+        other => panic!("expected local refusal, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 2, "all-cooling pool sends nothing");
+}
+
+/// Wave 148 batch A: a pooled HTML 404 (kilo auth-wall
+/// shape, BOM-prefixed twin included) is a gateway fault,
+/// not a key fault: exactly one send, no key rotation, no
+/// key mark, and the body reaches the driver as the
+/// router-generated non-JSON detail the sibling skip and
+/// provider health scope judge. Retiring keys for it
+/// would bench healthy credentials behind a dead endpoint.
+#[tokio::test]
+async fn pooled_html_404_marks_no_key_wave148() {
+    for body in [
+        "<!DOCTYPE html><html><head><title>Sign in</title></head></html>",
+        "\u{feff}<!DOCTYPE html><html><head><title>Sign in</title></head></html>",
+    ] {
+        let mock = MockUpstream::sequence(vec![crate::mock::Reply::Json(404, body.into())]).await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let upstream = HttpUpstream::new(registry.clone());
+        let resp = upstream
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        match &resp {
+            UpstreamResponse::Json { status, body, .. } => {
+                assert_eq!(*status, 404);
+                assert_eq!(
+                    vibe_router_core::error_detail(body, 404),
+                    "upstream returned a non-JSON error response (HTTP 404)",
+                    "detail is the gateway sentence, never raw markup"
+                );
+            }
+            other => panic!("expected Json 404, got {other:?}"),
+        }
+        assert_eq!(mock.request_count(), 1, "no key rotation on a gateway 404");
+        let provider = registry.provider("mock").unwrap();
+        assert_eq!(
+            provider.key_pool.healthy_keys(),
+            2,
+            "no key marked for a gateway fault"
+        );
+        assert_eq!(
+            provider.credential_servability(),
+            crate::CredentialServability::Servable,
+            "credentials stay servable; health carries the gateway verdict"
+        );
+    }
+}
+
 /// Wave 91 batch A (M3): a quota/account 401/403 cools
 /// the tried key by the hinted path (stated wait, no
 /// AuthFailed event) and rotates; a generic invalid-key

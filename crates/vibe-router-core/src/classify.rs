@@ -40949,6 +40949,24 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         .any(|needle| needle_at_token_start(&lower, needle))
 }
 
+/// Whether a classifier detail is the router-generated
+/// non-JSON gateway sentence for this status (wave 89
+/// batch B2, shared wave 148 batch A): an HTML auth-wall /
+/// dead-gateway 404/410 page replaced by
+/// [`error_detail`]. The phrase is not upstream
+/// vocabulary, so matching it (status included) matches a
+/// router-stated fact: the gateway itself answered, every
+/// sibling model behind the same endpoint shares the
+/// fault, and no key rotation can change it. A JSON
+/// model-not-found keeps the provider's own wording and
+/// never carries the phrase.
+pub fn is_non_json_gateway_detail(status: u16, detail: &str) -> bool {
+    matches!(status, 404 | 410)
+        && detail.to_ascii_lowercase().contains(&format!(
+            "upstream returned a non-json error response (http {status})"
+        ))
+}
+
 /// The classifier-facing detail text for an upstream
 /// error body, shared by every layer that meets one
 /// (wave 91 batch A, H1): the driver pre-stream, the
@@ -40990,7 +41008,15 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
     // straddling the cap would otherwise leave a partial
     // tail too short for the prefix rule to catch.
     let clean = |s: &str| -> String {
-        if s.trim_start().starts_with('<') {
+        // Wave 148 batch A: a UTF-8 BOM before the markup
+        // (some gateways/CDNs emit one) is not whitespace,
+        // so the page read as plain text, booked model
+        // scope, and leaked raw markup into the detail.
+        if s.trim_start()
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with('<')
+        {
             format!("upstream returned a non-JSON error response (HTTP {status})")
         } else {
             truncate(&scrub_upstream_error_message(s))

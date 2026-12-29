@@ -53,15 +53,16 @@ use vibe_router_core::{
     gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_account_billing_wording,
     is_auth_verdict_on_pacing_envelope, is_auth_wording, is_clear_account_wording,
     is_content_filter_error, is_content_filter_only_wording, is_context_overflow_only_wording,
-    is_dead_model_only_wording, is_overloaded_wording, is_permission_wording,
-    is_quota_account_wording, is_quota_wording, is_rate_limit_wording, key_cooldown_floor,
-    key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable, openai_choice_error,
-    openai_choice_error_finished, openai_choice_usable, read_canonical_usage, scrub_exact_secrets,
-    scrub_upstream_error_message, token_field_unreadable, transient_upstream_status,
-    typed_numeric_status, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
-    HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
-    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
-    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    is_dead_model_only_wording, is_non_json_gateway_detail, is_overloaded_wording,
+    is_permission_wording, is_quota_account_wording, is_quota_wording, is_rate_limit_wording,
+    key_cooldown_floor, key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable,
+    openai_choice_error, openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
+    scrub_exact_secrets, scrub_upstream_error_message, token_field_unreadable,
+    transient_upstream_status, typed_numeric_status, Auth, ChoiceFrameMode, ChoiceTracker,
+    ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart, Outcome, PostTerminalBound,
+    ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
+    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
+    UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, parse_retry_after_ms_value, HealthState, ObservedLimit,
@@ -6227,6 +6228,13 @@ impl StreamCompletion {
         // loop: generic 401/403 retire, quota/clear-account
         // wording and 429 cool hinted (wave 91 batch A).
         let upstream_status = typed.as_ref().map(|t| t.status);
+        // Wave 148 batch A: a mid-stream non-JSON 404/410
+        // dead gateway keeps provider health scope even
+        // pooled, pre-stream parity (the endpoint answered;
+        // no key behind it can serve).
+        let dead_gateway = typed
+            .as_ref()
+            .is_some_and(|t| is_non_json_gateway_detail(t.status, &t.detail));
         let prev_level = self
             .health
             .as_ref()
@@ -6457,7 +6465,7 @@ impl StreamCompletion {
             .guard
             .as_ref()
             .is_none_or(|guard| guard.pool().total_keys() <= 1);
-        let outcome = if single_account {
+        let outcome = if single_account || dead_gateway {
             outcome
         } else {
             outcome.downgrade_to_model_scope()

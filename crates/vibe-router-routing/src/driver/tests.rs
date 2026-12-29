@@ -1054,6 +1054,209 @@ async fn non_json_404_410_gateway_sibling_skipped() {
 }
 
 #[tokio::test]
+async fn pooled_non_json_gateway_sibling_skipped_wave148() {
+    // Wave 148 batch A (upstream instability): the kilo
+    // HTML auth-wall 404/410 on a POOLED provider. The
+    // transport never rotates keys on a 404 (not a key
+    // fault), so no rotation-exhaustion evidence ever
+    // arrives, and the non-JSON detail is not clear-account
+    // wording: every pooled sibling burned an attempt on
+    // the same dead gateway. The gateway fact is
+    // key-independent (same endpoint, every key), so the
+    // sibling skips in-walk exactly as pool-less, and the
+    // distinct provider serves within cap 2. A pooled JSON
+    // model-not-found keeps sibling contact (guard below).
+    for status in [404, 410] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "x".to_string(),
+            vec![Script::Json(
+                status,
+                serde_json::Value::String(
+                    "<!DOCTYPE html><html><head><title>Sign in</title></head></html>".to_string(),
+                ),
+            )],
+        );
+        scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+        scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+        let registry = Arc::new(MapRegistry::new(chains));
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(1800),
+        ));
+        let r = Router::new(
+            registry,
+            health.clone(),
+            Arc::new(TestClassifier),
+            upstream.clone(),
+            Policy {
+                max_attempts: 2,
+                ..quick_policy()
+            },
+        );
+        let (routed, explain) = explained(&r, chain_body()).await;
+        let routed = routed.expect("distinct provider serves");
+        assert_eq!(routed.candidate.model, "b/z", "status {status}");
+        assert!(
+            !health.peek("a/y").is_ready(),
+            "status {status}: dead gateway cools the provider, \
+             so assignment cannot recommend the sibling next request"
+        );
+        assert_eq!(
+            upstream.calls.load(Ordering::SeqCst),
+            2,
+            "status {status}: pooled dead-gateway sibling not contacted"
+        );
+        assert!(
+            outcomes(&explain).contains(&"blocked_cooldown"),
+            "status {status}: sibling explained blocked_cooldown: {:?}",
+            outcomes(&explain)
+        );
+    }
+    // Guard: pooled JSON model-not-found is one model gone;
+    // the sibling still gets its attempt and serves.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(404, err_body("model_not_found: gone"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let routed = r.route(chain_body()).await.expect("sibling serves");
+    assert_eq!(routed.candidate.model, "a/y");
+}
+
+#[tokio::test]
+async fn bom_html_404_gateway_sibling_skipped_wave148() {
+    // Wave 148 batch A: an HTML auth page prefixed with a
+    // UTF-8 BOM (some gateways/CDNs emit one) did not read
+    // as markup, so the raw page became the classifier
+    // detail, the 404 booked model scope, and every
+    // sibling burned an attempt on the dead gateway (and
+    // raw markup reached the client-facing detail). It is
+    // the same non-JSON gateway verdict as the bare page.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            404,
+            serde_json::Value::String(
+                "\u{feff}<!DOCTYPE html><html><head><title>Sign in</title></head></html>"
+                    .to_string(),
+            ),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) = explained(&r, chain_body()).await;
+    let routed = routed.expect("distinct provider serves");
+    assert_eq!(routed.candidate.model, "b/z");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "BOM HTML sibling not contacted"
+    );
+    assert!(
+        outcomes(&explain).contains(&"blocked_cooldown"),
+        "sibling explained blocked_cooldown: {:?}",
+        outcomes(&explain)
+    );
+}
+
+#[tokio::test]
+async fn quota_dead_chain_terminal_no_paid_leak_wave148() {
+    // Wave 148 batch A pin: daily-free head states its
+    // allowance reached with an hours-long wait, its
+    // sibling shares the dead allowance, and the only
+    // other member is paid while the budget gate is over
+    // cap. The walk must end in a fast bounded terminal
+    // error: one contacted send total, the cooling
+    // sibling and the paid candidate never contacted, and
+    // a sane bounded Retry-After (never the raw stated
+    // wait past the clamp, never zero).
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(true)));
+    metadata.insert("a/y".to_string(), (None, None, Some(true)));
+    metadata.insert("b/z".to_string(), (None, None, Some(false)));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            429,
+            err_body("quota_exceeded: your free allowance has been reached, retry in 9 hours"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_metadata(metadata)
+            .with_pool_less_providers(vec!["a".to_string()]),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    )
+    .with_budget_gate(Arc::new(FixedBudget(true)));
+    let start = std::time::Instant::now();
+    let err = r.route(chain_body()).await.expect_err("terminal error");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "fast terminal, no stated-wait sleep: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "only the quota-dead head contacted; sibling and paid never"
+    );
+    assert_eq!(err.status(), 429, "{}", err.message());
+    let retry_after = err.retry_after_secs().expect("bounded retry-after");
+    assert!(
+        (1..=86_400).contains(&retry_after),
+        "retry-after bounded: {retry_after}"
+    );
+}
+
+#[tokio::test]
 async fn json_invalid_model_sibling_still_contacted() {
     // Batch B2 guard: a JSON model-not-found 404 (and the
     // same fault as an invalid-model 400) is this

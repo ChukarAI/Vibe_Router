@@ -54,9 +54,10 @@ use std::time::Duration;
 use vibe_router_core::{
     floor_fallback_cooldown, is_auth_wording, is_content_filter_only_wording,
     is_context_overflow_only_wording, is_context_overflow_wording, is_dead_model_only_wording,
-    is_invalid_model_wording, is_overloaded_wording, is_permission_wording, is_rate_limit_wording,
-    needle_at_token_start, parse_stated_wait, transient_upstream_status,
-    with_normalized_code_segments, CooldownScope, ErrorClassifier, Fallback, Outcome, RetryHint,
+    is_invalid_model_wording, is_non_json_gateway_detail, is_overloaded_wording,
+    is_permission_wording, is_rate_limit_wording, needle_at_token_start, parse_stated_wait,
+    transient_upstream_status, with_normalized_code_segments, CooldownScope, ErrorClassifier,
+    Fallback, Outcome, RetryHint,
 };
 
 use crate::schema::{
@@ -1252,10 +1253,10 @@ fn is_billing_wording(lower: &str) -> bool {
 /// The HTML 404/410 is the gateway itself answering, so
 /// every sibling behind it shares the fault.
 fn is_non_json_gateway_wording(status: u16, lower: &str) -> bool {
-    matches!(status, 404 | 410)
-        && lower.contains(&format!(
-            "upstream returned a non-json error response (http {status})"
-        ))
+    // Shared core verdict (wave 148 batch A): the driver
+    // and stream completion judge the same sentence for
+    // the pooled sibling skip and provider health scope.
+    is_non_json_gateway_detail(status, lower)
 }
 
 /// The cooldown scope a default/builtin verdict carries for
