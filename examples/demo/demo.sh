@@ -1199,9 +1199,51 @@ for m in resp["data"]:
     if members is not None:
         assert owned in ("combo", "alias"), resp
         assert all(x in by_id for x in members), resp
+        # Wave 147 batch C (proof.sh twin): a combo
+        # member is concrete, never a combo/alias.
+        if owned == "combo":
+            assert all(
+                by_id[x].get("owned_by")
+                not in ("combo", "alias")
+                for x in members), resp
     caps = m.get("capabilities") or []
     assert "tools" not in caps or m.get("supports_tools") is True, resp
     assert "vision" not in caps or m.get("supports_vision") is True, resp
+    # Wave 147 batch C (proof.sh twin): the
+    # measured/stated block boundary, a quality
+    # source beside no tier/score, regions outside
+    # normal form, and supports true beside a
+    # capability list stating neither completed
+    # the demo beside the demo ids.
+    if type(m.get("success_samples")) is int:
+        assert (m["success_samples"] > 0) == (
+            m.get("latency_p50_ms") is not None), resp
+    else:
+        assert m.get("latency_p50_ms") != 0, resp
+        _rate = m.get("success_rate")
+        if type(_rate) in (int, float):
+            assert abs(_rate * 1000
+                       - round(_rate * 1000)) < 0.000001, resp
+        assert m.get("samples") != 0, resp
+        if owned not in ("combo", "alias"):
+            assert not (
+                m.get("samples") is not None
+                and m.get("latency_p50_ms") is None
+                and _rate is None), resp
+    if m.get("quality_source") is not None:
+        assert m.get("tier") is not None or \
+            m.get("quality_score") is not None, resp
+    _regions = (m.get("data_policy") or {}).get("regions")
+    if isinstance(_regions, list):
+        assert _regions == sorted({
+            str(r).strip().lower() for r in _regions}), resp
+        assert all(r == str(r).strip().lower()
+                   for r in _regions), resp
+    if isinstance(m.get("capabilities"), list):
+        if m.get("supports_tools") is True:
+            assert "tools" in m["capabilities"], resp
+        if m.get("supports_vision") is True:
+            assert "vision" in m["capabilities"], resp
     price = m.get("price_micros")
     offer = m.get("offer") or {}
     if isinstance(price, dict):
@@ -1400,6 +1442,20 @@ for m in resp["data"]:
         continue
     _members = m.get("models")
     if _members is None:
+        # Wave 147 batch C (proof.sh twin): copied
+        # figures beside a stated null rpm_used.
+        if "rpm_used" in m and m.get("rpm_used") is None:
+            assert all(m.get(_f) is None for _f in (
+                "name", "effort_levels",
+                "context_length", "max_output",
+                "supports_tools", "supports_vision",
+                "free", "price_micros",
+                "unit_price_micros", "tier",
+                "quality_score", "quality_source",
+                "data_policy", "offer",
+                "latency_p50_ms", "success_rate",
+                "samples")), resp
+            assert not m.get("capabilities"), resp
         continue
     _target = next(
         (c for c in _combos

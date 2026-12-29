@@ -2471,6 +2471,17 @@ try:
         if members is not None:
             assert owned in ("combo", "alias"), m
             assert all(x in by_id for x in members), m
+            # Wave 147 batch C: a combo member is a
+            # concrete provider/model, never another
+            # combo or an alias (validation rejects
+            # both, and the generated auto chains are
+            # combos), yet a combo naming either as
+            # its member scored 9/9.
+            if owned == "combo":
+                assert all(
+                    by_id[x].get("owned_by")
+                    not in ("combo", "alias")
+                    for x in members), m
         caps = m.get("capabilities") or []
         if "tools" in caps:
             assert m.get("supports_tools") is True, m
@@ -2601,6 +2612,55 @@ try:
             assert type(m.get("samples")) is int \
                 and m["samples"] >= 1, m
             assert m.get("success_rate") is not None, m
+        # Wave 147 batch C: the measured/stated block
+        # boundary itself was unjudged beside the
+        # figures inside each block, so a measured
+        # block stating successes beside a null
+        # latency (the median of those successes) or
+        # zero successes beside a stated latency, a
+        # stated block with a zero p50 (dropped at
+        # ingest, never advertised), a success rate
+        # off the milli grid stated rates state on,
+        # samples resting on no figure or on zero
+        # evidence, a quality source beside no tier
+        # or score it could source, regions outside
+        # the trimmed/lowercase/sorted normal form,
+        # and supports_tools/vision true beside a
+        # capability list stating neither (ingest
+        # folds the tri-state into the list) each
+        # scored 9/9. A combo/alias may state samples
+        # alone (members stating different figures
+        # aggregate to samples only), so that one
+        # relation judges concrete entries only.
+        if type(m.get("success_samples")) is int:
+            assert (m["success_samples"] > 0) == (
+                m.get("latency_p50_ms") is not None), m
+        else:
+            assert m.get("latency_p50_ms") != 0, m
+            _rate = m.get("success_rate")
+            if type(_rate) in (int, float):
+                assert abs(_rate * 1000
+                           - round(_rate * 1000)) < 0.000001, m
+            assert m.get("samples") != 0, m
+            if owned not in ("combo", "alias"):
+                assert not (
+                    m.get("samples") is not None
+                    and m.get("latency_p50_ms") is None
+                    and _rate is None), m
+        if m.get("quality_source") is not None:
+            assert m.get("tier") is not None or \
+                m.get("quality_score") is not None, m
+        _regions = (m.get("data_policy") or {}).get("regions")
+        if isinstance(_regions, list):
+            assert _regions == sorted({
+                str(r).strip().lower() for r in _regions}), m
+            assert all(r == str(r).strip().lower()
+                       for r in _regions), m
+        if isinstance(m.get("capabilities"), list):
+            if m.get("supports_tools") is True:
+                assert "tools" in m["capabilities"], m
+            if m.get("supports_vision") is True:
+                assert "vision" in m["capabilities"], m
         if (m.get("ttft_p50_ms") is not None
                 or m.get("throughput_p50_tps_milli")
                 is not None):
@@ -2805,6 +2865,27 @@ try:
             continue
         _members = m.get("models")
         if _members is None:
+            # Wave 147 batch C: an alias stating no
+            # members resolves to a concrete target
+            # (a combo target copies its member list
+            # above), and the alias of a concrete target
+            # reads its rpm state as a number; copied
+            # figures beside a null rpm_used state a
+            # target that both resolved and did not,
+            # and scored 9/9. A dangling alias states
+            # no copied figures at all.
+            if "rpm_used" in m and m.get("rpm_used") is None:
+                assert all(m.get(_f) is None for _f in (
+                    "name", "effort_levels",
+                    "context_length", "max_output",
+                    "supports_tools", "supports_vision",
+                    "free", "price_micros",
+                    "unit_price_micros", "tier",
+                    "quality_score", "quality_source",
+                    "data_policy", "offer",
+                    "latency_p50_ms", "success_rate",
+                    "samples")), m
+                assert not m.get("capabilities"), m
             continue
         _target = next(
             (c for c in _combos
@@ -4173,6 +4254,97 @@ def clean_row(r):
                     type(a.get("sends")) is int and \
                     a["sends"] < 1:
                 return False
+    # Wave 147 batch C: the attempt outcome was
+    # judged as a label beside its own fields, so a
+    # blocked/skipped/demoted attempt stating it
+    # contacted upstream (with sends, a status, or
+    # a verdict no no-contact entry books), a
+    # verdict naming the health booking of another outcome
+    # booking (client_error on a failed attempt,
+    # fallback on a client error), a serve after a
+    # terminal client error or a not-tried tail
+    # entry, a member_budget_exhausted stated
+    # false (serialized only when true) or true on
+    # the served attempt (the bound ended that
+    # attempt), a chain_len of zero beside the
+    # candidate that served, and a combo strategy
+    # beside no combo it could strategize each
+    # scored 9/9.
+    route = r.get("route")
+    if isinstance(route, dict):
+        if route.get("chain_len") == 0 and (
+                route.get("served") is not None
+                or route.get("attempts")):
+            return False
+        if route.get("combo_strategy") is not None and \
+                route.get("combo") is None and \
+                r.get("combo") is None:
+            return False
+        if isinstance(route.get("attempts"), list):
+            _no_contact = (
+                "blocked_cooldown", "blocked_rate_limited",
+                "skipped_budget", "skipped_capability",
+                "skipped_data_policy",
+                "skipped_price_ceiling",
+                "skipped_provider_preference",
+                "skipped_require_parameters",
+                "demoted_capability", "demoted_context",
+                "demoted_modality",
+                "not_tried_attempt_cap",
+                "not_tried_deadline")
+            _verdicts = {
+                "served": (None, "success"),
+                "failed": (None, "fallback",
+                           "failover_no_cooldown",
+                           "timed_out"),
+                "client_error": (None, "client_error"),
+                "context_overflow": (None,
+                                     "context_overflow"),
+                "malformed": (None,),
+                "format_mismatch": (None,),
+            }
+            _terminal = False
+            for a in route["attempts"]:
+                if not isinstance(a, dict):
+                    continue
+                outcome = a.get("outcome")
+                if _terminal and outcome == "served":
+                    return False
+                if outcome in ("client_error",
+                               "not_tried_attempt_cap",
+                               "not_tried_deadline"):
+                    _terminal = True
+                if outcome in _no_contact:
+                    if a.get("contacted") is True:
+                        return False
+                    if type(a.get("sends")) is int and \
+                            a["sends"] != 0:
+                        return False
+                    if a.get("status") is not None:
+                        return False
+                    if a.get("verdict") is not None:
+                        return False
+                elif outcome in _verdicts:
+                    if a.get("verdict") not in \
+                            _verdicts[outcome]:
+                        return False
+                if a.get("member_budget_exhausted") \
+                        is False:
+                    return False
+                if a.get("member_budget_exhausted") \
+                        is True and outcome == "served":
+                    return False
+    if r.get("combo_strategy") is not None and \
+            r.get("combo") is None and not (
+                isinstance(route, dict)
+                and route.get("combo") is not None):
+        return False
+    if isinstance(route, dict) and \
+            r.get("combo_strategy") is not None and \
+            route.get("combo_strategy") is not None and \
+            r.get("combo_strategy") != \
+            route.get("combo_strategy"):
+        return False
     return True
 matching = [r for r in rows
             if isinstance(r, dict) and r.get("request_id") == want]
