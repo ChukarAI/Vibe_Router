@@ -73,6 +73,15 @@
   - `CHANGELOG.md` preamble (see above) and
     `ARCHITECTURE.md` status line ("v0.1, pre-1.0; 1.0.0 in
     preparation").
+  - `install.sh` / `install.ps1` usage note: drop the
+    "until 1.0.0 is published, build from source" sentence
+    once 1.0.0 is published. The runtime refusal of the
+    old v0.1.0 on the default GitHub base (wave 149 batch
+    B: resolving "latest" to it, or pinning it, is refused
+    by name before any download instead of a 404 that
+    reads like a stall; a mirror/local rehearsal archive
+    labelled 0.1.0 still installs via
+    `VIBE_ROUTER_BASE_URL`) is timeless and stays.
 - Tag `v1.0.0` triggers `.github/workflows/release.yml` (5 targets:
   linux x86_64 on pinned `ubuntu-24.04` — glibc 2.39 floor — and
   arm64, macOS x86_64 on `macos-15-intel` and arm64, windows
@@ -249,6 +258,28 @@ publish**. Results, with the exact commands:
   ~16.5 MB. The CHANGELOG `## Unreleased` section is the
   1.0.0 section in waiting — not dated as released; the
   rename above stays a release-wave step.
+
+Wave 149 batch B stranger rehearsal (2026-12-29, queue
+item 4): every surface that can name the old v0.1.0 was
+re-checked without deleting or marking the release
+(owner gate). README leads with the install-honesty note
+and "(from 1.0.0)" one-liner headings; the opening
+"(pre-1.0, v0.1.0)" and example banner match the current
+pre-bump binary; `update --check` against v0.1.0 says
+"no newer release (latest published release 0.1.0)",
+never "up to date", but does not name that the old
+release carries no installer assets (CLI wording, not
+changed here). The installers were the weak surface:
+help said only "default: latest release" and a resolved
+or pinned v0.1.0 printed "Downloading Vibe Router
+0.1.0" before a 404 blaming unpublished assets or a
+stall; both scripts now state the old release in help
+and refuse it by name before any download on the
+default GitHub base (mirror/local rehearsal unaffected).
+Installer dry paths re-verified locally (checksum
+install, tampered archive refused, staged-version guard
+refused); `install.ps1` and Docker remain suitable-
+machine checks (neither runtime exists in this VM).
 
 Still owner-gated, in order: (1) live proof with owner keys
 (`scripts/proof.sh` against the live instance + Codex

@@ -7,6 +7,13 @@
 #   VIBE_ROUTER_VERSION      version to install (default: latest release)
 #   VIBE_ROUTER_INSTALL_DIR  install directory (default: %LOCALAPPDATA%\VibeRouter\bin)
 #   VIBE_ROUTER_BASE_URL     release-asset base URL (mirrors / local testing)
+#
+# The old v0.1.0 release predates the installer assets
+# (the first release with them is 1.0.0; its single
+# Windows zip is a pre-installer layout) and cannot be
+# installed by this script from GitHub; it is refused
+# by name before any download. A mirror/local rehearsal
+# archive still installs via VIBE_ROUTER_BASE_URL.
 $ErrorActionPreference = "Stop"
 
 # Argument contract first (wave 119 batch C,
@@ -29,6 +36,13 @@ overrides:
   VIBE_ROUTER_VERSION      version to install (default: latest release)
   VIBE_ROUTER_INSTALL_DIR  install directory (default: %LOCALAPPDATA%\VibeRouter\bin)
   VIBE_ROUTER_BASE_URL     release-asset base URL (mirrors / local testing)
+
+The old v0.1.0 release predates the installer assets
+(the first release with them is 1.0.0) and cannot be
+installed by this script from GitHub; until 1.0.0 is
+published, build from source instead (see README
+Install). A mirror/local rehearsal archive still
+installs via VIBE_ROUTER_BASE_URL.
 "@
         return
     }
@@ -122,7 +136,9 @@ if ($ProcessorArch -and $ProcessorArch -ne "AMD64") {
 }
 
 $Version = $env:VIBE_ROUTER_VERSION
+$VersionResolvedLatest = $false
 if (-not $Version) {
+    $VersionResolvedLatest = $true
     # Bounded (wave 126 batch C, install.sh parity):
     # Invoke-WebRequest without -TimeoutSec waits
     # indefinitely on a stalled connection.
@@ -159,6 +175,27 @@ if ($VersionShown -match '[\x00-\x1F\x7F]') { $VersionShown = "(control-carrying
 # valid), install.sh parity.
 if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
     throw "install: VIBE_ROUTER_VERSION '$VersionShown' is not a release version (expected e.g. 1.0.0)"
+}
+
+# The old v0.1.0 release is the one published release
+# that predates the installer assets (wave 149 batch
+# B, stranger rehearsal, install.sh parity):
+# resolving "latest" to it (or pinning it) used to
+# print "Downloading Vibe Router 0.1.0" and then blame
+# a download that "may not publish installer assets
+# yet", so a stranger could not tell the old release
+# (whose single Windows zip is a pre-installer layout)
+# from a network failure or from the current build
+# (which also reports 0.1.0 before the 1.0.0 bump).
+# Refuse it by name before any download, on the
+# default GitHub base only: a mirror/local rehearsal
+# archive labelled 0.1.0 still installs through the
+# documented VIBE_ROUTER_BASE_URL override.
+if ($Version -eq '0.1.0' -and -not $env:VIBE_ROUTER_BASE_URL) {
+    if ($VersionResolvedLatest) {
+        throw "install: the latest published release is v0.1.0, which predates the installer assets (the first release with them is 1.0.0); nothing was downloaded or installed. Build from source instead (see README Install)"
+    }
+    throw "install: release v0.1.0 predates the installer assets (the first release with them is 1.0.0) and cannot be installed by this script from GitHub; nothing was downloaded or installed. Build from source instead (see README Install)"
 }
 
 $BaseUrl = if ($env:VIBE_ROUTER_BASE_URL) { $env:VIBE_ROUTER_BASE_URL }

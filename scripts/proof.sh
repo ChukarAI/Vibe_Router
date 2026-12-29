@@ -2377,6 +2377,61 @@ try:
             assert nested is None or (
                 isinstance(nested, dict)
                 and set(nested) <= known), m
+    # Wave 149 batch B (stranger rehearsal): the
+    # always-stated identity fields stated null, a
+    # padded catalog id, a provenance-only data
+    # policy, and a figure-less observed limit each
+    # scored 9/9. The listing always states object
+    # "list" / entry object "model", a numeric
+    # created (the process start), a string owned_by,
+    # and a capabilities list; ids never carry
+    # padding or control characters (combo members
+    # already judge the same); a data policy states
+    # at least one routing field (training /
+    # retention / regions - source/as_of alone is
+    # provenance, rejected at declaration) with
+    # declared_by "operator"; and an observed limit
+    # always states observed_at_ms beside at least
+    # one limit/remaining/reset figure (a header set
+    # stating none parses to no observation at all).
+    # Absent fields stay tolerated for older stubs;
+    # a stated null is a claim the listing never
+    # makes (the wave-148 rpm_used rule).
+    if "object" in d:
+        assert d["object"] == "list", d
+    for m in data:
+        assert m["id"] == m["id"].strip(), m
+        assert all(ord(ch) >= 32 and ord(ch) != 127
+                   for ch in m["id"]), m
+        if "object" in m:
+            assert m["object"] == "model", m
+        if "created" in m:
+            assert type(m["created"]) is int, m
+        if "owned_by" in m:
+            assert isinstance(m["owned_by"], str) \
+                and m["owned_by"].strip(), m
+        if "capabilities" in m:
+            assert isinstance(m["capabilities"], list), m
+        _policy = m.get("data_policy")
+        if isinstance(_policy, dict):
+            assert (_policy.get("training") is not None
+                    or _policy.get("retention") is not None
+                    or _policy.get("regions")), m
+            if "declared_by" in _policy:
+                assert _policy["declared_by"] == "operator", m
+        _observed = m.get("observed_limit")
+        if isinstance(_observed, dict):
+            assert type(_observed.get("observed_at_ms")) \
+                is int, m
+            assert any(
+                type(_observed.get(_k)) is int
+                for _k in ("limit_requests",
+                           "remaining_requests",
+                           "limit_tokens",
+                           "remaining_tokens",
+                           "reset_after_ms",
+                           "reset_tokens_after_ms",
+                           "retry_after_ms")), m
     # The catalog states the model being proved
     # (the full id, which may itself carry a
     # `:free` suffix, or a variant suffix naming
@@ -2960,6 +3015,18 @@ try:
                     "latency_p50_ms", "success_rate",
                     "samples")), m
                 assert not m.get("capabilities"), m
+                # Wave 149 batch B: the rpm/observed
+                # figures beside that null were
+                # unjudged, so an alias stating an
+                # rpm_limit or an observed limit
+                # beside a null rpm_used (a target
+                # that both resolved to a combo,
+                # whose figures state null, and to a
+                # concrete health entry) scored 9/9.
+                for _key in ("rpm_limit",
+                             "rpm_reset_after_ms",
+                             "observed_limit"):
+                    assert m.get(_key) is None, m
             continue
         _target = next(
             (c for c in _combos
@@ -2979,6 +3046,24 @@ try:
             if _field in m:
                 assert m[_field] == _target.get(_field), \
                     (_field, m, _target)
+        # Wave 149 batch B: the stated latency /
+        # success-rate / samples block copies the
+        # combo target like the figures above, but
+        # was unjudged beside them, so an alias
+        # stating a latency, rate, or sample count
+        # contradicting its combo scored 9/9. Judged
+        # only when both state the stated block
+        # (success_samples null): a measured alias
+        # aggregate is booked under the alias name
+        # and may honestly differ from the combo figure.
+        if m.get("success_samples") is None and \
+                _target.get("success_samples") is None:
+            for _field in ("latency_p50_ms",
+                           "success_rate", "samples"):
+                if _field in m:
+                    assert m[_field] == \
+                        _target.get(_field), \
+                        (_field, m, _target)
     print("True")
 except Exception:
     print("False")

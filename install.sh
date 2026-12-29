@@ -9,6 +9,12 @@
 #   VIBE_ROUTER_INSTALL_DIR  install directory (default: ~/.local/bin)
 #   VIBE_ROUTER_BASE_URL     release-asset base URL (default: GitHub Releases;
 #                            override exists for mirrors and local testing)
+#
+# The old v0.1.0 release predates the installer assets
+# (the first release with them is 1.0.0) and cannot be
+# installed by this script from GitHub; it is refused
+# by name before any download. A mirror/local rehearsal
+# archive still installs via VIBE_ROUTER_BASE_URL.
 set -eu
 
 # Argument contract first (wave 119 batch C, proof/demo
@@ -31,6 +37,13 @@ environment overrides:
   VIBE_ROUTER_VERSION      version to install (default: latest release)
   VIBE_ROUTER_INSTALL_DIR  install directory (default: ~/.local/bin)
   VIBE_ROUTER_BASE_URL     release-asset base URL (mirrors / local testing)
+
+The old v0.1.0 release predates the installer assets
+(the first release with them is 1.0.0) and cannot be
+installed by this script from GitHub; until 1.0.0 is
+published, build from source instead (see README
+Install). A mirror/local rehearsal archive still
+installs via VIBE_ROUTER_BASE_URL.
 EOF
 }
 case "${1:-}" in
@@ -613,7 +626,9 @@ if [ "$os" = "Darwin" ]; then
 fi
 
 version="${VIBE_ROUTER_VERSION:-}"
+version_resolved_latest=0
 if [ -z "$version" ]; then
+  version_resolved_latest=1
   # Resolve "latest" from the redirect GitHub serves for /releases/latest.
   # Bounded (wave 126 batch C): no curl here carried a
   # timeout, so a stalled mirror/GitHub connection hung
@@ -729,6 +744,26 @@ case "$version" in
   *)
     fail "VIBE_ROUTER_VERSION '$version_shown' is not a release version (expected e.g. 1.0.0)" ;;
 esac
+
+# The old v0.1.0 release is the one published release
+# that predates the installer assets (wave 149 batch
+# B, stranger rehearsal): resolving "latest" to it (or
+# pinning it) used to print "Downloading Vibe Router
+# 0.1.0" and then blame a download that "may not
+# publish installer assets yet, or stalled", so a
+# stranger could not tell the old release from a
+# network stall or from the current build (which also
+# reports 0.1.0 before the 1.0.0 bump). Refuse it by
+# name before any download, on the default GitHub base
+# only: a mirror/local rehearsal archive labelled
+# 0.1.0 (the pre-bump dry run) still installs through
+# the documented VIBE_ROUTER_BASE_URL override.
+if [ "$version" = "0.1.0" ] && [ -z "${VIBE_ROUTER_BASE_URL:-}" ]; then
+  if [ "$version_resolved_latest" = 1 ]; then
+    fail "the latest published release is v0.1.0, which predates the installer assets (the first release with them is 1.0.0); nothing was downloaded or installed. Build from source or use the Docker image instead (see README Install)"
+  fi
+  fail "release v0.1.0 predates the installer assets (the first release with them is 1.0.0) and cannot be installed by this script from GitHub; nothing was downloaded or installed. Build from source or use the Docker image instead (see README Install)"
+fi
 
 base_url="${VIBE_ROUTER_BASE_URL:-https://github.com/${REPO}/releases/download/v${version}}"
 # A mirror base URL pasted with a trailing slash (the

@@ -1075,6 +1075,54 @@ for m in resp["data"]:
         assert nested is None or (
             isinstance(nested, dict)
             and set(nested) <= known), resp
+# Wave 149 batch B (proof.sh twin): the
+# always-stated identity fields stated null, a
+# padded catalog id, a provenance-only data
+# policy, and a figure-less observed limit
+# completed the demo beside the demo ids. The
+# listing always states object "list" / entry
+# object "model", a numeric created, a string
+# owned_by, and a capabilities list; a data
+# policy states at least one routing field with
+# declared_by "operator"; an observed limit
+# always states observed_at_ms beside at least
+# one figure. Absent fields stay tolerated; a
+# stated null is a claim the listing never makes.
+if "object" in resp:
+    assert resp["object"] == "list", resp
+for m in resp["data"]:
+    assert m["id"] == m["id"].strip(), resp
+    assert all(ord(ch) >= 32 and ord(ch) != 127
+               for ch in m["id"]), resp
+    if "object" in m:
+        assert m["object"] == "model", resp
+    if "created" in m:
+        assert type(m["created"]) is int, resp
+    if "owned_by" in m:
+        assert isinstance(m["owned_by"], str) \
+            and m["owned_by"].strip(), resp
+    if "capabilities" in m:
+        assert isinstance(m["capabilities"], list), resp
+    _policy = m.get("data_policy")
+    if isinstance(_policy, dict):
+        assert (_policy.get("training") is not None
+                or _policy.get("retention") is not None
+                or _policy.get("regions")), resp
+        if "declared_by" in _policy:
+            assert _policy["declared_by"] == "operator", resp
+    _observed = m.get("observed_limit")
+    if isinstance(_observed, dict):
+        assert type(_observed.get("observed_at_ms")) \
+            is int, resp
+        assert any(
+            type(_observed.get(_k)) is int
+            for _k in ("limit_requests",
+                       "remaining_requests",
+                       "limit_tokens",
+                       "remaining_tokens",
+                       "reset_after_ms",
+                       "reset_tokens_after_ms",
+                       "retry_after_ms")), resp
 assert len({m.get("created") for m in resp["data"]
             if m.get("created") is not None}) <= 1, resp
 import time as _time
@@ -1322,6 +1370,18 @@ for m in resp["data"]:
         for x in mem[1:]:
             inter &= set(x.get("capabilities") or [])
         assert set(caps) == inter, resp
+        # Wave 149 batch B (proof.sh twin): the
+        # combo tier is the weakest member tier
+        # (all members known, else null), but the
+        # demo never judged it, so a combo stating
+        # strong beside a weak member completed
+        # the demo.
+        _tiers = [x.get("tier") for x in mem]
+        _order = ["weak", "standard", "strong"]
+        _want_tier = (min(_tiers, key=_order.index)
+                      if all(t is not None for t in _tiers)
+                      else None)
+        assert m.get("tier") == _want_tier, resp
         for key in ("supports_tools", "supports_vision", "free"):
             vals = [x.get(key) for x in mem]
             want = (False if any(v is False for v in vals)
@@ -1493,6 +1553,13 @@ for m in resp["data"]:
                 "latency_p50_ms", "success_rate",
                 "samples")), resp
             assert not m.get("capabilities"), resp
+            # Wave 149 batch B (proof.sh twin): an
+            # rpm_limit or observed limit beside
+            # that null completed the demo.
+            for _key in ("rpm_limit",
+                         "rpm_reset_after_ms",
+                         "observed_limit"):
+                assert m.get(_key) is None, resp
         continue
     _target = next(
         (c for c in _combos
@@ -1512,6 +1579,18 @@ for m in resp["data"]:
         if _field in m:
             assert m[_field] == _target.get(_field), \
                 resp
+    # Wave 149 batch B (proof.sh twin): the stated
+    # latency / success-rate / samples block copies
+    # the combo target; judged only when both state
+    # the stated block (success_samples null), as a
+    # measured alias aggregate may honestly differ.
+    if m.get("success_samples") is None and \
+            _target.get("success_samples") is None:
+        for _field in ("latency_p50_ms",
+                       "success_rate", "samples"):
+            if _field in m:
+                assert m[_field] == _target.get(_field), \
+                    resp
 '
 
 assert_ctype application/json
