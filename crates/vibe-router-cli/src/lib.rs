@@ -20677,6 +20677,154 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
     }
 
     #[test]
+    fn first_touch_wave150_proof_version_epoch() {
+        // Wave 150 batch D (owner queue item 5): batch C
+        // closed the launch-claim proof/demo layer but
+        // left it without an in-repo regression. A stub
+        // scored proof 9/9 stating a health version that
+        // is no semver (01.0.0, 1.0.0.0, 1.0.0-, a
+        // prerelease carrying spaces), a catalog created
+        // of 0 (epoch process start), and an
+        // observed_limit observed at epoch 0. A valid
+        // older/beta version still passes by design
+        // (proof is version-agnostic) but now prints
+        // "stated version: X" so a 9/9 log cannot be
+        // miscited as a 1.0.0 launch proof. Mirror the
+        // modes here so the layer stays closed.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave150");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion='{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}'
+responses='{"id":"resp_1","object":"response","created_at":1700000000,"model":"m","status":"completed","incomplete_details":null,"output":[{"id":"msg_0","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[],"logprobs":[]}]}],"output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}'
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health='{"status":"ok"}'
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream='data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+'
+case "$PROOF_STUB_MODE" in
+  version_leading_zero) health='{"status":"ok","version":"01.0.0"}' ;;
+  version_four_parts) health='{"status":"ok","version":"1.0.0.0"}' ;;
+  version_prerelease_junk) health='{"status":"ok","version":"1.0.0-"}' ;;
+  version_prerelease_spaces) health='{"status":"ok","version":"1.0.0-beta 1"}' ;;
+  version_old) health='{"status":"ok","version":"0.1.0"}' ;;
+  version_beta) health='{"status":"ok","version":"1.0.0-beta.1"}' ;;
+  created_epoch)
+    models='{"object":"list","data":[{"id":"m","object":"model","created":0,"tier":"strong","latency_p50_ms":1}]}' ;;
+  observed_at_epoch)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"observed_limit":{"limit_requests":1000000,"remaining_requests":999999,"observed_at_ms":0}}]}' ;;
+esac
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+if [ -n "$hdrs" ]; then
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+fi
+case "$url" in
+  */health/*) out=$health;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else printf '%s\n200' "$out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail") && !text.contains("stated version:"),
+            "honest proof still passes 9/9, no version stated: {text}"
+        );
+        for mode in [
+            "version_leading_zero",
+            "version_four_parts",
+            "version_prerelease_junk",
+            "version_prerelease_spaces",
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains("FAIL health"),
+                "{mode} must fail with \"FAIL health\": {text}"
+            );
+        }
+        for mode in ["created_epoch", "observed_at_epoch"] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains("FAIL catalog"),
+                "{mode} must fail with \"FAIL catalog\": {text}"
+            );
+        }
+        for (mode, stated) in [
+            ("version_old", "stated version: 0.1.0"),
+            ("version_beta", "stated version: 1.0.0-beta.1"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                ok && text.contains("9 pass, 0 fail") && text.contains(stated),
+                "{mode} passes version-agnostic but states it: {text}"
+            );
+        }
+        // demo.sh twins (static): created and
+        // observed_at_ms floor at 2000 there too.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        for needle in ["946684800 <= m[\"created\"]", "946684800000 <= at"] {
+            assert!(demo.contains(needle), "demo judges {needle}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn loopback_host_trailing_dot_wave85() {
         // Wave 85 batch B: `localhost.` (FQDN root dot) was
         // treated as remote by the admin CLI, refusing the
@@ -21225,7 +21373,7 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
         }
         let release = read("docs/release-1.0.0.md");
         assert!(
-            release.contains("~16.5 MB") && release.contains("~15 MiB RAM"),
+            release.contains("19.63 MB") && release.contains("~15 MiB RAM"),
             "release draft size/RAM current approx: {release}"
         );
         assert!(
