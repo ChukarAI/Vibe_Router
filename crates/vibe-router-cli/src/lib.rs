@@ -20847,8 +20847,12 @@ for a in "$@"; do
   prev=$a; url=$a
 done
 cat >/dev/null
+# Hour-rounded start: live and ready probes must state
+# one identical started_at_unix (identity check), and
+# created stays in the past beside it.
 now=$(date +%s)
-old=$((now - 3600))
+now=$((now - now % 3600 - 1800))
+old=$((now - 7200))
 old_ms=$((old * 1000))
 old_iso=$(python3 -c "import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))" "$old")
 role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
