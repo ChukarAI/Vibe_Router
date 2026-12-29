@@ -22035,6 +22035,92 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
     }
 
     #[test]
+    fn first_touch_wave150_release_dry_run_parity() {
+        // Wave 150 batch A (owner queue item 5): final 1.0.0
+        // launch rehearsal without bump/tag/publish. The
+        // workflow's own guard and package steps were simulated
+        // locally over all 5 targets and the installer rehearsed
+        // against local mirror artifacts (combined checksums,
+        // tamper and wrong-version refusal, v0.1.0 refusal by
+        // name). Two gaps were proven pre-fix and closed in
+        // release.yml: the version guard ignored Cargo.lock, so
+        // a bump without the lock refresh printed "guard OK"
+        // and died in the --locked build on all five runners;
+        // and the unix package step hard-required sha256sum,
+        // which only reached macOS in 15 (/sbin, PATH-dependent)
+        // while install.sh already treats shasum -a 256 as the
+        // macOS tool. Pin the dry-run semantics and the
+        // workflow/installer asset parity so neither reopens.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let wf = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+        for needle in [
+            // Dry run publishes nothing; only a tag push reaches
+            // the draft-release job, and it stays a draft.
+            "workflow_dispatch:",
+            "if: github.event_name == 'push'",
+            "--draft",
+            "--verify-tag",
+            "permissions:\n  contents: read",
+            // Version guard: every manifest plus Cargo.lock.
+            "manifests=(Cargo.toml crates/*/Cargo.toml)",
+            "Cargo.lock entry $lock_name",
+            "cargo update -w",
+            // Checksum tool parity with install.sh.
+            "sha_cmd=(shasum -a 256)",
+            "sha_cmd=(sha256sum)",
+            // Combined checksums over exactly five archives.
+            "expected 5 platform archives",
+            "sha256sum vibe-router-* > checksums.txt",
+        ] {
+            assert!(
+                wf.contains(needle),
+                "release.yml lost wave150 pin: {needle}"
+            );
+        }
+        for target in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+        ] {
+            assert!(wf.contains(target), "release.yml lost target {target}");
+        }
+        // Archive name, inner binary, and checksum file must
+        // agree between the workflow and both installers.
+        let install_sh = std::fs::read_to_string(root.join("install.sh")).unwrap();
+        for needle in [
+            "archive=\"vibe-router-${version}-${target}.tar.gz\"",
+            "\"${tmp}/vibe-router-${version}-${target}/vibe-router\"",
+            "\"${base_url}/checksums.txt\"",
+            "if [ \"$version\" = \"0.1.0\" ] && [ -z \"${VIBE_ROUTER_BASE_URL:-}\" ]",
+        ] {
+            assert!(
+                install_sh.contains(needle),
+                "install.sh lost wave150 parity: {needle}"
+            );
+        }
+        let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        for needle in [
+            "$Target = \"x86_64-pc-windows-msvc\"",
+            "$Archive = \"vibe-router-$Version-$Target.zip\"",
+            "\"vibe-router-$Version-$Target\\vibe-router.exe\"",
+            "\"$BaseUrl/checksums.txt\"",
+            "if ($Version -eq '0.1.0' -and -not $env:VIBE_ROUTER_BASE_URL)",
+        ] {
+            assert!(
+                install_ps1.contains(needle),
+                "install.ps1 lost wave150 parity: {needle}"
+            );
+        }
+        assert!(
+            wf.contains("name=\"vibe-router-${VERSION}-${{ matrix.target }}\"")
+                && wf.contains("$name = \"vibe-router-$env:VERSION-${{ matrix.target }}\""),
+            "workflow archive naming drifted from the installers"
+        );
+    }
+
+    #[test]
     fn config_validate_rejects_invalid_webhook_env_name_wave88() {
         // Wave 88 batch A: `webhook_secret = "env:A=B"`
         // validated exit-0 (warning only), then serve

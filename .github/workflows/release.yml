@@ -12,8 +12,12 @@ name: Release
 # Version guard (fail-loud): the tag version — or an explicit
 # workflow_dispatch version input — must equal the version in EVERY
 # manifest (root Cargo.toml + all 11 crates/*/Cargo.toml; there is no
-# workspace version inheritance). A mismatch fails the build before
-# anything is packaged, so a mislabeled binary can never ship. A
+# workspace version inheritance) and in every workspace entry of
+# Cargo.lock (a bump that forgets the lock refresh used to pass the
+# guard, then die in the --locked build on all five runners with a
+# cargo error naming no remedy; wave 150 rehearsal). A mismatch fails
+# the build before anything is packaged, so a mislabeled binary can
+# never ship. A
 # dispatch with no version input packages the tree's actual Cargo
 # version. This workflow never creates tags or bumps versions itself;
 # the first real release (1.0.0, owner-approved) happens by pushing
@@ -83,6 +87,29 @@ jobs:
               exit 1
             fi
           done
+          # Cargo.lock carries the same 12 workspace versions;
+          # the --locked build below refuses a stale lock, but
+          # only after the guard has printed OK, on every
+          # runner, with a cargo error that does not name the
+          # fix. Check it here, by name (wave 150).
+          if [ ! -f Cargo.lock ]; then
+            echo "::error::Cargo.lock is missing — the --locked build cannot run; restore and commit it"
+            exit 1
+          fi
+          lock_checked=0
+          while read -r lock_name lock_version; do
+            lock_checked=$((lock_checked + 1))
+            if [ "$lock_version" != "$cargo_version" ]; then
+              echo "::error::version mismatch: Cargo.lock entry $lock_name says $lock_version, Cargo.toml says $cargo_version — refresh Cargo.lock after bumping the manifests (cargo update -w) and commit it with the bump"
+              exit 1
+            fi
+          done <<EOF
+          $(awk '/^\[\[package\]\]/{name=""} /^name = /{name=$3} /^version = /{if (name ~ /^"vibe-router/) print name, $3}' Cargo.lock | tr -d '"')
+          EOF
+          if [ "$lock_checked" -ne "${#manifests[@]}" ]; then
+            echo "::error::expected ${#manifests[@]} workspace entries in Cargo.lock, found $lock_checked — refresh Cargo.lock (cargo update -w) and commit it with the bump"
+            exit 1
+          fi
           if [ "${{ github.event_name }}" = "push" ]; then
             requested="${GITHUB_REF_NAME#v}"
           else
@@ -96,7 +123,7 @@ jobs:
             exit 1
           fi
           echo "VERSION=$requested" >> "$GITHUB_ENV"
-          echo "Version guard OK: $requested in all ${#manifests[@]} manifests"
+          echo "Version guard OK: $requested in all ${#manifests[@]} manifests and $lock_checked Cargo.lock workspace entries"
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package (unix)
@@ -113,9 +140,25 @@ jobs:
           # Checksums in the build job, so dry-run artifacts are
           # install-script verifiable exactly like a published
           # release (install.sh reads checksums.txt from the same
-          # base URL as the archive).
-          (cd dist && sha256sum "${name}.tar.gz" > checksums.txt \
-            && sha256sum -c checksums.txt && cat checksums.txt)
+          # base URL as the archive). Tool choice mirrors
+          # install.sh (wave 150): sha256sum is a Linux staple
+          # but only reached macOS in 15 (/sbin, PATH-dependent),
+          # while shasum -a 256 is the long-standing macOS tool
+          # and prints the identical "<sha256>  <archive>" line;
+          # prefer it on Darwin so the package step never depends
+          # on the runner image's PATH spelling.
+          if [ "$(uname -s)" = "Darwin" ] && command -v shasum >/dev/null 2>&1; then
+            sha_cmd=(shasum -a 256)
+          elif command -v sha256sum >/dev/null 2>&1; then
+            sha_cmd=(sha256sum)
+          elif command -v shasum >/dev/null 2>&1; then
+            sha_cmd=(shasum -a 256)
+          else
+            echo "::error::neither sha256sum nor shasum found; cannot checksum ${name}.tar.gz"
+            exit 1
+          fi
+          (cd dist && "${sha_cmd[@]}" "${name}.tar.gz" > checksums.txt \
+            && "${sha_cmd[@]}" -c checksums.txt && cat checksums.txt)
       - name: Package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
