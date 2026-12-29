@@ -617,9 +617,30 @@ fn render_sync(
     // Registry-intersected concrete models only (see module docs).
     // A concrete model the health tracker has never seen reads
     // state=unknown — absence of evidence, not health.
-    let health = state.health.snapshot_for(&concrete);
-    let health_by_model: HashMap<&str, &vibe_router_health::ModelHealth> =
+    // Exact-twin canonical health keys (wave 146 batch
+    // B): health books under the canonical twin id
+    // (wave 97), so the non-canonical twin read
+    // unknown beside its cooling twin while the
+    // listing, assignment, and dashboard read the
+    // shared verdict. Judge each label through its
+    // canonical key, as those surfaces do.
+    let health_keys: Vec<String> = concrete
+        .iter()
+        .map(|m| registry.health_model_id(m))
+        .collect();
+    let health_refs: Vec<&str> = health_keys.iter().map(String::as_str).collect();
+    let health = state.health.snapshot_for(&health_refs);
+    let health_by_key: HashMap<&str, &vibe_router_health::ModelHealth> =
         health.iter().map(|h| (h.model.as_str(), h)).collect();
+    let health_by_model: HashMap<&str, &vibe_router_health::ModelHealth> = concrete
+        .iter()
+        .zip(health_keys.iter())
+        .filter_map(|(model, key)| {
+            health_by_key
+                .get(key.as_str())
+                .map(|entry| (*model, *entry))
+        })
+        .collect();
     // Cardinality cap (see module docs): models with observed
     // health first, then the rest, alphabetical within each
     // group (concrete is sorted); emission stays alphabetical.
@@ -697,9 +718,23 @@ fn render_sync(
 
     // ------------------------------------------------ gauges: providers
     let provider_refs: Vec<&str> = provider_ids.iter().map(String::as_str).collect();
-    let circuits = state.health.circuit_snapshots_for(&provider_refs);
-    let circuits_by_provider: HashMap<&str, &vibe_router_health::CircuitSnapshot> =
+    // Circuits book under the canonical twin provider
+    // too (wave 146 batch B; see model health above):
+    // judge each provider label through its canonical
+    // id, as the dashboard rollup already does.
+    let circuit_keys: Vec<String> = provider_ids
+        .iter()
+        .map(|id| registry.canonical_health_provider_id(id))
+        .collect();
+    let circuit_refs: Vec<&str> = circuit_keys.iter().map(String::as_str).collect();
+    let circuits = state.health.circuit_snapshots_for(&circuit_refs);
+    let circuits_by_key: HashMap<&str, &vibe_router_health::CircuitSnapshot> =
         circuits.iter().map(|c| (c.provider.as_str(), c)).collect();
+    let circuits_by_provider: HashMap<&str, &vibe_router_health::CircuitSnapshot> = provider_refs
+        .iter()
+        .zip(circuit_keys.iter())
+        .filter_map(|(id, key)| circuits_by_key.get(key.as_str()).map(|c| (*id, *c)))
+        .collect();
     // Same cardinality cap for providers: non-closed or
     // failing circuits first, then alphabetical.
     let labelled_providers: Vec<&str> = {
@@ -1013,6 +1048,63 @@ mod tests {
             body.contains("vibe_router_recorded_requests_total{"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn api_metrics_twin_health_canonical_wave146() {
+        // Wave 146 batch B: health and circuits book
+        // under the canonical exact-twin id (wave 97),
+        // and the listing, assignment, and dashboard
+        // judge through it, but metrics read the raw
+        // spelling - the non-canonical twin read
+        // state=unknown / circuit closed beside its
+        // cooling twin, so an alert on the twin label
+        // never fired. Both series now judge the
+        // canonical identity under each label.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"a\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers]]\nid = \"b\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        // Cooling booked under the canonical twin, as
+        // the driver books it for either spelling.
+        state.health.record(
+            "a/m",
+            vibe_router_core::Outcome::Fallback(
+                vibe_router_core::Fallback::new(502)
+                    .with_cooldown(std::time::Duration::from_secs(600)),
+            ),
+        );
+        let resp = api_metrics(
+            State(state),
+            OriginalUri("/api/metrics".parse().expect("uri")),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8(bytes.to_vec()).expect("utf8 exposition");
+        for model in ["a/m", "b/m"] {
+            assert!(
+                body.contains(&format!(
+                    "vibe_router_model_health{{model=\"{model}\",state=\"cooling\"}} 1"
+                )),
+                "{model} reads the shared cooling verdict:\n{body}"
+            );
+        }
+        for provider in ["a", "b"] {
+            assert!(
+                body.contains(&format!(
+                    "vibe_router_provider_circuit_consecutive_failures{{provider=\"{provider}\"}} 1"
+                )),
+                "{provider} reads the shared circuit failures:\n{body}"
+            );
+        }
     }
 
     #[test]

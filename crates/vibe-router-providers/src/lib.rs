@@ -2559,30 +2559,38 @@ fn fill_twin_metadata(list: &mut [ModelInfo], health_canonical: &HashMap<String,
                 info.stated_samples = twin.stated_samples;
             }
         }
-        if info.capabilities.is_empty() {
-            // Modality capabilities only (see the fn
-            // doc): side-endpoint capabilities are a
-            // hard gate on the own declaration.
+        // Modality capabilities union across twins
+        // (wave 146 batch B): the wave-145 fill only
+        // replaced an EMPTY list from the first twin
+        // stating any, so a partial list kept missing
+        // the twin's other modalities beside a filled
+        // supports_* true (and a combo intersection
+        // emptied on it), while an own stated
+        // supports_vision=false still gained the
+        // twin's vision capability. Union every twin's
+        // modality capabilities in sorted twin order,
+        // own entries first; side-endpoint capabilities
+        // never fill (see the fn doc), and a capability
+        // the entry's own supports_* false contradicts
+        // never stands.
+        {
             use vibe_router_core::Capability as Cap;
-            if let Some(twin) = twins.iter().find(|t| {
-                t.capabilities.iter().any(|c| {
-                    matches!(
-                        c,
+            let contradicted = |cap: Cap| {
+                (cap == Cap::Tools && info.supports_tools == Some(false))
+                    || (cap == Cap::Vision && info.supports_vision == Some(false))
+            };
+            info.capabilities.retain(|cap| !contradicted(*cap));
+            for twin in &twins {
+                for cap in twin.capabilities.iter().copied() {
+                    if matches!(
+                        cap,
                         Cap::Tools | Cap::Vision | Cap::AudioInput | Cap::VideoInput | Cap::Pdf
-                    )
-                })
-            }) {
-                info.capabilities = twin
-                    .capabilities
-                    .iter()
-                    .copied()
-                    .filter(|c| {
-                        matches!(
-                            c,
-                            Cap::Tools | Cap::Vision | Cap::AudioInput | Cap::VideoInput | Cap::Pdf
-                        )
-                    })
-                    .collect();
+                    ) && !contradicted(cap)
+                        && !info.capabilities.contains(&cap)
+                    {
+                        info.capabilities.push(cap);
+                    }
+                }
             }
         }
         if info.stated_offer.is_none() {
@@ -2600,6 +2608,82 @@ fn fill_twin_metadata(list: &mut [ModelInfo], health_canonical: &HashMap<String,
                     info.price_micros = None;
                 }
                 info.stated_offer = Some(offer);
+            }
+        }
+    }
+}
+
+/// Fill a driver candidate's unknown stated metadata
+/// from its exact twins (wave 146 batch B): wave
+/// 144/145 filled the assignment and listing surfaces,
+/// but the candidate still judged the raw spelling, so
+/// a bare twin read context/effort/supports unknown -
+/// `require_parameters` kept it, the context partition
+/// never demoted it past its twin's stated window, and
+/// the modality partition ordered it unproven beside
+/// the same account's stated twin. Own stated fields
+/// win (including a stated false); each unknown field
+/// fills from the first twin in sorted provider order
+/// stating it, and modality capabilities union across
+/// twins exactly as the listing fill does. Price, free,
+/// and the stated offer never fill: the driver
+/// partitions and gates the bare twin on its own
+/// candidate metadata there, and the listing must not
+/// claim eligibility it would refuse (wave 145).
+/// Side-endpoint capabilities likewise never fill: that
+/// gate keeps only candidates whose own declaration
+/// states the capability. A different endpoint is a
+/// different account and fills nothing.
+fn fill_candidate_twin_metadata(data: &RegistryData, qualified: &str, cand: &mut Candidate) {
+    if data.health_canonical.is_empty() {
+        return;
+    }
+    let Some((provider_id, suffix)) = qualified.split_once('/') else {
+        return;
+    };
+    let twins: Vec<&ModelSpec> = twin_provider_ids(&data.health_canonical, provider_id)
+        .iter()
+        .filter_map(|twin| {
+            data.providers
+                .get(twin)
+                .and_then(|p| p.models.iter().find(|m| m.id == suffix))
+        })
+        .collect();
+    if twins.is_empty() {
+        return;
+    }
+    if cand.supports_tools.is_none() {
+        cand.supports_tools = twins.iter().find_map(|t| t.effective_supports_tools());
+    }
+    if cand.supports_vision.is_none() {
+        cand.supports_vision = twins.iter().find_map(|t| t.effective_supports_vision());
+    }
+    if cand.context_length.is_none() {
+        cand.context_length = twins.iter().find_map(|t| t.context);
+    }
+    if cand.effort_levels.is_none() {
+        cand.effort_levels = twins.iter().find_map(|t| t.effort_levels.clone());
+    }
+    if cand.stated_latency_p50_ms.is_none() {
+        cand.stated_latency_p50_ms = twins
+            .iter()
+            .find_map(|t| t.stated_latency.and_then(|s| s.p50_ms));
+    }
+    use vibe_router_core::Capability as Cap;
+    let contradicted = |cap: Cap| {
+        (cap == Cap::Tools && cand.supports_tools == Some(false))
+            || (cap == Cap::Vision && cand.supports_vision == Some(false))
+    };
+    cand.capabilities.retain(|cap| !contradicted(*cap));
+    for twin in &twins {
+        for cap in twin.capabilities.iter().copied() {
+            if matches!(
+                cap,
+                Cap::Tools | Cap::Vision | Cap::AudioInput | Cap::VideoInput | Cap::Pdf
+            ) && !contradicted(cap)
+                && !cand.capabilities.contains(&cap)
+            {
+                cand.capabilities.push(cap);
             }
         }
     }
@@ -3244,7 +3328,7 @@ impl ModelRegistry for Registry {
                         .with_provider_pool_empty(pool_empty)
                         .with_require_unmetered(require_unmetered)
                         .with_persisted_rate(persisted);
-                    match declared_spec(&data, m) {
+                    let mut cand = match declared_spec(&data, m) {
                         Some(spec) => cand
                             .with_stated_metadata(
                                 spec.effective_supports_tools(),
@@ -3262,7 +3346,13 @@ impl ModelRegistry for Registry {
                         // subscription declaration still rides:
                         // it is the provider's, not the model's.
                         None => cand.with_price(None, subscription),
-                    }
+                    };
+                    // Exact-twin candidate fill (wave 146
+                    // batch B): unknown stated metadata
+                    // states the same account's twin
+                    // values, as the listing already does.
+                    fill_candidate_twin_metadata(&data, m, &mut cand);
+                    cand
                 })
                 .collect();
             return Ok(Resolution::Chain(cands));
@@ -3290,7 +3380,7 @@ impl ModelRegistry for Registry {
                 .with_provider_pool_less(p.key_pool.total_keys() <= 1)
                 .with_provider_pool_empty(p.key_pool.total_keys() == 0)
                 .with_persisted_rate(self.persisted_rate(provider_id, target));
-            let cand = match p.models.iter().find(|m| m.id == model_id) {
+            let mut cand = match p.models.iter().find(|m| m.id == model_id) {
                 Some(spec) => cand
                     .with_stated_metadata(
                         spec.effective_supports_tools(),
@@ -3305,6 +3395,9 @@ impl ModelRegistry for Registry {
                     .with_stated_offer(spec.stated_offer.clone()),
                 None => cand.with_price(None, subscription),
             };
+            // Exact-twin candidate fill (wave 146 batch
+            // B; see the combo branch).
+            fill_candidate_twin_metadata(&data, target, &mut cand);
             return Ok(Resolution::Single(cand));
         }
         Err(self.unknown_model(
@@ -6202,6 +6295,108 @@ mod tests {
         assert!(
             r.measured_stats("c/m").is_none(),
             "different endpoint: no measured evidence"
+        );
+    }
+
+    #[test]
+    fn twin_candidate_metadata_fills_unknown_wave146() {
+        // Wave 146 batch B: wave 144/145 filled the
+        // assignment and listing metadata from the exact
+        // twin, but the driver candidate still judged the
+        // raw spelling - a bare twin read context/effort/
+        // supports unknown, so require_parameters kept it,
+        // the context partition never demoted it, and the
+        // modality partition ordered it unproven beside
+        // the same account's stated twin. The listing fill
+        // beside it only filled an EMPTY capability list
+        // from the first twin stating any: a partial list
+        // kept missing the twin's other modalities beside
+        // a filled supports_* true, and an own stated
+        // supports_vision=false still gained the twin's
+        // vision capability. Candidate and listing now
+        // union modality capabilities across twins,
+        // never a contradicted or side-endpoint one;
+        // price/free never fill.
+        use vibe_router_core::Capability as Cap;
+        let mut a = provider("a", vec!["m"], false);
+        let mut b = provider("b", vec!["m"], false);
+        let c = provider("c", vec!["m"], false);
+        let mut f = provider("f", vec![], true);
+        for p in [&mut a, &mut b, &mut f] {
+            p.base_url = "https://93.184.216.34/v1".into();
+            p.auth.secret = String::new();
+        }
+        a.models[0].context = Some(424_242);
+        a.models[0].effort_levels = Some(vec!["low".into(), "high".into()]);
+        a.models[0].supports_tools = Some(true);
+        a.models[0].supports_vision = Some(true);
+        a.models[0].free = Some(true);
+        a.models[0].capabilities = vec!["vision".into(), "pdf".into(), "embeddings".into()];
+        // Partial + contradicted bare twin: own pdf and
+        // own vision=false win, the rest fills.
+        b.models[0].supports_vision = Some(false);
+        b.models[0].capabilities = vec!["pdf".into()];
+        let r = Registry::from_config(&cfg(
+            vec![a, b, c, f],
+            vec![ComboConfig {
+                name: "chain".into(),
+                description: None,
+                models: vec!["b/m".into()],
+                ..Default::default()
+            }],
+        ));
+        let single = |model: &str| match r.resolve(model).expect("resolves") {
+            Resolution::Single(cand) => cand,
+            Resolution::Chain(_) => panic!("{model} is single"),
+        };
+        let bare = single("b/m");
+        assert_eq!(bare.context_length, Some(424_242), "{bare:?}");
+        assert_eq!(
+            bare.effort_levels.as_deref(),
+            Some(["low".to_string(), "high".to_string()].as_slice()),
+            "{bare:?}"
+        );
+        assert_eq!(bare.supports_tools, Some(true), "{bare:?}");
+        assert_eq!(bare.supports_vision, Some(false), "own stated wins");
+        assert_eq!(
+            bare.capabilities,
+            vec![Cap::Pdf, Cap::Tools],
+            "modality union, no contradicted vision, no side embeddings: {bare:?}"
+        );
+        assert_eq!(bare.free, None, "free never fills upward");
+        // Combo member candidate fills the same way.
+        let chain = match r.resolve("chain").expect("combo resolves") {
+            Resolution::Chain(cands) => cands,
+            Resolution::Single(_) => panic!("chain is a combo"),
+        };
+        assert_eq!(chain[0].context_length, Some(424_242), "{chain:?}");
+        assert_eq!(chain[0].capabilities, vec![Cap::Pdf, Cap::Tools]);
+        // Passthrough twin with no declaration at all.
+        let pass = single("f/m");
+        assert_eq!(pass.context_length, Some(424_242), "{pass:?}");
+        assert_eq!(pass.supports_vision, Some(true), "{pass:?}");
+        assert!(pass.capabilities.contains(&Cap::Vision), "{pass:?}");
+        assert!(pass.capabilities.contains(&Cap::Pdf), "{pass:?}");
+        assert!(pass.capabilities.contains(&Cap::Tools), "{pass:?}");
+        assert!(
+            !pass.capabilities.contains(&Cap::Embeddings),
+            "side-endpoint capability never fills: {pass:?}"
+        );
+        assert_eq!(pass.free, None, "free never fills upward");
+        // Different endpoint is a different account.
+        let other = single("c/m");
+        assert_eq!(other.context_length, None, "{other:?}");
+        assert_eq!(other.supports_tools, None, "{other:?}");
+        assert!(other.capabilities.is_empty(), "{other:?}");
+        // Listing entry states the same filled shape.
+        let list = r.list();
+        let listed = list.iter().find(|m| m.id == "b/m").expect("b/m listed");
+        assert_eq!(listed.supports_tools, Some(true), "{listed:?}");
+        assert_eq!(listed.supports_vision, Some(false), "{listed:?}");
+        assert_eq!(
+            listed.capabilities,
+            vec![Cap::Pdf, Cap::Tools],
+            "listing union, no contradicted vision: {listed:?}"
         );
     }
 
