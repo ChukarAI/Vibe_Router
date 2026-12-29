@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 147 numbers/deploy** (owner queue item 2,
+  deferred decisions): binary 19,624,952 bytes
+  (19.62 MB / 18.71 MiB, sha256
+  `fc08fe25...39936`), 3056 tests listed
+  (batch C full run 3047 pass, 9 fail: sandbox
+  UDP-loopback environmental and eight timing
+  flakes green isolated; adjusted 3055 pass, 1
+  environmental fail), local models 62 entries
+  (22 stated tier: strong 7; 52 latency p50,
+  53 offer), Rust 333,646 lines (crates .rs).
+  Landed safe defaults: all-keys-cooling pooled
+  siblings skip pre-reserve; second serve on a
+  live-held database lock refuses unless
+  `server.allow_shared_database = true`;
+  `/health/ready` reports `catalog_replay_pending`
+  inside a 60s cap; 4s cold poll cap kept and
+  pinned. Rotate-on-bare/ambiguous-pooled-402
+  stays an owner policy decision with options in
+  the wave-147 delta. Local deploy runs the
+  wave-147 binary (sha256 verified): assignment
+  200, models 200, all roles ready
+  `observed_success`, readiness 200; one bounded
+  `daily-free` completion answered exact OK in
+  4.47s. External VM sync in the wave-147 delta.
 - **Wave 146 numbers/deploy**: binary
   19,622,040 bytes (19.62 MB / 18.71 MiB, sha256
   `7d45362a...a3af7`), 3049 tests listed
