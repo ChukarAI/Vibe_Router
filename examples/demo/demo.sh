@@ -1126,8 +1126,12 @@ for m in resp["data"]:
 assert len({m.get("created") for m in resp["data"]
             if m.get("created") is not None}) <= 1, resp
 import time as _time
+# Wave 150 batch C (proof.sh twin): created 0
+# (epoch) beside the demo ids completed the demo;
+# the process-start figure floors at 2000.
 assert all(m.get("created") is None
-           or m["created"] <= _time.time() + 604800
+           or 946684800 <= m["created"]
+           <= _time.time() + 604800
            for m in resp["data"]), resp
 for m in resp["data"]:
     # Wave 138 batch C: stated catalog figures past
@@ -1221,9 +1225,13 @@ for m in resp["data"]:
         assert observed.get("age_ms") is None, resp
         assert observed.get("reset_in_ms") is None, resp
         at = observed.get("observed_at_ms")
+        # Wave 150 batch C (proof.sh twin): an
+        # epoch-0 observation instant completed the
+        # demo beside the demo ids.
         assert at is None or (
             type(at) is int
-            and at <= (_time.time() + 604800) * 1000), resp
+            and 946684800000 <= at
+            <= (_time.time() + 604800) * 1000), resp
         for key in ("reset_after_ms",
                     "reset_tokens_after_ms",
                     "retry_after_ms"):
