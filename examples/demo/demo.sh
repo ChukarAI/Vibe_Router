@@ -860,7 +860,11 @@ beat "3. Start Vibe Router on $BASE"
 # figures below; a mock (or a wrong server on the
 # port) replaying an answer created years before
 # this demo started completed the demo beside the
-# epoch floor wave 150 judged.
+# epoch floor wave 150 judged. Wave 152 batch C:
+# the ceiling twin - this demo runs on this clock,
+# so a created/observed figure six days ahead
+# completed the demo inside the generic week bound;
+# the demo ceilings sit at this clock plus 300s.
 DEMO_PROCESS_STARTED="$(python3 -c 'import time; print(int(time.time()))')"
 export DEMO_PROCESS_STARTED
 "$BIN" serve -c "$CONFIG" --port "$PORT" &
@@ -1139,7 +1143,7 @@ import time as _time
 # the process-start figure floors at 2000.
 assert all(m.get("created") is None
            or 946684800 <= m["created"]
-           <= _time.time() + 604800
+           <= _time.time() + 300
            for m in resp["data"]), resp
 for m in resp["data"]:
     # Wave 138 batch C: stated catalog figures past
@@ -1239,7 +1243,7 @@ for m in resp["data"]:
         assert at is None or (
             type(at) is int
             and 946684800000 <= at
-            <= (_time.time() + 604800) * 1000), resp
+            <= (_time.time() + 300) * 1000), resp
         # Wave 151 batch C (proof.sh twin): the
         # observation cannot precede the process
         # start the catalog created figure states.
@@ -1697,7 +1701,7 @@ _started = os.environ.get("DEMO_PROCESS_STARTED") or ""
 assert resp.get("created") is None or (
     type(resp.get("created")) is int
     and 946684800 <= resp.get("created")
-    <= _time.time() + 604800
+    <= _time.time() + 300
     and (not _started.isdigit()
          or resp.get("created")
          >= int(_started) - 300)), resp
@@ -2086,7 +2090,7 @@ for event_type, payload in events:
     assert frame.get("created") is None or (
         type(frame.get("created")) is int
         and 946684800 <= frame.get("created")
-        <= _time.time() + 604800
+        <= _time.time() + 300
         and (not _started.isdigit()
              or frame.get("created")
              >= int(_started) - 300)), frame
