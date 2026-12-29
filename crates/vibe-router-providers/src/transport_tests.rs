@@ -6872,6 +6872,85 @@ async fn clear_account_wording_marks_tried_key_no_rotation_wave91() {
     );
 }
 
+/// Wave 147 batch A (pooled-402 decision, measured
+/// current shape): an ambiguous pooled 402 sends
+/// exactly once and marks the tried key, so the next
+/// execute (a sibling candidate, or the next request)
+/// serves on the other key and never re-contacts the
+/// marked one inside its cooldown; once every key has
+/// stated 402, executes refuse locally with the
+/// earliest reopen and send nothing. Whether the
+/// first execute itself should rotate to the sibling
+/// key stays the owner's policy decision; this pins
+/// the spend shape that decision is about.
+#[tokio::test]
+async fn pooled_402_next_execute_uses_other_key_wave147() {
+    let mut mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            402,
+            r#"{"error":{"message":"insufficient credits"}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+        crate::mock::Reply::Json(
+            402,
+            r#"{"error":{"message":"insufficient credits"}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone());
+    let pool = &registry.provider("mock").unwrap().key_pool;
+
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 402, .. }));
+    assert_eq!(mock.request_count(), 1, "402 does not rotate in-execute");
+    assert_eq!(pool.healthy_keys(), 1, "tried key marked");
+
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    assert_eq!(mock.request_count(), 2);
+    let auth = |text: String| {
+        text.lines()
+            .find(|line| line.starts_with("authorization:"))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_ne!(
+        auth(mock.request_text(0).await),
+        auth(mock.request_text(1).await),
+        "sibling execute uses the other key, never the 402-marked one"
+    );
+    assert_eq!(pool.healthy_keys(), 1, "marked key stays cooling");
+
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 402, .. }));
+    assert_eq!(mock.request_count(), 3);
+    assert_eq!(pool.healthy_keys(), 0, "every key has stated 402");
+
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NoCredential);
+            let reopen = e.retry_after.expect("earliest reopen stated");
+            assert!(
+                reopen > Duration::from_secs(1500) && reopen <= Duration::from_secs(1800),
+                "reopen is the account floor: {reopen:?}"
+            );
+        }
+        other => panic!("expected local refusal, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 3, "all-cooling pool sends nothing");
+}
+
 /// Wave 91 batch A (M3): a quota/account 401/403 cools
 /// the tried key by the hinted path (stated wait, no
 /// AuthFailed event) and rotates; a generic invalid-key

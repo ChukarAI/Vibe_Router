@@ -443,10 +443,11 @@ struct AttemptFailure {
     /// left it is the honest terminal 400, like a client
     /// error.
     context_overflow: bool,
-    /// Provider-scope quota verdict (wave 89 batch B):
-    /// the provider account is dead until this reopen,
-    /// so the walk skips later same-provider siblings
-    /// as blocked_cooldown without contacting them or
+    /// Provider-scope quota verdict (wave 89 batch B),
+    /// or an all-keys-cooling pool (wave 147 batch A):
+    /// the provider cannot serve until this reopen, so
+    /// the walk skips later same-provider siblings as
+    /// blocked_cooldown without contacting them or
     /// charging the attempt cap. `None` for every
     /// other failure.
     quota_dead_reopen: Option<Instant>,
@@ -5465,7 +5466,24 @@ where
                             retry_after: None,
                             format_mismatch,
                             context_overflow: false,
-                            quota_dead_reopen: None,
+                            // Wave 147 batch A: a no-contact
+                            // local block with a known reopen
+                            // is the all-keys-cooling pool —
+                            // a provider-wide fact until the
+                            // earliest key reopens, so later
+                            // siblings skip pre-reserve like a
+                            // quota-dead provider instead of
+                            // each reserving and executing
+                            // into the same refusal. A format
+                            // refusal is candidate-scoped and
+                            // a contacted local verdict keeps
+                            // its own accounting; neither
+                            // skips siblings.
+                            quota_dead_reopen: if sends_made == 0 && !format_mismatch {
+                                retry_after.map(|d| instant_plus(Instant::now(), d))
+                            } else {
+                                None
+                            },
                             deadline_exhausted: false,
                             upstream: Box::default(),
                             explanation,

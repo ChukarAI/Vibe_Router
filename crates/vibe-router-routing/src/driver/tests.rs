@@ -1522,6 +1522,68 @@ async fn pooled_429_403_without_rotation_evidence_sibling_serves_wave91() {
 }
 
 #[tokio::test]
+async fn all_keys_cooling_skips_siblings_wave147() {
+    // Wave 147 batch A (pooled-402 decision, safe part):
+    // once every pooled key is cooling (the state two
+    // ambiguous 402s leave behind), the pool is a
+    // provider-wide fact until the earliest reopen, but
+    // each sibling still reserved and executed into the
+    // same local refusal. Siblings now skip pre-reserve
+    // as blocked_cooldown, charging no send and no
+    // attempt cap, so a distinct provider still serves
+    // even when the cap leaves exactly one send. A
+    // sibling with a healthy key is untouched: that is
+    // the pooled_402_sibling_still_contacted policy.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec![
+            "a/x".to_string(),
+            "a/y".to_string(),
+            "a/w".to_string(),
+            "b/z".to_string(),
+        ],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::LocalCooling(Duration::from_secs(30))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("w".to_string(), vec![Script::Json(200, ok_body("w"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 1,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) = explained(&r, chain_body()).await;
+    let routed = routed.expect("distinct provider serves");
+    assert_eq!(routed.candidate.model, "b/z");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "only the cooling head and the distinct provider execute"
+    );
+    assert_eq!(
+        outcomes(&explain)
+            .iter()
+            .filter(|o| **o == "blocked_cooldown")
+            .count(),
+        3,
+        "head and both siblings explained blocked_cooldown: {:?}",
+        outcomes(&explain)
+    );
+}
+
+#[tokio::test]
 async fn pool_less_provider_cooldown_blocks_sibling_next_request() {
     // Health provider cooling carries across requests for a
     // pool-less provider: the second walk contacts only b/z.
