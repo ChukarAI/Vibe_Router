@@ -377,6 +377,7 @@ impl std::fmt::Debug for ServerConfig {
             )
             .field("api_key_env", &self.api_key_env)
             .field("allow_open_non_loopback", &self.allow_open_non_loopback)
+            .field("allow_shared_database", &self.allow_shared_database)
             .field(
                 "admin_keys",
                 &format_args!("<redacted: {}>", self.admin_keys.len()),
@@ -2290,6 +2291,21 @@ pub struct ServerConfig {
     /// config reload.
     #[serde(default)]
     pub allow_open_non_loopback: bool,
+    /// Explicit opt-in to serving while another live
+    /// vibe-router instance already serves the same
+    /// database (`storage.sqlite_path`). Default `false`:
+    /// `serve` refuses to start when the instance lock
+    /// beside the database names a live holder, because
+    /// two instances on one database split
+    /// health/cache/registry state over shared rows.
+    /// Set `true` only for an intentional shared-database
+    /// setup that accepts that split; serving then
+    /// continues with a warning. Read-only CLI paths
+    /// never take the lock and are unaffected either
+    /// way. Judged at serve startup only; a hot reload
+    /// does not re-judge it.
+    #[serde(default)]
+    pub allow_shared_database: bool,
     /// Where to look for keys if not listed above (env var names).
     #[serde(default)]
     pub api_key_env: Vec<String>,
@@ -2538,6 +2554,7 @@ impl Default for ServerConfig {
             api_keys: Vec::new(),
             api_key_env: Vec::new(),
             allow_open_non_loopback: false,
+            allow_shared_database: false,
             admin_keys: Vec::new(),
             admin_key_env: Vec::new(),
             log_dir: None,

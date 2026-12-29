@@ -185,3 +185,134 @@ fn serve_banner_stdout_logs_stderr_wave83() {
         "log_dir value never echoed: {stderr}"
     );
 }
+
+/// Wave 147 batch B (owner queue item 2, decision 2):
+/// a second `serve` on a database whose instance lock a
+/// live process holds used to warn and serve anyway, so
+/// two instances split health/cache/registry state over
+/// shared rows silently past one warning line. Serve now
+/// refuses by default, naming the holder pid, the
+/// database, and the explicit opt-in
+/// (`server.allow_shared_database = true`) for an
+/// intentional shared-database setup; with the opt-in it
+/// serves (still warning). Read-only CLI paths never
+/// take the lock and are unaffected.
+#[test]
+fn serve_refuses_second_instance_on_locked_database_wave147() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dir = std::env::temp_dir().join(format!(
+        "vibe-router-serve-instance-lock-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("router.db");
+    // This test process is the live lock holder.
+    std::fs::write(dir.join("router.db.lock"), std::process::id().to_string()).unwrap();
+    let config = dir.join("vibe-router.toml");
+    let write_config = |allow_shared: bool| {
+        std::fs::write(
+            &config,
+            format!(
+                "[server]\n\
+                 host = \"127.0.0.1\"\n\
+                 port = {port}\n\
+                 api_keys = [\"wave147-instance-lock-key\"]\n\
+                 auto_discover_proxies = false\n\
+                 auto_discover_local = false\n\
+                 allow_shared_database = {allow_shared}\n\
+                 [storage]\n\
+                 sqlite_path = \"{}\"\n",
+                db.display()
+            ),
+        )
+        .unwrap();
+    };
+    let spawn = |config: &std::path::Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vibe-router"));
+        command
+            .args(["serve", "-c"])
+            .arg(config)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for proxy in [
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+        ] {
+            command.env_remove(proxy);
+        }
+        KillOnDrop(command.spawn().expect("spawn vibe-router serve"))
+    };
+
+    // Default: refuse, exit non-zero, name holder + opt-in.
+    write_config(false);
+    let mut child = spawn(&config);
+    let stdout_rx = drain_lines(child.0.stdout.take().unwrap());
+    let stderr_rx = drain_lines(child.0.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = child.0.kill();
+    let _ = child.0.wait();
+    let mut lines = Vec::new();
+    collect_rest(&stdout_rx, &mut lines);
+    collect_rest(&stderr_rx, &mut lines);
+    let output = lines.join("\n");
+    let status = status.expect("second serve on a locked database must exit, not serve");
+    assert!(!status.success(), "refused serve exits non-zero: {output}");
+    assert!(
+        output.contains("allow_shared_database"),
+        "refusal names the opt-in: {output}"
+    );
+    assert!(
+        output.contains(&format!("pid {}", std::process::id())),
+        "refusal names the holder pid: {output}"
+    );
+    assert!(
+        !output.contains("unknown field"),
+        "refusal is the instance lock, not a config parse error: {output}"
+    );
+    assert!(
+        !output.contains("Press Ctrl+C to stop."),
+        "refused serve never banners: {output}"
+    );
+
+    // Explicit opt-in: serves despite the held lock.
+    write_config(true);
+    let mut child = spawn(&config);
+    let stdout_rx = drain_lines(child.0.stdout.take().unwrap());
+    let stderr_rx = drain_lines(child.0.stderr.take().unwrap());
+    let mut stdout_lines = Vec::new();
+    let banner_done = collect_until(
+        &stdout_rx,
+        "Press Ctrl+C to stop.",
+        Instant::now() + Duration::from_secs(30),
+        &mut stdout_lines,
+    );
+    let _ = child.0.kill();
+    let _ = child.0.wait();
+    let mut stderr_lines = Vec::new();
+    collect_rest(&stderr_rx, &mut stderr_lines);
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(
+        banner_done,
+        "opt-in serve banners:\nstdout:\n{}\nstderr:\n{}",
+        stdout_lines.join("\n"),
+        stderr_lines.join("\n")
+    );
+}

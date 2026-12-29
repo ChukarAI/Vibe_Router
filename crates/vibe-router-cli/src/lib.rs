@@ -2021,9 +2021,19 @@ fn banner_base_url(bound: std::net::SocketAddr) -> String {
 /// 1.89, above this workspace's 1.85 MSRV, so the
 /// lockfile is the mechanism. A lockfile naming a dead
 /// pid is stale and reclaimed; one naming a live pid
-/// warns loudly but never refuses — an existing
-/// two-instance setup must not break. (A recycled pid can
-/// false-positive the warning; it is warn-only by design.)
+/// refuses the second serve by default (wave 147 batch
+/// B, owner queue item 2): the split-brain it used to
+/// only warn about is exactly the state an operator
+/// starts a second instance by accident into, and an
+/// intentional shared-database setup opts in explicitly
+/// with `server.allow_shared_database = true` and keeps
+/// the warning. Only a proven live holder refuses: a
+/// lock that cannot be taken for another reason still
+/// warns and serves (the database open judges the real
+/// failure), ephemeral storage never locks, and
+/// read-only CLI paths never take the lock. (A recycled
+/// pid can false-positive the refusal; the error names
+/// the pid and the lockfile remedy.)
 ///
 /// Race hardening (wave 87 batch C): the pid is written
 /// to a temp file and hard-linked into place, so the
@@ -2469,18 +2479,39 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             InstanceLock::Held(file) => Some(file),
             InstanceLock::Ephemeral => None,
             InstanceLock::Contended { holder_pid } => {
+                if !cfg.server.allow_shared_database {
+                    anyhow::bail!(
+                        "refusing to serve: another vibe-router instance{} is \
+                         already serving database {}; two instances on one \
+                         database split health/cache/registry state over \
+                         shared rows. Stop the other instance, point \
+                         storage.sqlite_path at a different database, or opt \
+                         in explicitly with server.allow_shared_database = \
+                         true if sharing this database is intentional. If \
+                         that pid is not a vibe-router process (a recycled \
+                         pid can false-positive the lock), remove the stale \
+                         lockfile beside the database and retry",
+                        holder_pid
+                            .as_deref()
+                            .map(|pid| format!(" (pid {pid})"))
+                            .unwrap_or_default(),
+                        sanitize_terminal(&cfg.storage.sqlite_path)
+                    );
+                }
                 tracing::warn!(
                     database = %cfg.storage.sqlite_path,
                     holder_pid = holder_pid.as_deref().unwrap_or("unknown"),
                     "another vibe-router instance is already serving database {}; \
                      two instances on one database split health/cache/registry \
-                     state — stop one of them (continuing to serve)",
+                     state — stop one of them (continuing to serve: \
+                     server.allow_shared_database = true)",
                     cfg.storage.sqlite_path
                 );
                 warn_line(&format!(
                     "warning: another vibe-router instance{} is already serving \
                      database {}; two instances on one database split \
-                     health/cache/registry state — stop one of them",
+                     health/cache/registry state — stop one of them \
+                     (continuing to serve: server.allow_shared_database = true)",
                     holder_pid
                         .as_deref()
                         .map(|pid| format!(" (pid {pid})"))
@@ -4647,6 +4678,18 @@ fn config_validate_warnings(
             "server.allow_open_non_loopback = true: if inference keys are \
              removed on a non-loopback bind the server will serve open to \
              anyone who can reach the port"
+                .to_string(),
+        );
+    }
+    if cfg.server.allow_shared_database {
+        // The opt-in is inert while no second instance
+        // runs, but it is a standing decision to split
+        // health/cache/registry state if one does: name
+        // it whenever it is set (wave 147 batch B).
+        warnings.push(
+            "server.allow_shared_database = true: serve will start even \
+             while another live instance serves the same database, \
+             splitting health/cache/registry state over shared rows"
                 .to_string(),
         );
     }
@@ -14283,6 +14326,21 @@ id = "m"
                 .iter()
                 .any(|w| w.contains("allow_open_non_loopback = true")),
             "opt-in warns even while inert: {warnings:?}"
+        );
+        // Shared-database opt-in warns as a standing
+        // decision even while no second instance runs
+        // (wave 147 batch B).
+        let cfg = AppConfig::parse_str(
+            "[server]\nhost = \"127.0.0.1\"\nallow_shared_database = true\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n",
+        )
+        .unwrap();
+        let warnings = config_validate_warnings(&cfg, none);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("allow_shared_database = true")),
+            "shared-database opt-in warns: {warnings:?}"
         );
         // Loopback open with a provider: no open warning.
         let cfg = AppConfig::parse_str(

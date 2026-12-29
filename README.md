@@ -187,6 +187,15 @@ not your working directory; a leading `~/` in
 (`HOME`). The fully commented reference is
 `vibe-router.toml.example`.
 
+One database, one serving instance: `serve` refuses to start when
+another live vibe-router instance already serves the same
+`storage.sqlite_path` (a pid lockfile beside the database), because
+two instances split health/cache/registry state over shared rows.
+Stop the other instance, point `storage.sqlite_path` elsewhere, or
+opt in explicitly with `server.allow_shared_database = true` for an
+intentional shared-database setup (serving then continues with a
+warning). Read-only CLI commands never take the lock.
+
 Start with **one provider** — Groq here; swap in any
 OpenAI-compatible endpoint the same way. This is the whole config:
 

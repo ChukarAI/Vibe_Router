@@ -41,6 +41,14 @@ api_keys = []
 # reload that would land open on a non-loopback bind without this
 # opt-in (keys removed, or the opt-in removed while open) is refused.
 # allow_open_non_loopback = false
+# Explicit opt-in to serving while another live vibe-router instance
+# already serves the same database (default false). Serve REFUSES to
+# start on a database whose instance lock names a live holder, because
+# two instances on one database split health/cache/registry state over
+# shared rows. Set true only for an intentional shared-database setup;
+# serving then continues with a warning. Read-only CLI paths never take
+# the lock. Judged at serve startup only.
+# allow_shared_database = false
 # Distinct admin keys for the `/api/*` dashboard surface (same two
 # header spellings). When set, the dashboard key cannot spend
 # inference quota (playground chat still
