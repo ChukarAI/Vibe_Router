@@ -17395,9 +17395,45 @@ async fn store_call_bounded<T>(
     }
 }
 
+/// Flush, then one uncached usage scan, under one
+/// shared deadline (wave 153 batch B): recent/export
+/// each spent a full storage-read bound on the writer
+/// flush and then a second full bound on the scan, so
+/// a flush landing just inside its bound stacked a
+/// wedged scan behind it for twice the stated bound
+/// (20s in production) while totals/daily already
+/// spend gate, flush, and scan from one budget
+/// (waves 111/115). The flush spends only the budget
+/// remaining to the deadline and the scan inherits
+/// the same deadline for its lock wait and render.
+async fn usage_flush_then_scan<T, F, Fut>(
+    what: &'static str,
+    bound: std::time::Duration,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    flush: Fut,
+    body: F,
+) -> Result<T, crate::state::StorageReadError>
+where
+    F: FnOnce(Instant) -> Result<T, String> + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), crate::state::StorageReadError>>,
+    T: Send + 'static,
+{
+    let deadline = Instant::now() + bound;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(remaining, flush).await {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(crate::state::StorageReadError::StillComputing(format!(
+                "usage writer flush timed out after {bound:?}"
+            )));
+        }
+    }
+    usage_scan_by(what, deadline, permit, body).await
+}
+
 /// One uncached usage scan (recent/export) on the
 /// blocking pool behind the one-scan gate permit
-/// (wave 91 batch B), caller-bounded at `bound`
+/// (wave 91 batch B), caller-bounded by `deadline`
 /// (wave 111 batch B): the deadline is taken at
 /// enqueue and checked inside the task, and the scan
 /// body receives it for its connection-lock wait, so
@@ -17406,9 +17442,9 @@ async fn store_call_bounded<T>(
 /// already timed out. The permit rides inside the
 /// task either way, so no duplicate scan is admitted
 /// while this one is queued or running.
-async fn usage_scan_bounded<T, F>(
+async fn usage_scan_by<T, F>(
     what: &'static str,
-    bound: std::time::Duration,
+    deadline: Instant,
     permit: tokio::sync::OwnedSemaphorePermit,
     body: F,
 ) -> Result<T, crate::state::StorageReadError>
@@ -17416,7 +17452,7 @@ where
     F: FnOnce(Instant) -> Result<T, String> + Send + 'static,
     T: Send + 'static,
 {
-    let deadline = Instant::now() + bound;
+    let bound = deadline.saturating_duration_since(Instant::now());
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         before_store_deadline(deadline, what)?;
@@ -19406,14 +19442,12 @@ pub async fn api_usage_recent(
         Ok(permit) => permit,
         Err(e) => return usage_scan_gate_busy_error(&e),
     };
-    if let Err(e) = state.flush_sqlite_bounded().await {
-        return storage_read_error(&e);
-    }
     let store = state.store.clone();
-    let rows = usage_scan_bounded(
+    let rows = usage_flush_then_scan(
         "usage recent",
         crate::state::STORAGE_READ_TIMEOUT,
         permit,
+        state.flush_sqlite_bounded(),
         move |deadline| {
             if let Some(id) = &request_id {
                 store.recent_by_request_id_by(id, limit, deadline)
@@ -19776,14 +19810,12 @@ pub async fn api_usage_export(
         Ok(permit) => permit,
         Err(e) => return usage_scan_gate_busy_error(&e),
     };
-    if let Err(e) = state.flush_sqlite_bounded().await {
-        return storage_read_error(&e);
-    }
     let store = state.store.clone();
-    let render = usage_scan_bounded(
+    let render = usage_flush_then_scan(
         "usage export",
         crate::state::STORAGE_READ_TIMEOUT,
         permit,
+        state.flush_sqlite_bounded(),
         move |deadline| {
             // One row past the cap states truncation honestly.
             let mut rows = store
@@ -25900,6 +25932,56 @@ mod storage_error_tests {
         });
     }
 
+    /// Wave 153 batch B: recent/export spent a full
+    /// storage-read bound on the writer flush and then
+    /// a second full bound on the scan, so a flush
+    /// landing just inside its bound stacked a wedged
+    /// scan behind it for twice the stated bound (20s
+    /// in production) while totals/daily spend gate,
+    /// flush, and scan from one budget. Flush and scan
+    /// now share one deadline: a flush consuming most
+    /// of it leaves the scan only the remainder, and
+    /// the verdict stays the retryable still-computing
+    /// shape. The fake flush/scan stand in for the
+    /// wedged writer and the wedged scan at a shrunk
+    /// bound; both handlers route through this helper.
+    #[tokio::test]
+    async fn usage_flush_then_scan_shares_one_deadline_wave153() {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let permit = state
+            .try_usage_scan_permit()
+            .expect("first scan takes the permit");
+        let started = std::time::Instant::now();
+        let result = usage_flush_then_scan(
+            "usage recent",
+            std::time::Duration::from_millis(600),
+            permit,
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                Ok(())
+            },
+            |_deadline| {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                Ok::<_, String>(())
+            },
+        )
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(750),
+            "flush + scan answer inside one bound, not two stacked: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(
+                result,
+                Err(crate::state::StorageReadError::StillComputing(_))
+            ),
+            "scan past the shared deadline is still-computing: {result:?}"
+        );
+    }
+
     /// Wave 97 batch B: the stored-provider list behind
     /// `/api/health` is one-scan gated. While a list is
     /// in flight (permit held, as a wedged scan behind
@@ -29675,9 +29757,9 @@ mod wave24_admin_tests {
             let permit = state.try_usage_scan_permit().expect("scan permit");
             let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let ran_body = ran.clone();
-            let result = usage_scan_bounded(
+            let result = usage_scan_by(
                 "usage recent",
-                std::time::Duration::from_millis(200),
+                Instant::now() + std::time::Duration::from_millis(200),
                 permit,
                 move |_deadline| {
                     ran_body.store(true, std::sync::atomic::Ordering::SeqCst);
