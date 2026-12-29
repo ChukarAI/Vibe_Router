@@ -2106,6 +2106,29 @@ pub(crate) const ASSIGNMENT_FLIGHT_WAIT_BOUND: Duration = Duration::from_millis(
 /// for the next poll (flight-owns-work: dropping the
 /// handler future cancels nothing). Warm polls never
 /// reach it — the stale answer fires at 500ms.
+///
+/// Value judged wave 147 batch B (owner queue item 2,
+/// cold-cap decision) against the measured shapes and
+/// kept at 4s as engineering, not policy: a healthy
+/// compute lands in tens of milliseconds, a healthy
+/// cold compute inside the 2s cold-evidence bound plus
+/// its sync segment, and the live saturated cold
+/// computes measured 2.7-3.5s under load ~9.8 against
+/// a 5s client keepalive timeout. A 2s cap would
+/// answer retryable 503 to those legitimate cold
+/// computes and force a second poll for a payload
+/// about to land; a 10s cap would hang past the 5s
+/// client timeout and read as a dead router (000),
+/// the exact failure wave 119 closed, with the
+/// watchdog counting the recovery window as sustained
+/// unresponsiveness. 4s answers after the measured
+/// cold computes and before the client gives up, on
+/// every cold surface alike (assignment, models,
+/// admin payloads, metrics, storage-flight polls), all
+/// retryable 503 + `Retry-After: 1`, never a terminal
+/// 500, with the stale payload answering warm polls at
+/// 500ms. Pinned by
+/// `cold_wait_bound_value_pinned_wave147`.
 pub(crate) const PAYLOAD_COLD_WAIT_BOUND: Duration = Duration::from_secs(4);
 
 /// Cap on one flight-owned payload compute itself (wave
@@ -10600,6 +10623,24 @@ mod tests {
             .await;
         assert_eq!(third["n"], 2, "steady generation caches inside TTL");
         assert_eq!(computes.load(Ordering::Relaxed), 2);
+    }
+
+    /// Wave 147 batch B: the cold cap value is pinned
+    /// against its measured neighbours so a drive-by
+    /// retune cannot silently move it into either
+    /// failure shape: at or under the 2s cold-evidence
+    /// bound it would 503 legitimate saturated cold
+    /// computes (measured 2.7-3.5s), and at or past the
+    /// 5s client keepalive timeout a cold poll reads
+    /// as a dead router instead of an honest retryable
+    /// answer. Warm stale answering (500ms) stays far
+    /// inside it.
+    #[test]
+    fn cold_wait_bound_value_pinned_wave147() {
+        assert_eq!(PAYLOAD_COLD_WAIT_BOUND, Duration::from_secs(4));
+        assert!(PAYLOAD_COLD_WAIT_BOUND > COLD_EVIDENCE_BOUND);
+        assert!(PAYLOAD_COLD_WAIT_BOUND < Duration::from_secs(5));
+        assert!(ASSIGNMENT_FLIGHT_WAIT_BOUND < PAYLOAD_COLD_WAIT_BOUND);
     }
 
     /// Wave 119 batch B (live 2026-12-26 16:30 Tehran:

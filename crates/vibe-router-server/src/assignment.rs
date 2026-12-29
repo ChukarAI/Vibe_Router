@@ -2935,6 +2935,38 @@ mod tests {
         }
     }
 
+    /// Wave 147 batch B: the cold-computing verdict
+    /// itself (past the 4s cold cap with no landed
+    /// payload) answers retryable 503 + `Retry-After: 1`
+    /// in both surface envelopes, never a terminal 500;
+    /// the wave-129 test pinned the spawn-failure twin,
+    /// this pins the cold arm it shares the response
+    /// builder with.
+    #[tokio::test]
+    async fn assignment_cold_computing_retryable_wave147() {
+        for admin_surface in [true, false] {
+            let resp = assignment_build_error_response(
+                admin_surface,
+                &crate::state::AdminPayloadError::ColdComputing,
+            );
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cold computing is retryable (admin={admin_surface})"
+            );
+            assert_eq!(
+                resp.headers().get(axum::http::header::RETRY_AFTER).unwrap(),
+                "1"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains("service_unavailable"), "{body}");
+            assert!(body.contains("still computing"), "{body}");
+        }
+    }
+
     fn info(id: &str) -> ModelInfo {
         ModelInfo::unknown(id, "provider")
     }
