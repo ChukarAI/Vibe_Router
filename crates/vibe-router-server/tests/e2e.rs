@@ -18515,9 +18515,13 @@ async fn provider_data_collection_zdr_quantizations_e2e() {
 async fn models_query_filters_e2e() {
     // Three concrete models with disjoint stated metadata plus
     // the combo over two of them; auto combos disabled so the
-    // id sets are exact.
-    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
-    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    // id sets are exact. Two distinct upstreams: one shared
+    // endpoint would make bad/m and good/m exact twins, and
+    // wave-145 twin fill would state good's vision/pdf on
+    // bad/m too (covered by the twin regression tests).
+    let good_mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let bad_mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&good_mock.url(), &bad_mock.url());
     cfg.server.auto_combos = false;
     cfg.router.server.auto_combos = false;
     // good/m: tools+vision stated, long context, priced $1/$2.
