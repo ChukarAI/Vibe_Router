@@ -6,6 +6,29 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 149 numbers** (owner queue item 4,
+  stranger rehearsal): binary 19,630,328 bytes
+  (19.63 MB / 18.72 MiB, sha256
+  `192f0c87...22ad1`), 3071 tests listed
+  (batch D full run 3069 pass, 2 fail: sandbox
+  UDP-loopback environmental and one held-terminal
+  heartbeat timing flake green isolated; adjusted
+  3070 pass, 1 environmental fail), Rust 334,995
+  lines (crates .rs). The quickstart's retired Groq
+  model is replaced and every forced guess in the
+  README/example/integration path is answered; the
+  installers refuse the old asset-less v0.1.0 by
+  name and `update --check` names the missing
+  installer assets; proof/demo judge the
+  always-stated identity fields, padded ids,
+  provenance-only data policies, figure-less
+  observed limits, and alias/combo contradictions
+  (batch D regression pins every mode red pre-fix,
+  green post-fix; honest demo 12 beats, honest
+  proof 9/9 against the demo instance); a locked
+  dashboard reads locked, never stale, with its
+  editors disabled. Deploy, push, and VM sync are
+  the coordinator's step for this wave.
 - **Wave 148 numbers/deploy** (owner queue item 3,
   upstream instability proof): binary 19,630,200 bytes
   (19.63 MB / 18.72 MiB, sha256
