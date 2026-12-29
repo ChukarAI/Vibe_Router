@@ -473,6 +473,7 @@ const I18N_EN = {
   assignment_refresh_failed: "Assignment refresh failed — assignments unavailable",
   could_not_assignments: "Could not load assignments: {msg}",
   roles_unavailable_stale: "Roles unavailable (stale): {msg}",
+  roles_locked: "Roles locked: {msg}",
   status_title_word: "status: {word}",
   status_title_reason: "status: {word} — last upstream error HTTP {status}",
   passthrough_all: "(passthrough all)",
@@ -1012,6 +1013,7 @@ const I18N_FA = {
   assignment_refresh_failed: "تازه‌سازی تخصیص ناموفق بود — تخصیص‌ها در دسترس نیستند",
   could_not_assignments: "تخصیص‌ها بارگذاری نشدند: {msg}",
   roles_unavailable_stale: "نقش‌ها در دسترس نیستند (قدیمی): {msg}",
+  roles_locked: "نقش‌ها قفل‌اند: {msg}",
   status_title_word: "وضعیت: {word}",
   status_title_reason: "وضعیت: {word} — آخرین خطای بالادستی HTTP {status}",
   passthrough_all: "(عبور همه)",
@@ -1387,10 +1389,26 @@ function renderKeyUI() {
   syncComboEditorLock();
 }
 
+// Locked first touch (wave 149 batch C): data that
+// never loaded because the dashboard is locked is
+// locked, not stale — the wave-93 rule for the stale
+// banner, applied to every badge. Only a failure
+// while unlocked (or unverified) may read stale.
+function staleOrLockedLabel() {
+  return keyState === "locked" ? t("locked") : t("unavailable_stale");
+}
+function staleOrLockedStatusLabel() {
+  return keyState === "locked" ? t("locked") : t("status_unavailable_stale");
+}
+function staleOrLockedCapLabel() {
+  return keyState === "locked" ? t("locked") : t("unavailable_stale_cap");
+}
+
 // Locked dashboard (wave 100 batch C): the combo editor
 // stayed live while locked, inviting edits that could
 // only 401. Disable its inputs/save while locked; the
-// tester keeps its own inference-key path.
+// tester keeps its own inference-key path. Wave 149
+// batch C: the alias/proxy editors had the same hole.
 function syncComboEditorLock() {
   const locked = keyState === "locked";
   for (const id of [
@@ -1399,6 +1417,13 @@ function syncComboEditorLock() {
     "combo-models",
     "combo-strategy",
     "combo-save",
+    "alias-name",
+    "alias-target",
+    "alias-save",
+    "proxy-url",
+    "proxy-tag",
+    "proxy-id",
+    "proxy-save",
   ]) {
     const node = $(id);
     if (node) node.disabled = locked;
@@ -1953,7 +1978,7 @@ function renderDataPolicyUnavailable() {
   if (grid) grid.replaceChildren();
   const policyBadge = $("data-policy-badge");
   if (policyBadge) {
-    policyBadge.textContent = t("unavailable_stale");
+    policyBadge.textContent = staleOrLockedLabel();
     policyBadge.className = "badge err";
   }
   for (const id of [
@@ -2211,7 +2236,7 @@ async function loadStatus(force = false) {
     renderDataPolicyUnavailable();
     const circuitBadge = $("circuit-summary-badge");
     if (circuitBadge) {
-      circuitBadge.textContent = t("status_unavailable_stale");
+      circuitBadge.textContent = staleOrLockedStatusLabel();
       circuitBadge.className = "badge err";
     }
     // Every card fed by this fetch reads "unavailable", not the
@@ -2243,7 +2268,7 @@ async function loadStatus(force = false) {
     for (const id of ["token-ratio-badge", "cache-badge", "guardrails-badge", "data-policy-badge"]) {
       const node = $(id);
       if (node) {
-        node.textContent = t("unavailable_stale");
+        node.textContent = staleOrLockedLabel();
         node.className = "badge err";
       }
     }
@@ -2688,7 +2713,7 @@ function renderQuota(healthData, statusData, fetchedAt) {
   if (!healthData || !Array.isArray(healthData.providers)) {
     // Failed health fetch: clear the grid rather than leaving
     // stale cards standing as current.
-    note.textContent = t("unavailable_stale");
+    note.textContent = staleOrLockedLabel();
     note.className = "badge err";
     grid.replaceChildren();
     return;
@@ -2722,7 +2747,7 @@ function renderQuotaUnavailable() {
   const note = $("quota-note");
   if (grid) grid.replaceChildren();
   if (note) {
-    note.textContent = t("unavailable_stale");
+    note.textContent = staleOrLockedLabel();
     note.className = "badge err";
   }
 }
@@ -2886,7 +2911,7 @@ async function loadAssignment() {
     // The badge and refresh line must not keep claiming readiness
     // or a fresh refresh time when the load just failed.
     const offlineBadge = $("assignment-offline-badge");
-    offlineBadge.textContent = t("unavailable_stale_cap");
+    offlineBadge.textContent = staleOrLockedCapLabel();
     offlineBadge.className = "badge err";
     offlineBadge.title = "";
     $("assignment-refreshed").textContent = t("assignment_refresh_failed");
@@ -2910,7 +2935,7 @@ async function loadAssignmentPreview() {
     const previewGrid = $("roles-preview-grid");
     if (previewGrid) {
       previewGrid.replaceChildren(
-        el("p", "muted", t("roles_unavailable_stale", { msg: ltr(e.message) }))
+        el("p", "muted", t(keyState === "locked" ? "roles_locked" : "roles_unavailable_stale", { msg: ltr(e.message) }))
       );
     }
   }
@@ -3034,7 +3059,7 @@ async function loadProviders() {
   } catch (e) {
     if (!isCurrentPageLoad("providers", gen)) return;
     console.error("Failed to load providers:", e);
-    $("providers-count").textContent = t("unavailable_stale");
+    $("providers-count").textContent = staleOrLockedLabel();
     // Old rows must not stand as the current provider list.
     $("provider-rows").replaceChildren();
     const note = $("provider-note");
@@ -3179,9 +3204,8 @@ async function loadCombos() {
     if (!isCurrentPageLoad("combos", gen)) return;
     console.error("Failed to load combos:", e);
     // Never-loaded locked data is locked, not stale
-    // (wave 100 batch C).
-    $("combos-count").textContent =
-      keyState === "locked" ? t("locked") : t("unavailable_stale");
+    // (wave 100 batch C; helper wave 149).
+    $("combos-count").textContent = staleOrLockedLabel();
     $("combo-list").replaceChildren();
     const note = $("combo-note");
     note.hidden = false;
@@ -3294,7 +3318,7 @@ async function loadAliases() {
   } catch (e) {
     if (!isCurrentPageLoad("aliases", gen)) return;
     console.error("Failed to load aliases:", e);
-    $("aliases-count").textContent = t("unavailable_stale");
+    $("aliases-count").textContent = staleOrLockedLabel();
     $("alias-rows").replaceChildren();
     const note = $("alias-note");
     note.hidden = false;
@@ -3369,7 +3393,7 @@ async function loadProxies() {
   } catch (e) {
     if (!isCurrentPageLoad("proxies", gen)) return;
     console.error("Failed to load proxies:", e);
-    $("proxies-count").textContent = t("unavailable_stale");
+    $("proxies-count").textContent = staleOrLockedLabel();
     $("proxy-rows").replaceChildren();
     const note = $("proxy-note");
     note.hidden = false;

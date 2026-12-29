@@ -444,8 +444,72 @@ mod tests {
             .expect("loadCombos present");
         let combos = &combos[..combos.len().min(9000)];
         assert!(
-            combos.contains("keyState === \"locked\""),
+            combos.contains("staleOrLockedLabel()"),
             "locked combos labelled locked, not stale"
+        );
+    }
+
+    #[test]
+    fn dashboard_wave149_locked_first_touch_not_stale() {
+        // Wave 149 batch C stranger rehearsal (390px
+        // portrait, locked first touch): combos alone
+        // read "Locked" (wave 100); every other surface
+        // read "unavailable (stale)" / "Status
+        // unavailable (stale)" over data that had never
+        // loaded, contradicting the wave-93 rule that a
+        // locked 401 is the expected first-touch state,
+        // not a connection failure. One helper now
+        // labels locked as locked at every badge site,
+        // the alias/proxy editors disable while locked
+        // like the combo editor (they stayed live,
+        // inviting edits that could only 401), and
+        // disabled controls finally look disabled (no
+        // :disabled rule existed, so the locked Save
+        // button kept its live saturated styling).
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
+        for needle in [
+            "function staleOrLockedLabel()",
+            "function staleOrLockedStatusLabel()",
+            "function staleOrLockedCapLabel()",
+        ] {
+            assert!(js.contains(needle), "helper {needle}");
+        }
+        // No badge site may state the stale label
+        // directly any more; the helpers own the choice.
+        for direct in [
+            "textContent = t(\"unavailable_stale\")",
+            "textContent = t(\"status_unavailable_stale\")",
+            "textContent = t(\"unavailable_stale_cap\")",
+        ] {
+            assert!(!js.contains(direct), "direct stale label remains: {direct}");
+        }
+        assert!(
+            js.contains("keyState === \"locked\" ? \"roles_locked\" : \"roles_unavailable_stale\""),
+            "roles preview must not call locked data stale"
+        );
+        assert_eq!(js.matches("roles_locked:").count(), 2, "both languages");
+        // Alias/proxy editors join the combo editor lock.
+        let lock = js
+            .split("function syncComboEditorLock()")
+            .nth(1)
+            .expect("syncComboEditorLock present");
+        let lock = &lock[..lock.len().min(1200)];
+        for id in [
+            "alias-name",
+            "alias-target",
+            "alias-save",
+            "proxy-url",
+            "proxy-tag",
+            "proxy-id",
+            "proxy-save",
+        ] {
+            assert!(lock.contains(id), "editor lock covers {id}: {lock}");
+        }
+        // Disabled controls read as disabled.
+        assert!(
+            css.contains("button:disabled") && css.contains("input:disabled"),
+            "disabled styling present"
         );
     }
 

@@ -817,6 +817,19 @@ input:focus {
   box-shadow: 0 0 12px rgba(245, 184, 0, 0.4);
 }
 
+/* Disabled controls must look disabled (wave 149 batch
+   C): no rule existed, so a locked editor's Save button
+   kept its live saturated styling and invited clicks
+   that could only 401. */
+button:disabled,
+input:disabled,
+select:disabled,
+textarea:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
 .msg-inline {
   margin-inline-start: 12px;
   font-size: 12px;
