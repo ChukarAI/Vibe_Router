@@ -5393,4 +5393,88 @@ mod tests {
             "{outcome:?}"
         );
     }
+
+    #[test]
+    fn account_colon_currently_suspended_and_friends_wave153() {
+        // Wave 153 batch A: the punctuation-plus-adverb,
+        // relative-clause, verb-first, noun-first, and
+        // wallet/entitlement account forms, and the
+        // allocation/no-allowance-left forms, matched no
+        // default text needle, so a 400 envelope stopped
+        // terminal and a 401/403/429/5xx envelope booked
+        // generic auth/pacing at model scope, where their
+        // bare needle twins book the provider-scope
+        // account verdict and engage the sibling skip. A
+        // dead key stated in the same forms fails over
+        // without cooling the provider.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "account: currently suspended",
+                "account, which is suspended, cannot make requests",
+                "account is in a state of suspension",
+                "suspension of your account",
+                "we suspended your account",
+                "wallet is frozen",
+                "entitlement is expired",
+                "allocation exhausted",
+                "no allowance left",
+                "request failed (code: account_suspended)",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "api key: currently disabled",
+            "api key is no longer valid",
+            "we revoked your api key",
+            "cap reached",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_) | Outcome::FailoverNoCooldown { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "account will be suspended",
+            "account, which is not suspended, can make requests",
+            "we never suspended your account",
+            "upstream error",
+            "service unavailable",
+            "account is flagged",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        // An operator text rule still wins over the
+        // account-state verdict.
+        let operator = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Text("currently suspended".into()),
+            fallback: true,
+            backoff: false,
+            cooldown_ms: Some(5_000),
+            failover_without_cooldown: false,
+        }]);
+        let outcome = operator.classify(403, "account: currently suspended", 0);
+        assert_eq!(
+            fb(&outcome).cooldown,
+            Some(Duration::from_secs(5)),
+            "{outcome:?}"
+        );
+    }
 }

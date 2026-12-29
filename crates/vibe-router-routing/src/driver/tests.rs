@@ -1410,6 +1410,157 @@ async fn clear_account_adverb_sibling_skipped_wave152() {
 }
 
 #[tokio::test]
+async fn clear_account_colon_currently_sibling_skipped_wave153() {
+    // Wave 153 batch A: a clear-account verdict stated
+    // with a punctuation-plus-adverb or verb-first bridge
+    // (`account: currently suspended` on a 400 envelope,
+    // `we suspended your account` on a 403) stated no
+    // verdict, so the chain stopped terminal or the
+    // sibling re-burned the stated-dead account. It
+    // engages the sibling skip as its bare twin does: the
+    // sibling is never contacted and the distinct
+    // provider serves within cap 2. A dead key in the
+    // same bridge (`api key: currently disabled`) is not
+    // the account: the sibling still gets its attempt
+    // and serves.
+    for (status, message) in [
+        (400, "account: currently suspended"),
+        (403, "we suspended your account"),
+        (400, "allocation exhausted"),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "x".to_string(),
+            vec![Script::Json(status, err_body(message))],
+        );
+        scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+        scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+        let registry =
+            Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            upstream.clone(),
+            Policy {
+                max_attempts: 2,
+                ..quick_policy()
+            },
+        );
+        let (routed, explain) = explained(&r, chain_body()).await;
+        let routed = routed.expect("distinct provider serves");
+        assert_eq!(routed.candidate.model, "b/z", "{status} {message}");
+        assert_eq!(
+            upstream.calls.load(Ordering::SeqCst),
+            2,
+            "{status} {message}: sibling not contacted"
+        );
+        assert!(
+            outcomes(&explain).contains(&"blocked_cooldown"),
+            "{status} {message}: sibling explained blocked_cooldown: {:?}",
+            outcomes(&explain)
+        );
+    }
+    // Dead-key control: sibling contacted and serves.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(401, err_body("api key: currently disabled"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, _explain) = explained(&r, chain_body()).await;
+    let routed = routed.expect("sibling serves past the dead key");
+    assert_eq!(routed.candidate.model, "a/y");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn quota_dead_no_allowance_left_chain_wave153() {
+    // Wave 153 batch A: the daily-free head states no
+    // allowance left with an hours-long wait on a 400
+    // envelope; the form booked the quota verdict
+    // without the clear-account skip, so the sibling
+    // sharing the dead allowance re-burned it instead of
+    // the chain ending fast with a bounded Retry-After
+    // while the paid member stays uncontacted over
+    // budget.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(true)));
+    metadata.insert("a/y".to_string(), (None, None, Some(true)));
+    metadata.insert("b/z".to_string(), (None, None, Some(false)));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("no allowance left, retry in 9 hours"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_metadata(metadata)
+            .with_pool_less_providers(vec!["a".to_string()]),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    )
+    .with_budget_gate(Arc::new(FixedBudget(true)));
+    let start = std::time::Instant::now();
+    let err = r.route(chain_body()).await.expect_err("terminal error");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "fast terminal, no stated-wait sleep: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "only the quota-dead head contacted; sibling and paid never"
+    );
+    assert_eq!(err.status(), 429, "{}", err.message());
+    let retry_after = err.retry_after_secs().expect("bounded retry-after");
+    assert!(
+        (1..=86_400).contains(&retry_after),
+        "retry-after bounded: {retry_after}"
+    );
+}
+
+#[tokio::test]
 async fn quota_dead_allowance_ran_out_chain_wave151() {
     // Wave 151 batch A: the daily-free head states it
     // ran out of allowance with an hours-long wait on
