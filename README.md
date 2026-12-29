@@ -1168,17 +1168,30 @@ unauthenticated on every configuration, including a keyed server:
   neither.
 - `GET /health/ready` (alias `GET /readyz`) is readiness: `200`
   `{"status":"ok"}` only when config is loaded, storage answers a
-  cheap bounded ping, and the shutdown drain (Ctrl-C / SIGTERM) has
-  not begun. Otherwise `503` with a fixed-vocabulary reason:
-  `{"status":"not_ready","reason":"storage_unavailable"}` or
-  `{"status":"not_ready","reason":"draining"}`. Readiness means
-  process + storage + not-draining only. It never claims any
+  cheap bounded ping, the shutdown drain (Ctrl-C / SIGTERM) has
+  not begun, and no remote-catalog snapshot replay is pending
+  inside its 60-second readiness cap. Otherwise `503` with a
+  fixed-vocabulary reason:
+  `{"status":"not_ready","reason":"storage_unavailable"}`,
+  `{"status":"not_ready","reason":"draining"}`, or
+  `{"status":"not_ready","reason":"catalog_replay_pending"}`.
+  The catalog gate keeps an orchestrator from routing at a
+  gateway whose catalog providers have not registered yet; it
+  is bounded so a wedged replay cannot hold the probe red
+  forever (past the cap readiness is green degraded, and
+  unknown catalog models still answer a retryable `503`), an
+  empty feed completes the replay attempt and clears it at
+  once, and no catalog configured (including zero-provider
+  onboarding) never sets it. With the image's `HEALTHCHECK`
+  timings (start-period 10s, interval 30s, retries 3) this
+  gate alone can never mark the container unhealthy: the
+  first probe past the cap passes before three counted
+  failures accumulate. Readiness still never claims any
   upstream or provider is healthy; a dead provider is a routing
   fact, not a reason to pull the gateway out of rotation. A
-  green probe (including the Docker `HEALTHCHECK`) does not
-  mean inference can serve: zero providers configured, a
-  remote-catalog replay still pending, or every upstream down
-  all stay green by design. The storage verdict is shared
+  green probe does not mean inference can serve: zero
+  providers configured or every upstream down stays green by
+  design. The storage verdict is shared
   between concurrent probes and cached for one second; a
   failing ping still answers ready for up to ten seconds
   after the last successful one, so a transiently busy store

@@ -441,9 +441,19 @@ pub struct AppState {
     /// (`catalog_replay_pending`) so a first poll after
     /// restart whose tier/quality are still null reads
     /// as catalog-pending, not as stated-unknown.
-    /// Readiness semantics are unchanged (gating the
-    /// probe on catalog replay stays an owner decision).
+    /// Readiness gates on it inside a bound (wave 147
+    /// batch B; see `catalog_replay_pending_since`).
     catalog_replay_pending: AtomicBool,
+    /// When the current catalog-replay-pending window
+    /// began (wave 147 batch B): readiness reports
+    /// `catalog_replay_pending` only inside a bounded
+    /// window from this stamp, so a wedged or repeatedly
+    /// panicking replay cannot hold the probe red
+    /// forever while configured providers could serve.
+    /// Stamped on the false-to-true transition only (a
+    /// repeated set never extends the window), cleared
+    /// with the pending flag.
+    catalog_replay_pending_since: Mutex<Option<Instant>>,
 }
 
 /// Hard cap on one inference/admin request body (the axum
@@ -4599,6 +4609,7 @@ impl AppState {
             assignment_generation: Arc::new(AtomicU64::new(0)),
             last_evidence_save_unix: AtomicU64::new(0),
             catalog_replay_pending: AtomicBool::new(false),
+            catalog_replay_pending_since: Mutex::new(None),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -5849,8 +5860,29 @@ impl AppState {
         // only once the replay has landed.
         self.registry.set_catalog_replay_pending(pending);
         if self.catalog_replay_pending.swap(pending, Ordering::Relaxed) != pending {
+            // Stamp/clear the readiness window with the
+            // transition (wave 147 batch B): a repeated
+            // set while already pending never reaches
+            // here, so it cannot extend the bound.
+            *self.catalog_replay_pending_since.lock() = pending.then(Instant::now);
             self.bump_assignment_generation();
         }
+    }
+
+    /// Age of the current catalog-replay-pending window
+    /// (wave 147 batch B), `None` when no replay is
+    /// pending. Readiness judges this against its cap;
+    /// the assignment label and the registry keep
+    /// judging the plain pending flag, so a replay still
+    /// pending past the readiness cap keeps answering
+    /// unknown catalog models retryable.
+    pub fn catalog_replay_pending_age(&self) -> Option<Duration> {
+        if !self.catalog_replay_pending() {
+            return None;
+        }
+        self.catalog_replay_pending_since
+            .lock()
+            .map(|since| since.elapsed())
     }
 
     pub(crate) fn bump_assignment_generation(&self) {

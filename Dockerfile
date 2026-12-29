@@ -51,10 +51,15 @@ EXPOSE 20128
 # Readiness, not /v1/models: the probe is unauthenticated, so the
 # healthcheck keeps working when server.api_keys/admin_keys are set
 # (the keyed listing 401'd forever and restart-looped a healthy
-# gateway). Readiness = process + storage + not draining only:
-# a green HEALTHCHECK does NOT mean inference can serve (zero
-# providers configured, a catalog replay still pending, or dead
-# upstreams all stay green by design). The probe script follows
+# gateway). Readiness = process + storage + not draining, plus
+# a bounded catalog-replay gate (503 catalog_replay_pending
+# for at most 60s after startup while the first snapshot
+# replay is pending; with start-period 10s / interval 30s /
+# retries 3 that gate alone never marks the container
+# unhealthy, and zero-provider onboarding never sets it).
+# A green HEALTHCHECK still does NOT mean inference can
+# serve (zero providers configured or dead upstreams stay
+# green by design). The probe script follows
 # the configured bind (--port/--host on the server command line,
 # else server.port/server.host in the config, else the defaults)
 # instead of hardcoding 20128, so an overridden port does not

@@ -16551,6 +16551,7 @@ pub async fn health_live() -> Response {
 enum NotReady {
     Draining,
     StorageUnavailable,
+    CatalogReplayPending,
 }
 
 impl NotReady {
@@ -16558,25 +16559,62 @@ impl NotReady {
         match self {
             NotReady::Draining => "draining",
             NotReady::StorageUnavailable => "storage_unavailable",
+            NotReady::CatalogReplayPending => "catalog_replay_pending",
         }
     }
 }
 
+/// Cap on the catalog-replay readiness gate (wave 147
+/// batch B, owner queue item 2): readiness reports
+/// `catalog_replay_pending` while the first snapshot
+/// replay is pending, but only inside this window from
+/// when the pending flag was set. The replay is a local
+/// snapshot apply plus bounded per-provider DNS
+/// prevalidation (3s each, parallel), so a healthy
+/// replay lands in seconds; an empty feed or no
+/// snapshot completes the attempt and clears the flag
+/// at once, and no catalog configured never sets it, so
+/// zero-provider onboarding stays green. The cap exists
+/// for the wedged tail (a replay that hangs or panics
+/// into its retry backoff): past it readiness goes
+/// green degraded, because configured providers can
+/// serve and unknown catalog models already answer the
+/// wave-115 retryable 503, while a probe held red
+/// forever would pull a serving gateway out of
+/// rotation permanently. 60s also keeps the Docker
+/// HEALTHCHECK (start-period 10s, interval 30s,
+/// retries 3) from ever marking the container unhealthy
+/// on this gate alone: probes inside the window fail,
+/// the first probe past it passes, and three counted
+/// consecutive failures never accumulate.
+const CATALOG_REPLAY_READINESS_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The readiness verdict as a value: ready only when the
-/// shutdown drain has not begun and storage answered its
-/// bounded ping. Config is loaded by construction — the
-/// router only exists after `AppState::build` succeeded —
-/// so there is no separate config check to fail. Drain
-/// wins over storage: a leaving process is not ready
-/// whatever storage says. Upstream/provider health is
-/// deliberately not judged here; a dead provider is a
-/// routing fact, not a reason to pull this gateway out
-/// of rotation.
-fn readiness(draining: bool, storage_ok: bool) -> Result<(), NotReady> {
+/// shutdown drain has not begun, storage answered its
+/// bounded ping, and no catalog snapshot replay is
+/// pending inside its readiness cap. Config is loaded by
+/// construction — the router only exists after
+/// `AppState::build` succeeded — so there is no separate
+/// config check to fail. Drain wins over storage, and
+/// storage over the catalog gate: a leaving process is
+/// not ready whatever the rest says, and a dead store is
+/// the more fundamental failure. Upstream/provider
+/// health is deliberately not judged here; a dead
+/// provider is a routing fact, not a reason to pull this
+/// gateway out of rotation, and zero providers with no
+/// catalog pending stays green (onboarding must not
+/// probe red forever).
+fn readiness(
+    draining: bool,
+    storage_ok: bool,
+    catalog_pending_age: Option<std::time::Duration>,
+) -> Result<(), NotReady> {
     if draining {
         Err(NotReady::Draining)
     } else if !storage_ok {
         Err(NotReady::StorageUnavailable)
+    } else if catalog_pending_age.is_some_and(|age| age < CATALOG_REPLAY_READINESS_CAP) {
+        Err(NotReady::CatalogReplayPending)
     } else {
         Ok(())
     }
@@ -16592,26 +16630,28 @@ const READINESS_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// `GET /health/ready` (alias `/readyz`) — readiness:
 /// `200 {"status":"ok"}` only when config is loaded (by
 /// construction, above), storage answers a cheap bounded
-/// ping, and the shutdown drain has not begun; otherwise
-/// `503` with a fixed-vocabulary `reason`
-/// (`storage_unavailable` / `draining`). No auth, same
+/// ping, the shutdown drain has not begun, and no
+/// catalog snapshot replay is pending inside its cap
+/// (wave 147 batch B); otherwise `503` with a
+/// fixed-vocabulary `reason` (`storage_unavailable` /
+/// `draining` / `catalog_replay_pending`). No auth, same
 /// reasoning and same Host guard as liveness. Readiness
-/// means process + storage + not-draining only — it never
-/// claims any upstream or provider is healthy, and green
-/// does not mean inference can serve (zero providers, a
-/// catalog replay still pending, dead upstreams).
+/// still never claims any upstream or provider is
+/// healthy, and green does not mean inference can serve
+/// (zero providers, a catalog replay pending past its
+/// cap, dead upstreams all stay green).
 pub async fn health_ready(State(state): State<Arc<AppState>>) -> Response {
     // Drain first: a leaving process answers without
     // touching storage at all.
     let verdict = if state.is_draining() {
-        readiness(true, false)
+        readiness(true, false, None)
     } else {
         // Brief verdict cache + single-flight (wave 92
         // batch B): a probe herd shares one ping, and a
         // transient busy store does not false-red a
         // gateway whose last ping just succeeded.
         let storage_ok = state.storage_ready(READINESS_PING_TIMEOUT).await;
-        readiness(false, storage_ok)
+        readiness(false, storage_ok, state.catalog_replay_pending_age())
     };
     match verdict {
         Ok(()) => probe_response(StatusCode::OK, json!({"status": "ok"})),
@@ -26118,12 +26158,41 @@ mod health_probe_tests {
     /// storage error text.
     #[tokio::test]
     async fn readiness_storage_failure_and_drain() {
-        // Decision function, all four combinations: drain
-        // wins over storage.
-        assert_eq!(readiness(false, true), Ok(()));
-        assert_eq!(readiness(false, false), Err(NotReady::StorageUnavailable));
-        assert_eq!(readiness(true, true), Err(NotReady::Draining));
-        assert_eq!(readiness(true, false), Err(NotReady::Draining));
+        // Decision function: drain wins over storage,
+        // storage wins over the catalog gate, and the
+        // catalog gate holds only inside its cap (wave
+        // 147 batch B: past the cap readiness is green
+        // degraded, never red forever on a wedged
+        // replay).
+        assert_eq!(readiness(false, true, None), Ok(()));
+        assert_eq!(
+            readiness(false, false, None),
+            Err(NotReady::StorageUnavailable)
+        );
+        assert_eq!(readiness(true, true, None), Err(NotReady::Draining));
+        assert_eq!(readiness(true, false, None), Err(NotReady::Draining));
+        let young = Some(std::time::Duration::from_secs(1));
+        assert_eq!(
+            readiness(false, true, young),
+            Err(NotReady::CatalogReplayPending)
+        );
+        assert_eq!(
+            readiness(false, false, young),
+            Err(NotReady::StorageUnavailable)
+        );
+        assert_eq!(readiness(true, true, young), Err(NotReady::Draining));
+        assert_eq!(
+            readiness(false, true, Some(CATALOG_REPLAY_READINESS_CAP)),
+            Ok(())
+        );
+        assert_eq!(
+            readiness(
+                false,
+                true,
+                Some(CATALOG_REPLAY_READINESS_CAP + std::time::Duration::from_secs(600))
+            ),
+            Ok(())
+        );
 
         // Failing storage (the storage_error_tests seam):
         // ready 503 storage_unavailable, live 200.
@@ -26165,6 +26234,45 @@ mod health_probe_tests {
         );
         let resp = request(state, "GET", "/healthz", "127.0.0.1", None).await;
         assert_eq!(resp.status(), StatusCode::OK, "live through drain");
+    }
+
+    /// Wave 147 batch B (owner queue item 2, decision
+    /// 3): readiness went green while the remote-catalog
+    /// snapshot replay was still pending, so an
+    /// orchestrator routed traffic at a gateway whose
+    /// catalog providers had not registered yet (unknown
+    /// catalog models then answered the wave-115
+    /// retryable 503). Readiness now reports the fixed
+    /// `catalog_replay_pending` reason while the replay
+    /// is pending inside its bound; liveness stays up,
+    /// clearing the replay restores green, and no
+    /// catalog configured (pending never set) or zero
+    /// providers stays green exactly as before.
+    #[tokio::test]
+    async fn readiness_catalog_replay_pending_wave147() {
+        let state = keyed_state("127.0.0.1").await;
+        // No catalog replay pending: green (the
+        // no-catalog / zero-provider shape).
+        let resp = request(state.clone(), "GET", "/health/ready", "127.0.0.1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "no replay pending is ready");
+        state.set_catalog_replay_pending(true);
+        let resp = request(state.clone(), "GET", "/health/ready", "127.0.0.1", None).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "replay pending is not ready"
+        );
+        let body = body_json(resp).await;
+        assert_eq!(
+            body,
+            json!({"status": "not_ready", "reason": "catalog_replay_pending"}),
+            "{body}"
+        );
+        let resp = request(state.clone(), "GET", "/health/live", "127.0.0.1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "live through replay pending");
+        state.set_catalog_replay_pending(false);
+        let resp = request(state, "GET", "/readyz", "127.0.0.1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "replay landed is ready");
     }
 
     /// The probes are unauthenticated even when keyed, so

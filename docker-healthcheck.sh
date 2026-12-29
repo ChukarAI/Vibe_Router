@@ -18,9 +18,9 @@
 #   3. The documented defaults (127.0.0.1:20128).
 #
 # A wildcard bind (0.0.0.0 / ::) is probed on loopback.
-# Readiness semantics are unchanged: /health/ready is
-# unauthenticated and green means process + storage + not
-# draining only, never that inference can serve.
+# /health/ready is unauthenticated; green means process +
+# storage + not draining and no catalog replay pending
+# inside its 60s cap, never that inference can serve.
 #
 # The two environment overrides exist so the script can be
 # exercised outside a container (tests); they only choose

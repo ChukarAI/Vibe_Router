@@ -2563,10 +2563,12 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // warm inside `serve_many` queues its aggregates /
         // proven scans on the same mutex — replay used to
         // start after the banner and every other producer,
-        // behind both scans. Readiness can still go green
-        // before catalog providers register; gating
-        // readiness on that is an owner decision, and the
-        // probe docs say green is not inference-ready.
+        // behind both scans. Readiness gates on the
+        // pending replay inside a 60s cap (wave 147
+        // batch B), so an orchestrator does not route at
+        // the gateway before catalog providers register,
+        // while a wedged replay cannot hold it red
+        // forever; green still is not inference-ready.
         if let Some(url) = cfg.server.remote_catalog_url.clone() {
             // Label assignment payloads catalog-pending
             // until the first replay attempt completes
