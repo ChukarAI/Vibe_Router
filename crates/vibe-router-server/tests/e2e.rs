@@ -16577,9 +16577,12 @@ async fn metrics_model_series_capped_with_omitted_count() {
     cfg.router.providers = cfg.providers.clone();
     let (base, state) = spawn_server(&cfg).await;
     // The alphabetically-last model is cooling: it must survive
-    // the cap ahead of unknown-health models.
+    // the cap ahead of unknown-health models. Book it under the
+    // canonical exact-twin health key, as the driver does (wave
+    // 97; metrics judge the canonical key since wave 146 batch B,
+    // and good/bad share one endpoint in this fixture).
     state.health.record(
-        "good/m1099",
+        &state.registry.health_model_id("good/m1099"),
         vibe_router_core::Outcome::Fallback(vibe_router_core::Fallback::new(503)),
     );
     let (status, _, body) = scrape(&base, None).await;
