@@ -2100,13 +2100,30 @@ fn assignment_payload_sync(
         // Wave 91 batch A (M4): while any ranked entry is
         // ready, an unavailable entry (proven but
         // credential-unavailable included) must not
-        // outrank it on tier/score. With nothing ready the
-        // unavailable entries still rank, status honest.
+        // outrank it on tier/score. Wave 148 batch B:
+        // the same discipline binds while any ranked
+        // candidate is merely cooling or rate-limited -
+        // it reopens, an unavailable route has no expiry
+        // that fixes it, and with nothing ready the
+        // credential-dead proven strong model beat the
+        // cooling proven weak one through ranked_pick's
+        // aggregate arm. It also binds the heuristic
+        // fallback below, which stood unchecked when
+        // ranking was unusable (no metadata, no proven
+        // candidate) and recommended a flagship-named
+        // credential-dead model over a plain ready one.
+        // With every candidate unavailable the entries
+        // still rank, status honest.
+        let rankable =
+            |m: &ModelInfo| m.owned_by != "alias" && !vibe_router_core::is_auto_model(&m.id);
+        let any_servable = ranked_infos
+            .iter()
+            .any(|m| rankable(m) && status_of(&m.id) != "unavailable");
         let servable_infos: Vec<ModelInfo>;
-        let ranked_infos = if ranked_infos.iter().any(|m| ready(&m.id))
+        let ranked_infos = if any_servable
             && ranked_infos
                 .iter()
-                .any(|m| status_of(&m.id) == "unavailable")
+                .any(|m| rankable(m) && status_of(&m.id) == "unavailable")
         {
             servable_infos = ranked_infos
                 .iter()
@@ -2121,8 +2138,9 @@ fn assignment_payload_sync(
             .or_else(|| {
                 (floor_eligible_model(&heuristic, state, &floor, &ceiling)
                     && (!free_only || free_eligible_model(&heuristic, state))
-                    && (!over_budget || budget_eligible_model(&heuristic, state)))
-                .then(|| heuristic.clone())
+                    && (!over_budget || budget_eligible_model(&heuristic, state))
+                    && (!any_servable || status_of(&heuristic) != "unavailable"))
+                    .then(|| heuristic.clone())
             })
             .or_else(|| {
                 ranked_infos
@@ -2445,12 +2463,14 @@ enum Role {
 /// keeps the historical key order exactly; within the proven
 /// class `ready` moves ahead of the tier key (a proven route
 /// that can serve now beats a proven stronger route that is
-/// cooling), with Code's tool-support class still first:
+/// cooling), Code's tool-support class included (wave 148
+/// batch B: it ranked ahead of ready, so a cooling proven
+/// tools-stated model beat a ready proven one):
 /// * Boss/Debug: proven, ready, tier, quality score, measured
 ///   success rate, measured latency p50 (unproven: tier, ready,
 ///   then as proven).
-/// * Code: proven, tool support class (stated-true, unknown,
-///   stated-false), ready, tier, quality score, measured
+/// * Code: proven, ready, tool support class (stated-true,
+///   unknown, stated-false), tier, quality score, measured
 ///   success rate, measured latency p50 (unproven: tools, tier,
 ///   ready, then as proven). Latency is a tiebreak only —
 ///   after success rate, ascending, unknown last, and only
@@ -2660,10 +2680,18 @@ fn ranked_pick(
                     Some(false) => 2,
                 };
                 if *proven {
+                    // Ready ahead of the tools class too
+                    // (wave 148 batch B): a cooling proven
+                    // tools-stated model beat a ready
+                    // proven model with unstated tool
+                    // support, so the code pick read
+                    // cooling while a proven route could
+                    // serve now. Tools still decide among
+                    // equally-ready proven candidates.
                     [
                         proven_key,
-                        tools_class,
                         ready_key,
+                        tools_class,
                         tier_desc,
                         score_desc,
                         success_desc,
@@ -3303,6 +3331,55 @@ mod tests {
             .as_deref(),
             Some("vendor/strong"),
             "unproven-only ranking unchanged: tier decides"
+        );
+    }
+
+    #[test]
+    fn ranked_code_cooling_proven_yields_to_ready_proven_wave148() {
+        // Wave 148 batch B (upstream instability): within
+        // the proven class every role ranks ready ahead
+        // of tier, but Code ranked its tool-support
+        // class ahead of ready, so a proven cooling
+        // tools-stated model beat a proven ready model
+        // whose tool support was merely unstated and
+        // every unconfigured code pick read cooling
+        // while a proven route could serve now. A
+        // cooling proven model yields to the next
+        // proven one; tool support still decides among
+        // equally-ready proven candidates.
+        let mut cooling = info("vendor/cooling-tools");
+        cooling.tier = Some(QualityTier::Strong);
+        cooling.supports_tools = Some(true);
+        let mut ready_model = info("vendor/ready-unknown-tools");
+        ready_model.tier = Some(QualityTier::Weak);
+        let infos = vec![cooling, ready_model];
+        assert_eq!(
+            ranked_pick(
+                Role::Code,
+                &infos,
+                &HashMap::new(),
+                &|id| id == "vendor/ready-unknown-tools",
+                &|_| true,
+                "vendor/cooling-tools"
+            )
+            .as_deref(),
+            Some("vendor/ready-unknown-tools"),
+            "code: ready proven beats cooling proven whatever the tools class"
+        );
+        // Both ready: the tools class still decides
+        // ahead of tier within the proven class.
+        assert_eq!(
+            ranked_pick(
+                Role::Code,
+                &infos,
+                &HashMap::new(),
+                &|_| true,
+                &|_| true,
+                "vendor/ready-unknown-tools"
+            )
+            .as_deref(),
+            Some("vendor/cooling-tools"),
+            "code: tools class still decides among ready proven"
         );
     }
 
@@ -4667,6 +4744,97 @@ mod tests {
             assert_eq!(
                 v["roles"][role]["model"], "q/m",
                 "{role} ready unproven beats proven credential-unavailable: {v}"
+            );
+            assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn assignment_dead_proven_yields_to_cooling_proven_wave148() {
+        // Wave 148 batch B: the wave-91 unavailable
+        // filter only fired while some ranked entry was
+        // ready. With nothing ready, a credential-dead
+        // proven strong model (aggregate success on
+        // record) re-entered the proven class through
+        // ranked_pick's aggregate arm, undoing the
+        // snapshot's all-unavailable demotion, and beat
+        // a cooling proven weak model on tier: every
+        // role recommended a route with no expiry that
+        // fixes it over one that reopens. Unavailable
+        // entries yield whenever any ranked candidate
+        // is not unavailable, ready or merely cooling.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_combos = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             auth = { scheme = \"Bearer\", secret = \"env:VIBE_ROUTER_TEST_UNSET_WAVE148\" }\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.95\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"weak\"\nquality_score = 0.3\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        state
+            .record_usage(vibe_router_storage::UsageRecord {
+                requested_model: "p/m".to_string(),
+                served_model: "p/m".to_string(),
+                provider: "p".to_string(),
+                status: 200,
+                ts: now,
+                ..Default::default()
+            })
+            .await;
+        state
+            .health
+            .record("q/m", vibe_router_core::Outcome::Success);
+        state.health.record(
+            "q/m",
+            vibe_router_core::Outcome::Fallback(
+                vibe_router_core::Fallback::new(503)
+                    .with_cooldown(std::time::Duration::from_secs(600)),
+            ),
+        );
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(
+                v["roles"][role]["model"], "q/m",
+                "{role} cooling proven beats credential-dead proven: {v}"
+            );
+            assert_eq!(v["roles"][role]["status"], "cooling", "{role}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn assignment_dead_heuristic_yields_to_ready_wave148() {
+        // Wave 148 batch B: with no tier metadata and
+        // no proven candidate ranking is unusable and
+        // the name heuristic stood unchecked, so a
+        // flagship-named credential-dead model was
+        // recommended for every role while a plain
+        // ready model could serve. The wave-91
+        // unavailable discipline binds the heuristic
+        // and first-entry fallbacks too, not only the
+        // ranked list.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_combos = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             auth = { scheme = \"Bearer\", secret = \"env:VIBE_ROUTER_TEST_UNSET_WAVE148\" }\n\
+             [[providers.models]]\nid = \"gpt-4o\"\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"plain\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(
+                v["roles"][role]["model"], "q/plain",
+                "{role} ready plain beats credential-dead heuristic: {v}"
             );
             assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
         }

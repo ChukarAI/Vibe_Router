@@ -5129,17 +5129,27 @@ impl AppState {
     /// cache warm; an identity change (provider endpoint/format,
     /// combo members, alias target) invalidates answers produced
     /// under the old routing.
+    ///
+    /// The assignment generation bumps on every applied
+    /// pass, identity change or not (wave 148 batch B):
+    /// advertised metadata the fingerprint deliberately
+    /// excludes (tier, quality score/source, display
+    /// name, stated limits) is exactly what assignment
+    /// ranks and models states, so a feed dropping a
+    /// model's tier while the model stays left the TTL
+    /// payload answering the stale tier claim inside
+    /// the TTL, and stale-serving under saturation
+    /// could extend it well past. The bump costs one
+    /// recompute per applied pass; the prompt cache
+    /// still purges only on identity change.
     pub fn purge_cache_on_identity_change(&self, before: &str) {
         if self.registry.identity_fingerprint() != before {
             self.cache.purge();
-            // A catalog/discovery landing changed what
-            // assignment ranks: its TTL payload must not
-            // answer from before the landing (wave 95
-            // batch B). After the mutation, like every
-            // generation bump.
-            self.bump_assignment_generation();
             tracing::info!("routing identity changed; prompt cache purged");
         }
+        // After the mutation, like every generation
+        // bump (wave 95 batch B).
+        self.bump_assignment_generation();
     }
 
     /// Refresh the cached daily-spend total if stale. Called before
@@ -10710,6 +10720,60 @@ mod tests {
         );
     }
 
+    /// Wave 148 batch B: the models listing twin of
+    /// the wave-119 cold assignment bound had no pin
+    /// of its own. A cold listing poll behind a
+    /// wedged build answers `None` at the bound (the
+    /// handler's retryable 503 + Retry-After, never a
+    /// terminal 500 or a hang to the 60s compute
+    /// cap); a warm poll answers the landed listing
+    /// stale inside the bound.
+    #[tokio::test]
+    async fn cold_models_poll_bounded_wave148() {
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let started = Instant::now();
+        let cold = state
+            .models_listing_bounded(
+                || async { std::future::pending::<Result<Arc<ModelsListing>, String>>().await },
+                Duration::from_millis(100),
+            )
+            .await;
+        assert!(cold.is_none(), "cold wedged listing answers at the bound");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cold bound fires, not the 60s compute cap: {:?}",
+            started.elapsed()
+        );
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let landed = state
+            .models_listing(|| async {
+                Ok(Arc::new(ModelsListing::new(vec![
+                    serde_json::json!({ "id": "p/m" }),
+                ])))
+            })
+            .await
+            .expect("models listing lands");
+        assert_eq!(landed.entries.len(), 1);
+        state.bump_assignment_generation();
+        let started = Instant::now();
+        let warm = state
+            .models_listing_bounded(
+                || async { std::future::pending::<Result<Arc<ModelsListing>, String>>().await },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("warm poll answers stale, never the cold verdict")
+            .expect("warm stale listing is the landed success");
+        assert_eq!(warm.entries.len(), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stale answer inside the cold bound: {:?}",
+            started.elapsed()
+        );
+    }
+
     /// Wave 120 batch B (the wave-119 deferred admin
     /// twin): admin payload polls had the warm stale
     /// answer at the 2s wait bound but no cold bound, so
@@ -10813,8 +10877,9 @@ mod tests {
         // cache but left the assignment TTL payload
         // answering from before the landing. The identity
         // hook now bumps the assignment generation, so
-        // the next poll recomputes inside the TTL; an
-        // identity-preserving pass keeps the TTL serving.
+        // the next poll recomputes inside the TTL
+        // (since wave 148 batch B every applied pass
+        // bumps; see the tier-only twin below).
         let stub = StubBackend::new(vec![]);
         let state = state_with_stub(&stub).await;
         let computes = Arc::new(AtomicUsize::new(0));
@@ -10840,14 +10905,20 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&first.body).unwrap(),
             first.value
         );
-        // Identity-preserving pass: TTL still serves.
+        // Identity-preserving pass: since wave 148
+        // batch B every applied pass bumps the
+        // generation (advertised metadata the
+        // fingerprint excludes still changed what
+        // assignment states), so the payload
+        // recomputes; only the prompt-cache purge
+        // stays identity-gated.
         let before = state.registry.identity_fingerprint();
         state.purge_cache_on_identity_change(&before);
         let second = state
             .assignment_payload(compute(computes.clone()))
             .await
             .expect("assignment payload lands");
-        assert_eq!(second.value["n"], 1, "no identity change, TTL serves");
+        assert_eq!(second.value["n"], 2, "applied pass invalidates the TTL");
         // Catalog landing registers a provider: identity
         // moves, the landed payload must not answer.
         let before = state.registry.identity_fingerprint();
@@ -10893,10 +10964,105 @@ mod tests {
             .await
             .expect("assignment payload lands");
         assert_eq!(
-            third.value["n"], 2,
+            third.value["n"], 3,
             "catalog identity change invalidates the assignment TTL cache"
         );
-        assert_eq!(computes.load(Ordering::Relaxed), 2);
+        assert_eq!(computes.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn catalog_tier_only_change_invalidates_assignment_ttl_wave148() {
+        // Wave 148 batch B (upstream instability): the
+        // feed dropping a model's stated tier (tier
+        // coverage 22 -> fewer while the model stays)
+        // does not move the routing-identity
+        // fingerprint - tier/score are excluded
+        // auto-ordering inputs - so the sync hook kept
+        // the assignment/models TTL payload answering
+        // the stale tier claim inside the TTL, and
+        // stale-serving under saturation could extend
+        // it well past. An applied catalog/discovery
+        // pass now always bumps the assignment
+        // generation (the prompt cache still purges
+        // only on identity change), so the next poll
+        // recomputes from the feed as applied.
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let provider_with_tier = |tier: Option<&str>| {
+            let rp = vibe_router_storage::RuntimeProvider {
+                id: "cat148".into(),
+                display_name: None,
+                base_url: "https://93.184.216.50/v1".into(),
+                format: None,
+                auth_scheme: None,
+                auth_secret: None,
+                api_keys: Vec::new(),
+                key_strategy: None,
+                headers: Vec::new(),
+                models: vec![vibe_router_storage::RuntimeModel {
+                    id: "m1".into(),
+                    name: None,
+                    context: None,
+                    max_output: None,
+                    effort_levels: None,
+                    supports_tools: None,
+                    supports_vision: None,
+                    free: None,
+                    price_micros: None,
+                    tier: tier.map(str::to_string),
+                    quality_score: tier.map(|_| 0.9),
+                    quality_source: tier.map(|_| "radar".to_string()),
+                    capabilities: Vec::new(),
+                }],
+                passthrough: false,
+                billing: None,
+                data_policy: None,
+                enabled: Some(true),
+                last_health_check: None,
+            };
+            vibe_router_providers::build_provider(&provider_from_runtime(&rp))
+        };
+        state
+            .registry
+            .set_runtime_provider(provider_with_tier(Some("strong")));
+        let computes = Arc::new(AtomicUsize::new(0));
+        let compute = |computes: Arc<AtomicUsize>| {
+            move || {
+                let computes = computes.clone();
+                async move {
+                    let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
+                    Ok(Arc::new(AssignmentPayload::new(
+                        serde_json::json!({ "n": n }),
+                    )))
+                }
+            }
+        };
+        let first = state
+            .assignment_payload(compute(computes.clone()))
+            .await
+            .expect("assignment payload lands");
+        assert_eq!(first.value["n"], 1);
+        // The feed stops stating the tier: identity
+        // fingerprint unchanged, advertised metadata
+        // changed.
+        let before = state.registry.identity_fingerprint();
+        state
+            .registry
+            .set_runtime_provider(provider_with_tier(None));
+        assert_eq!(
+            before,
+            state.registry.identity_fingerprint(),
+            "tier-only change is not a routing-identity change"
+        );
+        state.purge_cache_on_identity_change(&before);
+        let second = state
+            .assignment_payload(compute(computes.clone()))
+            .await
+            .expect("assignment payload lands");
+        assert_eq!(
+            second.value["n"], 2,
+            "tier-only catalog change must not serve the stale TTL payload"
+        );
     }
 
     #[tokio::test]

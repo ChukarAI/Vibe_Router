@@ -1910,6 +1910,106 @@ async fn providers_catalog_stale_entry_is_removed() {
 }
 
 #[tokio::test]
+async fn catalog_shrink_tier_latency_drop_and_flap_back_wave148() {
+    // Wave 148 batch B (upstream instability, live
+    // 63 -> 62 -> 60 catalog shrink): a present
+    // non-truncated feed that shrinks must delist
+    // exactly what it dropped and drop tier/latency
+    // claims it stopped stating for a model that
+    // stays, with the advertised count and the
+    // daily-free chain reflecting the feed; when the
+    // dropped provider flaps back it re-registers
+    // with its stated metadata, no stale claim in
+    // between and no residue after.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let entry = |id: &str, tier: Option<&str>| {
+        let mut model = serde_json::json!({
+            "id": "model-a", "context_length": 128000, "supports_tools": true,
+            "latency_p50_ms": 120, "samples": 40, "success_rate": 0.99
+        });
+        if let Some(tier) = tier {
+            model["tier"] = serde_json::json!(tier);
+            model["quality_score"] = serde_json::json!(0.9);
+            model["quality_source"] = serde_json::json!("radar");
+        }
+        serde_json::json!({
+            "provider_id": id,
+            "name": id,
+            "base_url": "https://93.184.216.34/v1",
+            "access_section": "truly_free",
+            "requires_key": false,
+            "wire_format": "openai_compat",
+            "models": [model]
+        })
+    };
+    let advertised =
+        |registry: &Registry, id: &str| registry.list().into_iter().find(|m| m.id == id);
+
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [entry("alpha", Some("strong")), entry("beta", Some("weak"))]
+        }),
+    )
+    .await;
+    let alpha = advertised(&registry, "alpha/model-a").expect("alpha advertised");
+    assert_eq!(alpha.tier, Some(vibe_router_core::QualityTier::Strong));
+    assert_eq!(alpha.stated_latency_p50_ms, Some(120));
+    assert!(advertised(&registry, "beta/model-a").is_some());
+    let chain = registry.combo("daily-free").expect("daily-free built");
+    assert!(chain.models.contains(&"alpha/model-a".to_string()));
+    assert!(chain.models.contains(&"beta/model-a".to_string()));
+
+    // Shrink: beta leaves, alpha stays but the feed
+    // stops stating its tier and latency.
+    let mut alpha_bare = entry("alpha", None);
+    alpha_bare["models"][0]
+        .as_object_mut()
+        .expect("model object")
+        .retain(|key, _| !matches!(key.as_str(), "latency_p50_ms" | "samples" | "success_rate"));
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "providers_catalog": [alpha_bare] }),
+    )
+    .await;
+    assert!(
+        advertised(&registry, "beta/model-a").is_none(),
+        "shrunk feed delists beta"
+    );
+    assert!(registry.provider("beta").is_none());
+    let alpha = advertised(&registry, "alpha/model-a").expect("alpha still advertised");
+    assert_eq!(alpha.tier, None, "dropped tier claim must not linger");
+    assert_eq!(alpha.quality_score_milli, None);
+    assert_eq!(
+        alpha.stated_latency_p50_ms, None,
+        "dropped stated latency must not linger"
+    );
+    let chain = registry.combo("daily-free").expect("daily-free rebuilt");
+    assert_eq!(chain.models, vec!["alpha/model-a".to_string()]);
+
+    // Flap back: beta returns and alpha's tier is
+    // stated again; both read exactly as stated.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [entry("alpha", Some("strong")), entry("beta", Some("weak"))]
+        }),
+    )
+    .await;
+    let alpha = advertised(&registry, "alpha/model-a").expect("alpha advertised again");
+    assert_eq!(alpha.tier, Some(vibe_router_core::QualityTier::Strong));
+    assert_eq!(alpha.stated_latency_p50_ms, Some(120));
+    let beta = advertised(&registry, "beta/model-a").expect("beta back");
+    assert_eq!(beta.tier, Some(vibe_router_core::QualityTier::Weak));
+    let chain = registry.combo("daily-free").expect("daily-free rebuilt");
+    assert!(chain.models.contains(&"beta/model-a".to_string()));
+}
+
+#[tokio::test]
 async fn data_policy_declaration_is_operator_authorship_catalog_never_clobbers() {
     // Wave 39 batch B: the feed carries no policy metadata, so
     // a declared data policy can only be the operator's. Once
