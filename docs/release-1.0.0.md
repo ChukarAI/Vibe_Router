@@ -95,8 +95,8 @@
 
 ## Release notes draft (user-facing, honest)
 
-Vibe Router 1.0.0 — one small binary (19.63 MB / 18.72 MiB on
-x86_64 Linux as measured at the wave-149 rehearsal, 2026-12-29;
+Vibe Router 1.0.0 — one small binary (19.68 MB / 18.77 MiB on
+x86_64 Linux as measured at wave 151, 2026-12-29;
 size varies by platform/toolchain; ~15 MiB RAM typical, mean
 15.59 MiB over the live sampler frozen 2026-12-23) that sits
 between your AI tools and every model you can reach:
@@ -304,8 +304,8 @@ wave; no build was run):
 
 | Figure | Value | Source |
 |---|---|---|
-| Tests listed | 3073 (3072 pass, 1 sandbox UDP-loopback environmental fail, no flake) | wave-150 full run |
-| Binary | 19,630,328 bytes (19.63 MB / 18.72 MiB), sha256 `192f0c87…22ad1`, x86_64 Linux stripped, glibc-dynamic | wave 149; size re-verified on disk wave 150 |
+| Tests listed | 3080 (3079 pass, 1 sandbox UDP-loopback environmental fail) | wave-151 full run |
+| Binary | 19,682,936 bytes (19.68 MB / 18.77 MiB), sha256 `8dd9c284…468e1`, x86_64 Linux stripped, glibc-dynamic | wave 151 release build |
 | Rust | 334,995 lines (crates `.rs`) | wave 149; re-counted wave 150 |
 | Catalog at deploy | 63 entries, tier 23 (strong 7), latency 53, offer 54 | wave-149 deploy; feed-dependent snapshot, never a fixed inventory |
 | Zero-key demo | 12 beats, exit 0, 6.8s | wave-149 stranger rehearsal |
