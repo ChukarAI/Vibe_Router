@@ -257,9 +257,14 @@ class ScriptArgumentContractTest(unittest.TestCase):
 
 class ProofStubTest(unittest.TestCase):
     """proof.sh against a stub router (wave 92 batch C):
-    BASE userinfo/query redacted from the header, and a
-    per-choice error or finish_reason "error" is a stream
-    failure, not a clean finish.
+    a query-carrying BASE refused by name with the
+    pasted secret never printed, and a per-choice
+    error or finish_reason "error" is a stream
+    failure, not a clean finish. Wave 151 batch C:
+    the stub states the honest shapes proof.sh now
+    judges (four ready roles, closed header
+    vocabulary with no Server/Date, full inference
+    bodies), so the clean run is a real 9/9.
     """
 
     stream_mode = "clean"
@@ -274,29 +279,65 @@ class ProofStubTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-            def _send(self, obj, headers=()):
+            def _send(self, obj, headers=(),
+                      ctype="application/json"):
                 body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                # send_response_only: the Server/Date
+                # pair send_response adds is outside
+                # the closed header vocabulary proof.sh
+                # judges (wave 139/140 batch C).
+                self.send_response_only(200)
+                self.send_header("Content-Type", ctype)
                 for name, value in headers:
                     self.send_header(name, value)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                if ctype == "text/event-stream":
+                    # The stream states chunked framing;
+                    # a content-length on it is judged
+                    # malformed (wave 139 batch C).
+                    self.send_header("Transfer-Encoding",
+                                     "chunked")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"%x\r\n%s\r\n0\r\n\r\n"
+                        % (len(body), body))
+                else:
+                    self.send_header("Content-Length",
+                                     str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            @staticmethod
+            def _inference_headers():
+                return [("x-vibe-request-id", "vr_stub"),
+                        ("x-request-id", "vr_stub"),
+                        ("x-vibe-router-provider", "stub"),
+                        ("x-vr-provider", "stub")]
 
             def do_GET(self):
                 path = self.path
                 if "/health/live" in path or "/health/ready" in path:
                     self._send({"status": "ok"})
                 elif "/v1/assignment" in path:
-                    self._send({"roles": {"daily": {
-                        "model": "m", "status": "ready",
-                        "readiness": {"basis": "observed"}}}})
+                    role = {"model": "m", "status": "ready",
+                            "readiness": {
+                                "basis": "observed_success"}}
+                    self._send({"roles": {
+                        r: dict(role) for r in
+                        ("boss", "code", "debug", "chat")}})
                 elif "/v1/models" in path:
-                    self._send({"data": [{"id": "m", "tier": "free",
-                                           "latency_p50_ms": 10}]})
+                    self._send({"object": "list", "data": [{
+                        "id": "m", "object": "model",
+                        "tier": "strong",
+                        "latency_p50_ms": 10}]})
                 elif "/api/usage/recent" in path:
-                    self._send([{"request_id": "vr_stub"}])
+                    self._send({"rows": [{
+                        "request_id": "vr_stub",
+                        "status": 200, "error_code": None,
+                        "requested_model": "m",
+                        "operation": "chat",
+                        "provider": "stub",
+                        "prompt_tokens": 5,
+                        "completion_tokens": 1}]})
                 else:
                     self._send({})
 
@@ -305,36 +346,85 @@ class ProofStubTest(unittest.TestCase):
                 req = json.loads(self.rfile.read(length) or b"{}")
                 path = self.path
                 if "/v1/responses" in path:
-                    self._send({"output_text": "OK"})
+                    self._send({
+                        "id": "resp_1", "object": "response",
+                        "model": "m", "status": "completed",
+                        "incomplete_details": None,
+                        "output": [{
+                            "id": "msg_0", "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{
+                                "type": "output_text",
+                                "text": "OK",
+                                "annotations": [],
+                                "logprobs": []}]}],
+                        "output_text": "OK",
+                        "usage": {"input_tokens": 5,
+                                  "output_tokens": 1,
+                                  "total_tokens": 6,
+                                  "cost_micros": 0,
+                                  "cost": 0}},
+                        headers=self._inference_headers())
                 elif "/v1/messages" in path:
-                    self._send({"content": [{"type": "text", "text": "OK"}]})
+                    self._send({
+                        "id": "msg_1", "type": "message",
+                        "role": "assistant", "model": "m",
+                        "stop_reason": "end_turn",
+                        "stop_sequence": None,
+                        "content": [{"type": "text",
+                                     "text": "OK"}],
+                        "usage": {"input_tokens": 5,
+                                  "output_tokens": 1}},
+                        headers=self._inference_headers())
                 elif req.get("stream"):
+                    def frame(delta, finish, **extra):
+                        choice = {"index": 0, "delta": delta,
+                                  "finish_reason": finish}
+                        choice.update(extra)
+                        return {"id": "chatcmpl-1",
+                                "object":
+                                    "chat.completion.chunk",
+                                "model": "m",
+                                "choices": [choice]}
+
                     frames = {
                         "clean": [
-                            {"choices": [{"delta": {"content": "OK"},
-                                          "finish_reason": None}]},
-                            {"choices": [{"delta": {},
-                                          "finish_reason": "stop"}]},
+                            frame({"role": "assistant",
+                                   "content": "OK"}, None),
+                            frame({}, "stop"),
                         ],
                         "choice_error": [
-                            {"choices": [{"delta": {"content": "OK"},
-                                          "error": {"message": "boom"},
-                                          "finish_reason": "stop"}]},
+                            frame({"content": "OK"}, "stop",
+                                  error={"message": "boom"}),
                         ],
                         "finish_error": [
-                            {"choices": [{"delta": {"content": "OK"},
-                                          "finish_reason": "error"}]},
+                            frame({"content": "OK"}, "error"),
                         ],
                     }[outer.stream_mode]
                     body = "".join(
                         f"data: {json.dumps(f)}\n\n" for f in frames
                     ) + "data: [DONE]\n\n"
-                    self._send(body.encode())
+                    self._send(body.encode(),
+                               headers=self._inference_headers(),
+                               ctype="text/event-stream")
                 else:
                     self._send(
-                        {"choices": [{"message": {"content": "OK"}}]},
-                        headers=[("x-vibe-request-id", "vr_stub"),
-                                 ("x-vibe-router-provider", "stub")])
+                        {"id": "chatcmpl-1",
+                         "object": "chat.completion",
+                         "model": "m",
+                         "choices": [{
+                             "index": 0,
+                             "message": {
+                                 "role": "assistant",
+                                 "content": "OK"},
+                             "finish_reason": "stop"}],
+                         "usage": {"prompt_tokens": 5,
+                                   "completion_tokens": 1,
+                                   "total_tokens": 6,
+                                   "cost_micros": 0,
+                                   "cost": 0}},
+                        headers=self._inference_headers())
 
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
         cls.port = cls.server.server_address[1]
@@ -351,15 +441,27 @@ class ProofStubTest(unittest.TestCase):
             capture_output=True, text=True, timeout=60,
             env=_script_env(VIBE_ROUTER_URL=base, PROOF_TIMEOUT="10"))
 
-    def test_clean_stream_passes_and_base_is_redacted(self):
+    def test_clean_stream_passes_and_query_base_refused(self):
+        # Wave 151 batch C: this test still expected a
+        # query-carrying base URL to be accepted and
+        # redacted, but proof.sh has refused a query or
+        # fragment by name since wave 94 (it mangles
+        # every request path), so the suite was red on
+        # main. The clean stream passes on the bare
+        # base; the query base is refused before any
+        # request and the pasted secret never prints.
         type(self).stream_mode = "clean"
+        out = self._proof(f"http://127.0.0.1:{self.port}")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("PASS stream", out.stdout)
+        self.assertIn(f"http://127.0.0.1:{self.port}", out.stdout)
         base = (f"http://user:s3cr3t@127.0.0.1:{self.port}"
                 "?token=s3cr3t")
         out = self._proof(base)
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("PASS stream", out.stdout)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("must not contain a query string",
+                      out.stdout + out.stderr)
         self.assertNotIn("s3cr3t", out.stdout + out.stderr)
-        self.assertIn(f"http://127.0.0.1:{self.port}", out.stdout)
 
     def test_choice_error_is_stream_failure(self):
         type(self).stream_mode = "choice_error"

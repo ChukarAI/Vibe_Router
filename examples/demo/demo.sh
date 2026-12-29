@@ -855,6 +855,14 @@ mock_ready "$PRIMARY_PORT" mock-primary || fail "mock primary upstream did not c
 mock_ready "$PEER_PORT" mock-peer || fail "mock peer upstream did not come up as itself on port $PEER_PORT"
 
 beat "3. Start Vibe Router on $BASE"
+# Wave 151 batch C (proof.sh twin): the demo start
+# instant floors the completion/stream created
+# figures below; a mock (or a wrong server on the
+# port) replaying an answer created years before
+# this demo started completed the demo beside the
+# epoch floor wave 150 judged.
+DEMO_PROCESS_STARTED="$(python3 -c 'import time; print(int(time.time()))')"
+export DEMO_PROCESS_STARTED
 "$BIN" serve -c "$CONFIG" --port "$PORT" &
 ROUTER_PID=$!
 for _ in $(seq 1 50); do
@@ -1232,6 +1240,15 @@ for m in resp["data"]:
             type(at) is int
             and 946684800000 <= at
             <= (_time.time() + 604800) * 1000), resp
+        # Wave 151 batch C (proof.sh twin): the
+        # observation cannot precede the process
+        # start the catalog created figure states.
+        _created = {x.get("created")
+                    for x in resp["data"]
+                    if type(x.get("created")) is int}
+        if type(at) is int and len(_created) == 1:
+            assert at >= (next(iter(_created))
+                          - 300) * 1000, resp
         for key in ("reset_after_ms",
                     "reset_tokens_after_ms",
                     "retry_after_ms"):
@@ -1676,10 +1693,14 @@ for key in ("id", "model"):
     assert resp.get(key) is None or resp.get(key).strip(
         " \t\r\n\u00ad\u200b\u200c\u200d\ufeff"), resp
 import time as _time
+_started = os.environ.get("DEMO_PROCESS_STARTED") or ""
 assert resp.get("created") is None or (
     type(resp.get("created")) is int
     and 946684800 <= resp.get("created")
-    <= _time.time() + 604800), resp
+    <= _time.time() + 604800
+    and (not _started.isdigit()
+         or resp.get("created")
+         >= int(_started) - 300)), resp
 assert resp.get("service_tier") in (
     None, "auto", "default", "flex", "priority", "scale"), resp
 usage = resp.get("usage")
@@ -1931,7 +1952,7 @@ curl -fsS -m 30 -N -D "$HDRS" "$BASE/v1/chat/completions" \
     -H 'Content-Type: application/json' \
     -d '{"model":"demo","stream":true,"messages":[{"role":"user","content":"Say hello"}]}' \
     | python3 -c '
-import json, sys
+import json, os, sys
 def strict_object(pairs):
     obj = {}
     for key, value in pairs:
@@ -2060,10 +2081,15 @@ for event_type, payload in events:
     assert frame.get("system_fingerprint") is None or isinstance(
         frame.get("system_fingerprint"), str), frame
     import time as _time
+    _started = os.environ.get(
+        "DEMO_PROCESS_STARTED") or ""
     assert frame.get("created") is None or (
         type(frame.get("created")) is int
         and 946684800 <= frame.get("created")
-        <= _time.time() + 604800), frame
+        <= _time.time() + 604800
+        and (not _started.isdigit()
+             or frame.get("created")
+             >= int(_started) - 300)), frame
     usage = frame.get("usage")
     if usage is not None:
         assert isinstance(usage, dict), frame
