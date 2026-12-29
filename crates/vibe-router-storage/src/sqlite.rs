@@ -1463,11 +1463,35 @@ fn busy_timeout_until<'a>(
     conn: &'a rusqlite::Connection,
     caller_deadline: Instant,
 ) -> BackendResult<BusyTimeoutGuard<'a>> {
+    recap_busy_timeout(conn, Some(caller_deadline))?;
+    Ok(BusyTimeoutGuard { conn })
+}
+
+/// Re-cap the busy wait at the budget remaining to
+/// `caller_deadline` (wave 152 batch B): the busy
+/// timeout is a per-statement wait, so a multi-
+/// statement scan capped once at entry could stack a
+/// second capped wait behind the first when an
+/// external lock re-arms between statements (the
+/// schema-probe helpers even swallow the first busy
+/// error as "column absent" and proceed to the main
+/// statement). Re-capping before each later statement
+/// keeps the whole scan inside its deadline. Only
+/// call while holding the connection mutex under a
+/// [`BusyTimeoutGuard`], which restores the shared
+/// value on drop; `None` (the read-only store, which
+/// carries no caller deadline) leaves the wait as-is.
+fn recap_busy_timeout(
+    conn: &rusqlite::Connection,
+    caller_deadline: Option<Instant>,
+) -> BackendResult<()> {
+    let Some(caller_deadline) = caller_deadline else {
+        return Ok(());
+    };
     let remaining = caller_deadline.saturating_duration_since(Instant::now());
     let busy = BUSY_TIMEOUT.min(remaining.saturating_sub(BUSY_WAIT_RESERVE));
     conn.busy_timeout(busy)
-        .map_err(|e| BackendError::Query(e.to_string()))?;
-    Ok(BusyTimeoutGuard { conn })
+        .map_err(|e| BackendError::Query(e.to_string()))
 }
 
 /// Restores the shared [`BUSY_TIMEOUT`] (see
@@ -2415,7 +2439,8 @@ impl SqliteStore {
         let conn = self.conn.clone();
         run_blocking_backend("model usage aggregates scan", move || {
             let conn = lock_conn_bounded(&conn, deadline, "model usage aggregates scan")?;
-            model_usage_aggregates_conn(&conn, window)
+            let _busy_guard = busy_timeout_until(&conn, deadline)?;
+            model_usage_aggregates_conn(&conn, window, Some(deadline))
         })
         .await
     }
@@ -2426,6 +2451,7 @@ impl SqliteStore {
 fn model_usage_aggregates_conn(
     conn: &rusqlite::Connection,
     window: Duration,
+    deadline: Option<Instant>,
 ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
     let now = now_secs();
     let cutoff = now.saturating_sub(window.as_secs() as i64);
@@ -2498,6 +2524,7 @@ fn model_usage_aggregates_conn(
     type ExactSamples = HashMap<String, (Vec<u64>, Vec<u64>, Vec<u64>)>;
     let mut exact: ExactSamples = HashMap::new();
     if total_exact_samples > 0 && total_exact_samples <= EXACT_LATENCY_MAX_ROWS {
+        recap_busy_timeout(conn, deadline)?;
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT requested_model, served_model, provider, status, streamed,
@@ -2773,7 +2800,8 @@ impl SqliteStore {
         let conn = self.conn.clone();
         run_blocking_backend("usage metrics scan", move || {
             let conn = lock_conn_bounded(&conn, deadline, "usage metrics scan")?;
-            usage_metrics_conn(&conn)
+            let _busy_guard = busy_timeout_until(&conn, deadline)?;
+            usage_metrics_conn(&conn, Some(deadline))
         })
         .await
     }
@@ -2782,7 +2810,8 @@ impl SqliteStore {
         let conn = self.conn.clone();
         run_blocking_backend("cost breakdown scan", move || {
             let conn = lock_conn_bounded(&conn, deadline, "cost breakdown scan")?;
-            cost_breakdown_conn(&conn)
+            let _busy_guard = busy_timeout_until(&conn, deadline)?;
+            cost_breakdown_conn(&conn, Some(deadline))
         })
         .await
     }
@@ -2800,8 +2829,15 @@ impl SqliteStore {
 /// are exact only while no rollup row contributes and the raw
 /// table is small (see the module docs), and otherwise report
 /// the histogram bucket bound containing the rank.
-fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetricsSummary> {
-    let sql = usage_metrics_sql(has_cache_columns(conn), has_ttft_columns(conn));
+fn usage_metrics_conn(
+    conn: &rusqlite::Connection,
+    deadline: Option<Instant>,
+) -> BackendResult<UsageMetricsSummary> {
+    let sql = usage_metrics_sql(
+        has_cache_columns(conn, deadline),
+        has_ttft_columns(conn, deadline),
+    );
+    recap_busy_timeout(conn, deadline)?;
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -2865,6 +2901,7 @@ fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetrics
     if rollup_requests == 0 && raw_requests > 0 && raw_requests <= EXACT_LATENCY_MAX_ROWS {
         // Exact percentiles from the samples, bounded by
         // EXACT_LATENCY_MAX_ROWS so the vector stays small.
+        recap_busy_timeout(conn, deadline)?;
         let mut stmt = conn
             .prepare("SELECT latency_ms FROM usage")
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -2913,9 +2950,17 @@ fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetrics
 /// what it states. A foreign side row whose tag is not
 /// well-formed is skipped, never surfaced as a label
 /// this build would not have recorded.
-fn tag_cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<TagCostBreakdown> {
-    let has_tag_storage = table_columns(conn, "usage")
-        .is_ok_and(|columns| columns.iter().any(|c| c.name == "tags"))
+fn tag_cost_breakdown_conn(
+    conn: &rusqlite::Connection,
+    deadline: Option<Instant>,
+) -> BackendResult<TagCostBreakdown> {
+    let has_tags_column =
+        table_columns(conn, "usage").is_ok_and(|columns| columns.iter().any(|c| c.name == "tags"));
+    // Re-cap between probes (wave 152 batch B, as
+    // `has_cache_columns`): each probe swallows a
+    // busy error, so waits must not stack.
+    let _ = recap_busy_timeout(conn, deadline);
+    let has_tag_storage = has_tags_column
         && conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master \
@@ -2954,6 +2999,7 @@ fn tag_cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<TagCost
             bare = aggregates("")
         )
     };
+    recap_busy_timeout(conn, deadline)?;
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -2994,17 +3040,21 @@ fn tag_cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<TagCost
     Ok(breakdown)
 }
 
-fn cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<CostBreakdown> {
+fn cost_breakdown_conn(
+    conn: &rusqlite::Connection,
+    deadline: Option<Instant>,
+) -> BackendResult<CostBreakdown> {
     // One statement, one snapshot: a prune committing in
     // another process (CLI reader vs server writer) can never
     // be half-seen as raw + rollup double-count.
     let groups: Vec<CostGroup> = {
-        let cache = has_cache_columns(conn);
+        let cache = has_cache_columns(conn, deadline);
         let sql = format!(
             "{} UNION ALL {}",
             cost_groups_raw_sql(cache),
             cost_groups_rollup_sql(cache)
         );
+        recap_busy_timeout(conn, deadline)?;
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -3048,7 +3098,7 @@ fn cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<CostBreakdo
             accumulate_group(&mut breakdown.by_role, &group.role, group);
         }
     }
-    breakdown.by_tag = tag_cost_breakdown_conn(conn)?;
+    breakdown.by_tag = tag_cost_breakdown_conn(conn, deadline)?;
     Ok(breakdown)
 }
 
@@ -3079,9 +3129,15 @@ fn aliases_conn(conn: &rusqlite::Connection) -> BackendResult<HashMap<String, St
 /// [`has_cache_columns`]: a pre-v8 file opened read-only
 /// sums literal zeros (no samples recorded) instead of
 /// failing on missing columns.
-fn has_ttft_columns(conn: &rusqlite::Connection) -> bool {
+fn has_ttft_columns(conn: &rusqlite::Connection, deadline: Option<Instant>) -> bool {
+    // Re-cap before each probe (wave 152 batch B):
+    // a busy error here reads as "column absent", so
+    // without it each probe stacked its own capped
+    // wait ahead of the main statement.
+    let _ = recap_busy_timeout(conn, deadline);
     let usage_ok = table_columns(conn, "usage")
         .is_ok_and(|columns| columns.iter().any(|c| c.name == "ttft_ms"));
+    let _ = recap_busy_timeout(conn, deadline);
     let rollup_ok = table_columns(conn, "usage_rollup").is_ok_and(|columns| {
         [
             "ttft_sum_ms",
@@ -3095,8 +3151,9 @@ fn has_ttft_columns(conn: &rusqlite::Connection) -> bool {
     usage_ok && rollup_ok
 }
 
-fn has_cache_columns(conn: &rusqlite::Connection) -> bool {
+fn has_cache_columns(conn: &rusqlite::Connection, deadline: Option<Instant>) -> bool {
     ["usage", "usage_rollup"].iter().all(|table| {
+        let _ = recap_busy_timeout(conn, deadline);
         table_columns(conn, table).is_ok_and(|columns| {
             ["cache_read_input_tokens", "cache_creation_input_tokens"]
                 .iter()
@@ -3110,21 +3167,23 @@ fn has_cache_columns(conn: &rusqlite::Connection) -> bool {
 /// disconnected mid-stream) is excluded from `failed`
 /// everywhere it is summed: the client hanging up is not a
 /// provider failure.
-fn totals_conn(conn: &rusqlite::Connection) -> BackendResult<Totals> {
+fn totals_conn(conn: &rusqlite::Connection, deadline: Option<Instant>) -> BackendResult<Totals> {
     // Cache sums append after the established columns; a
     // pre-version-3 database opened read-only (never migrated)
     // sums literal zeros instead of failing on the missing
     // columns — it recorded no cache tokens.
-    let (usage_read, usage_creation, rollup_read, rollup_creation) = if has_cache_columns(conn) {
-        (
-            "COALESCE(total(cache_read_input_tokens), 0)",
-            "COALESCE(total(cache_creation_input_tokens), 0)",
-            "COALESCE(total(cache_read_input_tokens), 0)",
-            "COALESCE(total(cache_creation_input_tokens), 0)",
-        )
-    } else {
-        ("0", "0", "0", "0")
-    };
+    let (usage_read, usage_creation, rollup_read, rollup_creation) =
+        if has_cache_columns(conn, deadline) {
+            (
+                "COALESCE(total(cache_read_input_tokens), 0)",
+                "COALESCE(total(cache_creation_input_tokens), 0)",
+                "COALESCE(total(cache_read_input_tokens), 0)",
+                "COALESCE(total(cache_creation_input_tokens), 0)",
+            )
+        } else {
+            ("0", "0", "0", "0")
+        };
+    recap_busy_timeout(conn, deadline)?;
     let mut stmt = conn
         .prepare_cached(&format!(
             "SELECT COALESCE(total(requests), 0),
@@ -3569,12 +3628,12 @@ impl ReadOnlyStore {
 
     /// Aggregate usage metrics (same query as the writable store).
     pub fn usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
-        self.with_conn(usage_metrics_conn)
+        self.with_conn(|conn| usage_metrics_conn(conn, None))
     }
 
     /// Cost breakdown (same query as the writable store).
     pub fn cost_breakdown(&self) -> BackendResult<CostBreakdown> {
-        self.with_conn(cost_breakdown_conn)
+        self.with_conn(|conn| cost_breakdown_conn(conn, None))
     }
 
     /// `alias -> target` (same query as the writable store).
@@ -3585,7 +3644,7 @@ impl ReadOnlyStore {
     /// Aggregate counters (same query as the writable store's
     /// `totals`).
     pub fn totals(&self) -> BackendResult<Totals> {
-        self.with_conn(totals_conn)
+        self.with_conn(|conn| totals_conn(conn, None))
     }
 
     /// Runtime providers (same query as the writable store's
@@ -3904,6 +3963,10 @@ impl UsageStore for SqliteStore {
         // are reported by `flush`, which callers run first.)
         self.check_writer_alive().map_err(StorageError::from)?;
         let conn = self.lock_conn_crud_by(deadline, "usage recent scan")?;
+        // External-lock busy wait spends only the
+        // budget remaining to the caller deadline
+        // (wave 152 batch B; see the regression test).
+        let _busy_guard = busy_timeout_until(&conn, deadline).map_err(StorageError::from)?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, ts, requested_model, served_model, provider, combo,
@@ -3940,6 +4003,10 @@ impl UsageStore for SqliteStore {
     ) -> StorageResult<Vec<StoredUsage>> {
         self.check_writer_alive().map_err(StorageError::from)?;
         let conn = self.lock_conn_crud_by(deadline, "usage recent scan")?;
+        // External-lock busy wait spends only the
+        // budget remaining to the caller deadline
+        // (wave 152 batch B; see the regression test).
+        let _busy_guard = busy_timeout_until(&conn, deadline).map_err(StorageError::from)?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, ts, requested_model, served_model, provider, combo,
@@ -3971,6 +4038,10 @@ impl UsageStore for SqliteStore {
     ) -> StorageResult<Vec<StoredUsage>> {
         self.check_writer_alive().map_err(StorageError::from)?;
         let conn = self.lock_conn_crud_by(deadline, "usage recent scan")?;
+        // External-lock busy wait spends only the
+        // budget remaining to the caller deadline
+        // (wave 152 batch B; see the regression test).
+        let _busy_guard = busy_timeout_until(&conn, deadline).map_err(StorageError::from)?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, ts, requested_model, served_model, provider, combo,
@@ -4025,6 +4096,10 @@ impl UsageStore for SqliteStore {
              ORDER BY id DESC LIMIT ?"
         );
         let conn = self.lock_conn_crud_by(deadline, "usage recent scan")?;
+        // External-lock busy wait spends only the
+        // budget remaining to the caller deadline
+        // (wave 152 batch B; see the regression test).
+        let _busy_guard = busy_timeout_until(&conn, deadline).map_err(StorageError::from)?;
         let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
         let mut params: Vec<rusqlite::types::Value> = tags
             .iter()
@@ -4067,6 +4142,10 @@ impl UsageStore for SqliteStore {
         let from_secs = from_ms.map(|ms| ms.div_euclid(1000) + i64::from(ms.rem_euclid(1000) > 0));
         let to_secs = to_ms.map(|ms| ms.div_euclid(1000));
         let conn = self.lock_conn_crud_by(deadline, "usage export scan")?;
+        // External-lock busy wait spends only the
+        // budget remaining to the caller deadline
+        // (wave 152 batch B; see the regression test).
+        let _busy_guard = busy_timeout_until(&conn, deadline).map_err(StorageError::from)?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, ts, requested_model, served_model, provider, combo,
@@ -4107,6 +4186,10 @@ impl UsageStore for SqliteStore {
         // range when its [day, day+86400) interval touches
         // it. Day-granular on purpose (see the trait doc).
         let conn = self.lock_conn_crud_by(deadline, "usage export scan")?;
+        // External-lock busy wait spends only the
+        // budget remaining to the caller deadline
+        // (wave 152 batch B; see the regression test).
+        let _busy_guard = busy_timeout_until(&conn, deadline).map_err(StorageError::from)?;
         let folded: bool = conn
             .query_row(
                 "SELECT EXISTS(
@@ -4129,7 +4212,11 @@ impl UsageStore for SqliteStore {
     fn totals_by(&self, deadline: Instant) -> StorageResult<Totals> {
         self.check_writer_alive().map_err(StorageError::from)?;
         let conn = self.lock_conn_crud_by(deadline, "usage totals scan")?;
-        totals_conn(&conn).map_err(StorageError::from)
+        // External-lock busy wait spends only the
+        // budget remaining to the caller deadline
+        // (wave 152 batch B; see the regression test).
+        let _busy_guard = busy_timeout_until(&conn, deadline).map_err(StorageError::from)?;
+        totals_conn(&conn, Some(deadline)).map_err(StorageError::from)
     }
 
     fn daily_usage(
@@ -4152,6 +4239,10 @@ impl UsageStore for SqliteStore {
     ) -> StorageResult<Vec<DailyUsage>> {
         self.check_writer_alive().map_err(StorageError::from)?;
         let conn = self.lock_conn_crud_by(deadline, "usage daily scan")?;
+        // External-lock busy wait spends only the
+        // budget remaining to the caller deadline
+        // (wave 152 batch B; see the regression test).
+        let _busy_guard = busy_timeout_until(&conn, deadline).map_err(StorageError::from)?;
         daily_usage_conn(&conn, from_day_start_ts, to_day_start_ts_exclusive)
             .map_err(StorageError::from)
     }
@@ -4208,6 +4299,12 @@ impl ComboStore for SqliteStore {
         full.updated_at = Some(now);
         let payload = serde_json::to_string(&full)
             .map_err(|e| StorageError::Sqlite(format!("cannot encode combo: {e}")))?;
+        // The preserve-read above swallows a busy error
+        // as "absent"; re-cap before the write so it
+        // cannot stack a second busy wait past the
+        // caller deadline (wave 152 batch B).
+        recap_busy_timeout(&conn, Some(deadline + self.crud_storage_timeout / 2))
+            .map_err(StorageError::from)?;
         conn.execute(
             "INSERT INTO combos (name, payload) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET payload = ?2",
@@ -4287,6 +4384,8 @@ impl ProviderStore for SqliteStore {
         }
         let payload = serde_json::to_string(&full)
             .map_err(|e| StorageError::Sqlite(format!("cannot encode provider: {e}")))?;
+        recap_busy_timeout(&conn, Some(deadline + self.crud_storage_timeout / 2))
+            .map_err(StorageError::from)?;
         conn.execute(
             "INSERT INTO providers (id, payload) VALUES (?1, ?2)
              ON CONFLICT(id) DO UPDATE SET payload = ?2",
@@ -4597,6 +4696,7 @@ impl StorageBackend for SqliteStore {
             combo.updated_at = Some(now);
             let payload = serde_json::to_string(&combo)
                 .map_err(|e| BackendError::Invalid(format!("encode combo: {e}")))?;
+            recap_busy_timeout(&conn, Some(caller_deadline))?;
             conn.execute(
                 "INSERT INTO combos (name, payload) VALUES (?1, ?2)
                  ON CONFLICT(name) DO UPDATE SET payload = ?2",
@@ -4796,6 +4896,7 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         run_blocking_backend("proven model keys scan", move || {
             let conn = lock_conn_bounded(&conn, deadline, "proven model keys scan")?;
+            let _busy_guard = busy_timeout_until(&conn, deadline)?;
             proven_model_keys_conn(&conn)
         })
         .await
@@ -4825,6 +4926,7 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         run_blocking_backend("spend scan", move || {
             let conn = lock_conn_bounded(&conn, deadline, "spend scan")?;
+            let _busy_guard = busy_timeout_until(&conn, deadline)?;
             // `total()` is SQLite's float sum: it saturates (via
             // `saturating_u64`) instead of erroring with integer
             // overflow on absurd/corrupt cost rows, and is exact
@@ -7795,6 +7897,145 @@ mod tests {
         // an uncontended save lands normally afterwards.
         store.save_alias("fast", "p/m").await.unwrap();
         assert_eq!(store.get_aliases().await.unwrap().len(), 1);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Wave 152 batch B: wave 151 capped the external
+    /// busy wait for evidence/catalog/CRUD, but the
+    /// deadline-carrying usage scans kept the fixed 5s
+    /// wait (the wave-151 residual). Their deadline
+    /// bounded only the internal mutex wait, so under
+    /// an external EXCLUSIVE lock in the supported
+    /// rollback-journal fallback (WAL did not take
+    /// effect; WAL readers themselves never block) a
+    /// recent/export scan whose caller bound
+    /// was 10s - or a totals/daily/flight scan at its
+    /// flight deadline - busy-waited past that bound
+    /// holding the connection mutex and, for
+    /// recent/export, the one-scan permit, then landed
+    /// obsolete beside fresh work. Every scan now
+    /// spends only the budget remaining to its
+    /// deadline. The lock releases at 600ms, past the
+    /// 200ms scan deadlines here and inside the old
+    /// fixed wait, so a late landing is observable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_lock_usage_scan_busy_wait_bounded_wave152() {
+        let (path, dir) = temp_db("wave152-external-lock-scans");
+        let mut store = SqliteStore::open_sync(&path).unwrap();
+        // WAL readers never block behind a writer, so
+        // the blocking shape is the supported
+        // rollback-journal fallback (journal_mode=WAL
+        // did not take effect - a filesystem without
+        // shared-memory support; open warns and serves
+        // anyway). Drop the ping connection and switch
+        // the journal to DELETE to stand in that state.
+        store.ping_conn = None;
+        {
+            let conn = store.conn.lock();
+            let mode: String = conn
+                .pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete", "rollback-journal fallback stands");
+        }
+        let store = Arc::new(store);
+        let lock_externally = |path: &str| {
+            let locker = rusqlite::Connection::open(path).unwrap();
+            locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                locker.execute_batch("ROLLBACK").unwrap();
+            })
+        };
+        // Synchronous scans (recent/export/totals/daily
+        // and their lookup twins share the shape).
+        for what in [
+            "recent",
+            "recent_by_request_id",
+            "recent_by_trace_id",
+            "recent_by_tags",
+            "export",
+            "export_folded",
+            "totals",
+            "daily",
+        ] {
+            let releaser = lock_externally(&path);
+            let scan_store = store.clone();
+            let started = std::time::Instant::now();
+            let scan = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                match what {
+                    "recent" => scan_store.recent_by(10, deadline).map(|_| ()),
+                    "recent_by_request_id" => scan_store
+                        .recent_by_request_id_by(
+                            "vr_0123456789abcdef0123456789abcdef",
+                            10,
+                            deadline,
+                        )
+                        .map(|_| ()),
+                    "recent_by_trace_id" => scan_store
+                        .recent_by_trace_id_by("0123456789abcdef0123456789abcdef", 10, deadline)
+                        .map(|_| ()),
+                    "recent_by_tags" => scan_store
+                        .recent_by_tags_by(&["wave152".to_string()], 10, deadline)
+                        .map(|_| ()),
+                    "export" => scan_store
+                        .export_range_by(None, None, 10, deadline)
+                        .map(|_| ()),
+                    "export_folded" => scan_store
+                        .export_folded_in_range_by(None, None, deadline)
+                        .map(|_| ()),
+                    "totals" => scan_store.totals_by(deadline).map(|_| ()),
+                    _ => scan_store.daily_usage_by(0, 86_400, deadline).map(|_| ()),
+                }
+            });
+            let result = scan.join().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "{what} answers at its deadline, not the busy wait: {:?}",
+                started.elapsed()
+            );
+            assert!(result.is_err(), "{what} under external lock errors");
+            releaser.join().unwrap();
+        }
+        // Async flight scans (aggregates/proven/spend/
+        // metrics/breakdown): the deadline is the flight
+        // cap in production; here it is shrunk so the
+        // same stacking past it is observable.
+        for what in ["aggregates", "proven", "spend", "metrics", "breakdown"] {
+            let releaser = lock_externally(&path);
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let started = std::time::Instant::now();
+            let result: BackendResult<()> = match what {
+                "aggregates" => store
+                    .get_model_usage_aggregates_by(Duration::from_secs(3600), deadline)
+                    .await
+                    .map(|_| ()),
+                "proven" => store.get_proven_model_keys_by(deadline).await.map(|_| ()),
+                "spend" => store
+                    .get_spend_micros_since_by(0, deadline)
+                    .await
+                    .map(|_| ()),
+                "metrics" => store.get_usage_metrics_by(deadline).await.map(|_| ()),
+                _ => store.get_cost_breakdown_by(deadline).await.map(|_| ()),
+            };
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "{what} answers at its deadline, not the busy wait: {:?}",
+                started.elapsed()
+            );
+            assert!(result.is_err(), "{what} under external lock errors");
+            releaser.join().unwrap();
+        }
+        // The shared busy timeout is restored: scans land
+        // normally once the external lock is gone.
+        assert!(store
+            .recent_by(10, Instant::now() + Duration::from_secs(2))
+            .is_ok());
+        assert!(store
+            .get_proven_model_keys_by(Instant::now() + Duration::from_secs(2))
+            .await
+            .is_ok());
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }

@@ -2113,12 +2113,27 @@ fn assignment_payload_sync(
         // candidate) and recommended a flagship-named
         // credential-dead model over a plain ready one.
         // With every candidate unavailable the entries
-        // still rank, status honest.
+        // still rank, status honest. Wave 152 batch B:
+        // the fallback discipline binds the cooling /
+        // rate-limited verdict too while a ready ranked
+        // candidate exists - the heuristic is a name
+        // pattern, not quality evidence, so a cooling
+        // flagship-named model yields to a plain ready
+        // one exactly as its credential-dead twin does,
+        // and the first-entry fallback likewise prefers
+        // a ready entry over an earlier cooling one.
+        // The ranked orders are untouched: a proven
+        // cooling route still outranks an unproven
+        // ready one, and within the unproven class
+        // stated tier still precedes readiness.
         let rankable =
             |m: &ModelInfo| m.owned_by != "alias" && !vibe_router_core::is_auto_model(&m.id);
         let any_servable = ranked_infos
             .iter()
             .any(|m| rankable(m) && status_of(&m.id) != "unavailable");
+        let any_ready = ranked_infos
+            .iter()
+            .any(|m| rankable(m) && status_of(&m.id) == "ready");
         let servable_infos: Vec<ModelInfo>;
         let ranked_infos = if any_servable
             && ranked_infos
@@ -2139,13 +2154,14 @@ fn assignment_payload_sync(
                 (floor_eligible_model(&heuristic, state, &floor, &ceiling)
                     && (!free_only || free_eligible_model(&heuristic, state))
                     && (!over_budget || budget_eligible_model(&heuristic, state))
-                    && (!any_servable || status_of(&heuristic) != "unavailable"))
+                    && (!any_servable || status_of(&heuristic) != "unavailable")
+                    && (!any_ready || status_of(&heuristic) == "ready"))
                     .then(|| heuristic.clone())
             })
             .or_else(|| {
                 ranked_infos
                     .iter()
-                    .find(|m| m.owned_by != "alias" && !vibe_router_core::is_auto_model(&m.id))
+                    .find(|m| rankable(m) && (!any_ready || status_of(&m.id) == "ready"))
                     .map(|m| m.id.clone())
             })
             .unwrap_or(heuristic)
@@ -4835,6 +4851,48 @@ mod tests {
             assert_eq!(
                 v["roles"][role]["model"], "q/plain",
                 "{role} ready plain beats credential-dead heuristic: {v}"
+            );
+            assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn assignment_cooling_heuristic_yields_to_ready_wave152() {
+        // Wave 152 batch B: wave 148 bound the name
+        // heuristic fallback only against the
+        // unavailable verdict. With no tier metadata
+        // and no proven candidate ranking is unusable,
+        // so a flagship-named model cooling for ten
+        // minutes was still recommended for every role
+        // while a plain ready model could serve now -
+        // the heuristic is a name pattern, not quality
+        // evidence, so it yields to any ready ranked
+        // candidate exactly as the credential-dead
+        // twin does. (A proven cooling route still
+        // outranks an unproven ready one through the
+        // ranked proven class; that order is stated.)
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_combos = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"gpt-4o\"\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"plain\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state.health.record(
+            "p/gpt-4o",
+            vibe_router_core::Outcome::Fallback(
+                vibe_router_core::Fallback::new(503)
+                    .with_cooldown(std::time::Duration::from_secs(600)),
+            ),
+        );
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(
+                v["roles"][role]["model"], "q/plain",
+                "{role} ready plain beats cooling heuristic: {v}"
             );
             assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
         }
