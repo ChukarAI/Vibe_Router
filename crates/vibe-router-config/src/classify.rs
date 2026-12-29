@@ -5053,4 +5053,91 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn company_has_been_suspended_and_friends_wave146() {
+        // Wave 146 batch A: the has-been/was account
+        // container states, the subscriber/vendor/
+        // seller/business containers, and the
+        // nonpayment payment forms stopped terminal
+        // on a 400 envelope in the classifier too,
+        // where the in-stream twin books the account
+        // verdict; they book the provider verdict as
+        // their twins do. The daily-quota, per-model-
+        // quota, shard-overloaded, service-
+        // unavailable, jwt-invalid, privilege-
+        // required, model-not-loaded, and explicit-
+        // content forms book their candidate verdicts.
+        let c = classifier(default_error_rules());
+        for body in [
+            "company has been suspended",
+            "account was barred",
+            "subscriber suspended",
+            "vendor terminated",
+            "business closed",
+            "subscription was cancelled",
+            "nonpayment",
+            "cost cap reached",
+            "request failed (code: subscriber_suspended)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "daily quota exceeded",
+            "per-model quota exceeded",
+            "shard overloaded",
+            "planned maintenance",
+            "service unavailable",
+            "jwt invalid",
+            "privilege required",
+            "model not loaded",
+            "explicit content",
+            "request failed (code: daily_quota_exceeded)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        // A stated per-model quota cools the one
+        // model, never the provider.
+        let outcome = c.classify(400, "per-model quota exceeded", 0);
+        assert_eq!(fb(&outcome).scope, CooldownScope::Model, "{outcome:?}");
+        assert!(matches!(
+            c.classify(400, "max tokens exceeded", 0),
+            Outcome::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            c.classify(400, "history limit exceeded", 0),
+            Outcome::ContextOverflow { .. }
+        ));
+        for body in [
+            "retrial ended",
+            "steam suspended",
+            "businessman suspended",
+            "account was not suspended",
+            "model deprecated",
+            "invalid model parameter",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+    }
 }
