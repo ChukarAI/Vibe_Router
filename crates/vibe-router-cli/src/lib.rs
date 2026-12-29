@@ -7507,9 +7507,20 @@ fn update_install_command(os: &str) -> &'static str {
 /// "up to date" — the tag comparison cannot prove the
 /// latest release carries installer assets (the old
 /// v0.1.0 publishes none), so the old wording claimed
-/// more than was checked.
+/// more than was checked. Wave 149 batch D: when the
+/// latest published release is that old v0.1.0 and this
+/// build also reports 0.1.0, the verdict names the
+/// missing installer assets outright (batch B finding,
+/// docs/release-1.0.0.md) — the installers refuse the
+/// old release by name, and this surface must not read
+/// as though an installable release were present.
 fn update_verdict(current: &str, latest: &str, os: &str) -> String {
     match (parse_version_triple(current), parse_version_triple(latest)) {
+        (Some((0, 1, 0)), Some((0, 1, 0))) => format!(
+            "vibe-router {current}: no newer release (latest published \
+             release {latest}; that old release carries no installer \
+             assets — the first installer-asset release is 1.0.0).\n"
+        ),
         (Some(cur), Some(new)) if new > cur => format!(
             "vibe-router {current}: version {latest} is available.\n\
              Update: {}\n",
@@ -14275,6 +14286,16 @@ id = "m"
         let equal = update_verdict("0.1.0", "0.1.0", "linux");
         assert!(equal.contains("no newer release"), "{equal}");
         assert!(!equal.contains("up to date"), "{equal}");
+        // Wave 149 batch D: latest == current == 0.1.0
+        // also names that the old release carries no
+        // installer assets (batch B finding); other
+        // equal versions make no such claim.
+        assert!(equal.contains("carries no installer assets"), "{equal}");
+        assert!(equal.contains("1.0.0"), "{equal}");
+        let equal_newer = update_verdict("1.0.0", "1.0.0", "linux");
+        assert!(equal_newer.contains("no newer release"), "{equal_newer}");
+        assert!(!equal_newer.contains("installer assets"), "{equal_newer}");
+        assert!(!equal_newer.contains("up to date"), "{equal_newer}");
         let older = update_verdict("1.0.0", "0.1.0", "linux");
         assert!(older.contains("newer than the latest"), "{older}");
         let newer = update_verdict("0.1.0", "1.0.0", "linux");
@@ -20466,6 +20487,189 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
             "upstream-instability labelling",
             "ttft samples they are a subset of",
             "expired observed limit completed",
+        ] {
+            assert!(demo.contains(needle), "demo judges {needle}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn first_touch_wave149_proof_demo_catalog_identity() {
+        // Wave 149 batch D (owner queue item 4): batch B
+        // closed the next proof.sh/demo.sh hostile layer
+        // but left it without an in-repo regression, so a
+        // later script edit could silently reopen it. A
+        // stub scored proof 9/9 and completed the demo
+        // catalog beat stating the always-stated identity
+        // fields null (top object, entry
+        // object/created/owned_by/capabilities), a padded
+        // catalog id, a provenance-only data policy
+        // (source/as_of with no routing field, rejected
+        // at declaration) or one with declared_by null
+        // instead of "operator", a figure-less observed
+        // limit or one with no observed_at_ms (a header
+        // set stating no figure parses to no
+        // observation), an alias stating an rpm_limit or
+        // an observed limit beside a null rpm_used, and
+        // an alias onto a combo whose stated
+        // latency/success-rate/samples contradict the
+        // combo it copies (judged only when both state
+        // the stated block; a measured alias aggregate
+        // may honestly differ). demo.sh also never judged
+        // combo tier aggregation (weakest member, all
+        // known else null), which proof.sh already
+        // judged. Absent fields stay tolerated for older
+        // stubs; a stated null is judged. Mirror every
+        // mode here so the layer stays closed.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave149");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion='{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}'
+responses='{"id":"resp_1","object":"response","created_at":1700000000,"model":"m","status":"completed","incomplete_details":null,"output":[{"id":"msg_0","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[],"logprobs":[]}]}],"output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}'
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health='{"status":"ok"}'
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream='data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+'
+case "$PROOF_STUB_MODE" in
+  top_object_null)
+    models='{"object":null,"data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}' ;;
+  entry_object_null)
+    models='{"object":"list","data":[{"id":"m","object":null,"tier":"strong","latency_p50_ms":1}]}' ;;
+  entry_created_null)
+    models='{"object":"list","data":[{"id":"m","object":"model","created":null,"tier":"strong","latency_p50_ms":1}]}' ;;
+  entry_owned_by_null)
+    models='{"object":"list","data":[{"id":"m","object":"model","owned_by":null,"tier":"strong","latency_p50_ms":1}]}' ;;
+  entry_capabilities_null)
+    models='{"object":"list","data":[{"id":"m","object":"model","capabilities":null,"tier":"strong","latency_p50_ms":1}]}' ;;
+  padded_catalog_id)
+    models='{"object":"list","data":[{"id":" padded","object":"model","tier":"strong","latency_p50_ms":1},{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}' ;;
+  provenance_only_data_policy)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"data_policy":{"training":null,"retention":null,"retention_days":null,"regions":null,"source":"vendor","as_of":"2026-01-01","declared_by":"operator"}}]}' ;;
+  declared_by_null)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"data_policy":{"training":false,"retention":"zero","retention_days":null,"regions":["eu"],"source":null,"as_of":null,"declared_by":null}}]}' ;;
+  observed_limit_figure_less)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"observed_limit":{"limit_requests":null,"remaining_requests":null,"limit_tokens":null,"remaining_tokens":null,"reset_after_ms":null,"reset_tokens_after_ms":null,"retry_after_ms":null,"observed_at_ms":1700000000000}}]}' ;;
+  observed_limit_no_observed_at_ms)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"observed_limit":{"limit_requests":10,"remaining_requests":5}}]}' ;;
+  alias_rpm_limit_beside_null_rpm_used)
+    models='{"object":"list","data":[{"id":"a-alias","object":"model","owned_by":"alias","rpm_used":null,"rpm_limit":10},{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}' ;;
+  alias_observed_limit_beside_null_rpm_used)
+    models='{"object":"list","data":[{"id":"a-alias","object":"model","owned_by":"alias","rpm_used":null,"observed_limit":{"limit_requests":10,"remaining_requests":5,"observed_at_ms":1700000000000}},{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}' ;;
+  alias_combo_stated_latency_contradicts)
+    models='{"object":"list","data":[{"id":"a-alias","object":"model","owned_by":"alias","models":["m"],"tier":"strong","latency_p50_ms":999,"success_rate":0.9,"samples":100},{"id":"combo1","object":"model","owned_by":"combo","models":["m"],"tier":"strong","latency_p50_ms":10,"success_rate":0.9,"samples":100},{"id":"m","object":"model","tier":"strong","latency_p50_ms":10,"success_rate":0.9,"samples":100}]}' ;;
+  alias_combo_stated_rate_contradicts)
+    models='{"object":"list","data":[{"id":"a-alias","object":"model","owned_by":"alias","models":["m"],"tier":"strong","latency_p50_ms":10,"success_rate":0.1,"samples":100},{"id":"combo1","object":"model","owned_by":"combo","models":["m"],"tier":"strong","latency_p50_ms":10,"success_rate":0.9,"samples":100},{"id":"m","object":"model","tier":"strong","latency_p50_ms":10,"success_rate":0.9,"samples":100}]}' ;;
+  alias_combo_stated_samples_contradicts)
+    models='{"object":"list","data":[{"id":"a-alias","object":"model","owned_by":"alias","models":["m"],"tier":"strong","latency_p50_ms":10,"success_rate":0.9,"samples":7},{"id":"combo1","object":"model","owned_by":"combo","models":["m"],"tier":"strong","latency_p50_ms":10,"success_rate":0.9,"samples":100},{"id":"m","object":"model","tier":"strong","latency_p50_ms":10,"success_rate":0.9,"samples":100}]}' ;;
+esac
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+if [ -n "$hdrs" ]; then
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+fi
+case "$url" in
+  */health/*) out=$health;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else printf '%s\n200' "$out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for mode in [
+            "top_object_null",
+            "entry_object_null",
+            "entry_created_null",
+            "entry_owned_by_null",
+            "entry_capabilities_null",
+            "padded_catalog_id",
+            "provenance_only_data_policy",
+            "declared_by_null",
+            "observed_limit_figure_less",
+            "observed_limit_no_observed_at_ms",
+            "alias_rpm_limit_beside_null_rpm_used",
+            "alias_observed_limit_beside_null_rpm_used",
+            "alias_combo_stated_latency_contradicts",
+            "alias_combo_stated_rate_contradicts",
+            "alias_combo_stated_samples_contradicts",
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains("FAIL catalog"),
+                "{mode} must fail with \"FAIL catalog\": {text}"
+            );
+        }
+        // demo.sh twins (static: the demo beats run
+        // against the real binary in the gate), including
+        // the combo tier aggregation demo.sh alone
+        // missed (weakest member, all known else null).
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        for needle in [
+            "always-stated identity fields stated null",
+            "padded catalog id, a provenance-only data",
+            "combo tier is the weakest member tier",
+            "rpm_limit or observed limit beside",
+            "latency / success-rate / samples block copies",
         ] {
             assert!(demo.contains(needle), "demo judges {needle}");
         }

@@ -267,9 +267,10 @@ and "(from 1.0.0)" one-liner headings; the opening
 "(pre-1.0, v0.1.0)" and example banner match the current
 pre-bump binary; `update --check` against v0.1.0 says
 "no newer release (latest published release 0.1.0)",
-never "up to date", but does not name that the old
-release carries no installer assets (CLI wording, not
-changed here). The installers were the weak surface:
+never "up to date" (batch D now also names that the
+old release carries no installer assets and that the
+first installer-asset release is 1.0.0). The
+installers were the weak surface:
 help said only "default: latest release" and a resolved
 or pinned v0.1.0 printed "Downloading Vibe Router
 0.1.0" before a 404 blaming unpublished assets or a
