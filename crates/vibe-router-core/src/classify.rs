@@ -552,6 +552,25 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "requeue after ",
         "poll again in ",
         "poll again after ",
+        // Wave 152 batch A: the back-online/poll/
+        // maintenance-window/downtime/throttle-window/
+        // lifts stated waits beside poll again in /
+        // maintenance for stated no window, so the
+        // key reopened inside it.
+        "back online in ",
+        "back online after ",
+        "poll in ",
+        "poll after ",
+        "maintenance window of ",
+        "maintenance window: ",
+        "maintenance window ",
+        "downtime: ",
+        "downtime of ",
+        "downtime ",
+        "throttle window ",
+        "throttle window: ",
+        "lifts in ",
+        "lifts after ",
     ];
     const SOFTENERS: &[&str] = &[
         "another ",
@@ -6062,6 +6081,21 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
         "quota",
         "team",
         "user",
+        // Wave 152 batch A: the key/access/allowance/
+        // credit/balance typed status fields beside
+        // their account/quota twins were dropped by
+        // both readers (`key_status: disabled` beside
+        // a generic message stated no verdict, so no
+        // key rotated and siblings re-burned).
+        "key",
+        "api_key",
+        "access",
+        "credential",
+        "token",
+        "allowance",
+        "credit",
+        "balance",
+        "budget",
     ];
     fn bounded_state(raw: &str) -> Option<String> {
         let token = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
@@ -6079,10 +6113,22 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
     };
     for (key, field_value) in map {
         // `account_status` / `accountStatus` /
-        // `account_state` / `accountState` stated flat.
-        for suffix in ["_status", "Status", "_state", "State"] {
+        // `account_state` / `accountState` stated flat,
+        // and (wave 152 batch A) the hyphenated
+        // `account-status` / `api-key-status` spellings
+        // beside them, normalised to the underscored
+        // container the code twin states.
+        for suffix in ["_status", "Status", "_state", "State", "-status", "-state"] {
             if let Some(container) = key.strip_suffix(suffix) {
-                if CONTAINERS.contains(&container) {
+                let container = container.replace('-', "_");
+                // `apiKeyStatus` states the `api_key`
+                // container in camelCase.
+                let container = if container == "apiKey" {
+                    "api_key".to_string()
+                } else {
+                    container
+                };
+                if CONTAINERS.contains(&container.as_str()) {
                     if let Some(state) = field_value.as_str().and_then(bounded_state) {
                         tokens.push(format!("{container}_{state}"));
                     }
@@ -7684,14 +7730,17 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         || vocabulary.contains("timed_out")
     {
         504
-    } else if message.contains("rate limit")
-        || message.contains("too many requests")
-        || message.contains("quota")
-        || is_rate_limit_wording(&message)
+    } else if is_rate_limit_wording(&message)
         // Wave 115 batch A: an allowance verdict
         // stated only in the message ("allowance
         // depleted") is the 429 quota verdict, not
-        // a generic 502.
+        // a generic 502. Wave 152 batch A: a bare
+        // `quota` / `rate limit` mention in the
+        // message (`quota field must be a positive
+        // integer`, `quota is not exhausted`) booked
+        // this 429 where the pre-stream twin refuses
+        // it; the wording verdicts alone judge the
+        // message, as pre-stream judges the detail.
         || is_quota_wording(&message)
     {
         429
@@ -9071,6 +9120,42 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "webhooksecret",
         "encryptionkey",
         "serviceaccountkey",
+        // Wave 152 batch A: the underscored and
+        // squashed camelCase container-key labels
+        // beside their spaced/hyphenated twins leaked
+        // whole, in colon, is, equals, and quoted
+        // forms alike.
+        "org_key",
+        "tenant_key",
+        "customer_key",
+        "user_key",
+        "workspace_key",
+        "project_key",
+        "team_key",
+        "vendor_key",
+        "merchant_key",
+        "subscriber_key",
+        "billing_key",
+        "plan_key",
+        "integration_key",
+        "router_key",
+        "upstream_key",
+        "member_key",
+        "owner_key",
+        "system_key",
+        "platform_key",
+        "namespace_key",
+        "environment_key",
+        "workspacekey",
+        "projectkey",
+        "tenantkey",
+        "customerkey",
+        "userkey",
+        "orgkey",
+        "teamkey",
+        "vendorkey",
+        "merchantkey",
+        "billingkey",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -22910,52 +22995,283 @@ fn is_model_scoped_wording(lower: &str) -> bool {
         .any(|needle| needle_at_token_start(lower, needle))
 }
 
-/// Account-container state wording (wave 151 batch A):
-/// the copula/status forms of the account states the
-/// needle lists judge in their bare/is/has-been forms
-/// (`account is currently suspended`, `workspace
-/// remains blocked`, `subscription status: cancelled`,
-/// `account_status suspended`) stated no verdict, so a
-/// 400 envelope stopped terminal, the in-stream twin
-/// booked a generic 502, and siblings re-burned the
-/// account with no clear-account skip; the
-/// quarantined/denylisted/blocklisted/in-default/
-/// defaulted/dissolved states and the account-holder
-/// container stated none either, and the
-/// subscription/plan/membership blacklisted/deleted/
-/// shut-down forms booked the 402 without the
-/// clear-account sibling skip their account twins
-/// engage. Judged compositionally (container, then a
-/// copula/status bridge, then the state) instead of
-/// another container-by-state-by-copula needle cross
-/// product; a negated bridge (`account is not
-/// suspended`) states no verdict, and a stated
+/// One state phrase at the head of `rest`, optionally
+/// quoted, ending at a token boundary (`account
+/// closedown` states no closure).
+fn state_at(rest: &str, states: &[&str]) -> bool {
+    let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+    states.iter().any(|state| {
+        rest.strip_prefix(state).is_some_and(|after| {
+            after
+                .bytes()
+                .next()
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// The bridge between a container and its state (wave
+/// 152 batch A): bare, punctuation (`account:
+/// suspended`, `account - suspended`, `account
+/// (suspended)`, `account=suspended`), possessive
+/// status (`account's status is suspended`), the
+/// machine-code forms (`account_suspended`,
+/// `account_status: suspended`), and a bounded copula
+/// chain carrying adverbs (`account is presently/
+/// temporarily/still suspended`, `account currently is
+/// suspended`, `accounts are suspended`, `plan has
+/// lapsed`). Wave 151 enumerated the bridge spellings
+/// it knew; every adverb or punctuation variant beside
+/// them stated no verdict, so the same stated-dead
+/// account stopped terminal pre-stream, booked a
+/// generic 502 in-stream, and re-burned every sibling.
+/// Judged compositionally here instead of another
+/// container-by-state-by-bridge needle cross product.
+/// A negated bridge (`account is not currently
+/// suspended`) states no verdict; the `not active` /
+/// `no longer active` states are states, checked
+/// before the negation. Noun states (`account
+/// deactivation`) state their verdict only on a bare,
+/// punctuation, or status bridge, never after a copula.
+fn bridge_state_match(rest: &str, states: &[&str], noun_states: &[&str]) -> bool {
+    // Machine-code form: `account_suspended`,
+    // `account_status suspended`, `account_status:
+    // suspended`, `account_status=suspended`.
+    if let Some(code) = rest.strip_prefix('_') {
+        let code = ["status", "state"]
+            .iter()
+            .find_map(|field| code.strip_prefix(field))
+            .map(|tail| tail.trim_start_matches([' ', '\t', ':', '=', '-', '_']))
+            .unwrap_or(code);
+        let code = code.strip_prefix(['"', '\'']).unwrap_or(code);
+        return states.iter().chain(noun_states).any(|state| {
+            let underscored = state.replace(' ', "_");
+            code.strip_prefix(&underscored).is_some_and(|after| {
+                after
+                    .bytes()
+                    .next()
+                    .is_none_or(|b| !b.is_ascii_alphanumeric())
+            })
+        });
+    }
+    let rest = rest.strip_prefix("'s").unwrap_or(rest);
+    let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+    // Punctuation bridge: `account: suspended`,
+    // `account - suspended`, `account (suspended)`,
+    // `account=suspended`, `account-suspended`.
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    if let Some(tail) = trimmed.strip_prefix([':', '-', '=', '(']) {
+        let tail = tail.trim_start_matches([' ', '\t']);
+        if state_at(tail, states) || state_at(tail, noun_states) {
+            return true;
+        }
+    }
+    if !rest.starts_with([' ', '\t']) {
+        return false;
+    }
+    // Spaced bridge: a bounded chain of status/copula/
+    // adverb tokens, then the state. `has`/`have` join
+    // the chain only before `been` or a state that
+    // takes the perfect (`plan has lapsed`), never as
+    // the actor (`account has suspended the user`).
+    const COPULAS: &[&str] = &[
+        "is", "are", "was", "were", "remains", "remained", "became", "becomes", "stands", "got",
+        "been", "being",
+    ];
+    const ADVERBS: &[&str] = &[
+        "currently",
+        "presently",
+        "temporarily",
+        "permanently",
+        "indefinitely",
+        "still",
+        "already",
+        "also",
+        "now",
+        "just",
+        "recently",
+        "finally",
+        "effectively",
+        "formally",
+        "officially",
+        "fully",
+        "completely",
+        "entirely",
+        "all",
+        "provided",
+        "supplied",
+        "presented",
+        "given",
+        "used",
+        "in",
+        "a",
+        "an",
+        "the",
+        "use",
+    ];
+    const HAS_STATES: &[&str] = &["lapsed", "expired", "defaulted", "ended", "run out"];
+    let mut pos = 0;
+    let mut noun_allowed = true;
+    for step in 0..8 {
+        let tail = rest[pos..].trim_start_matches([' ', '\t']);
+        if state_at(tail, states) || (noun_allowed && state_at(tail, noun_states)) {
+            return true;
+        }
+        // `account status: suspended` / `account status
+        // = suspended`: punctuation after the status
+        // token states the same bridge.
+        if let Some(after) = tail.strip_prefix([':', '=', '-', '(']) {
+            let after = after.trim_start_matches([' ', '\t']);
+            if state_at(after, states) || (noun_allowed && state_at(after, noun_states)) {
+                return true;
+            }
+        }
+        let word_len = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_lowercase() || *b == b'\'')
+            .count();
+        if word_len == 0 {
+            return false;
+        }
+        let word = &tail[..word_len];
+        match word {
+            "not" | "never" | "no" | "isn't" | "aren't" | "wasn't" | "weren't" | "hasn't"
+            | "haven't" => return false,
+            "status" | "state" if step == 0 => {}
+            "has" | "have" | "had" => {
+                // `account has now been suspended`: an
+                // adverb may sit between the perfect
+                // auxiliary and `been` / the state.
+                let mut after = tail[word_len..].trim_start_matches([' ', '\t']);
+                loop {
+                    let next_len = after.bytes().take_while(|b| b.is_ascii_lowercase()).count();
+                    if next_len > 0 && ADVERBS.contains(&&after[..next_len]) {
+                        after = after[next_len..].trim_start_matches([' ', '\t']);
+                    } else {
+                        break;
+                    }
+                }
+                if !after.starts_with("been ") && !state_at(after, HAS_STATES) {
+                    return false;
+                }
+                noun_allowed = false;
+            }
+            _ if COPULAS.contains(&word) => noun_allowed = false,
+            _ if ADVERBS.contains(&word) => {}
+            _ => return false,
+        }
+        pos = rest.len() - tail.len() + word_len;
+    }
+    let tail = rest[pos..].trim_start_matches([' ', '\t']);
+    state_at(tail, states)
+}
+
+/// A container stating one of `states` (or a noun
+/// state) through a [`bridge_state_match`] bridge,
+/// bounded occurrences per container: the verdict
+/// bridge follows its container directly, and a body
+/// repeating a container word hundreds of times states
+/// it at an early occurrence.
+fn container_state_wording(
+    lower: &str,
+    containers: &[&str],
+    states: &[&str],
+    noun_states: &[&str],
+) -> bool {
+    let bytes = lower.as_bytes();
+    for container in containers {
+        let mut from = 0;
+        for _ in 0..16 {
+            let Some(pos) = lower[from..].find(container) else {
+                break;
+            };
+            let start = from + pos;
+            from = start + 1;
+            if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            if bridge_state_match(&lower[start + container.len()..], states, noun_states) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Account-container state wording (wave 151 batch A,
+/// bridges generalised wave 152 batch A): the copula/
+/// status forms of the account states the needle lists
+/// judge in their bare/is/has-been forms (`account is
+/// currently suspended`, `workspace remains blocked`,
+/// `subscription status: cancelled`, `account_status
+/// suspended`) stated no verdict, so a 400 envelope
+/// stopped terminal, the in-stream twin booked a
+/// generic 502, and siblings re-burned the account
+/// with no clear-account skip; the quarantined/
+/// denylisted/blocklisted/in-default/defaulted/
+/// dissolved states and the account-holder container
+/// stated none either, and the subscription/plan/
+/// membership blacklisted/deleted/shut-down forms
+/// booked the 402 without the clear-account sibling
+/// skip their account twins engage. Wave 152: the
+/// adverb/punctuation/plural bridges (`account is
+/// presently/still suspended`, `account: suspended`,
+/// `accounts are suspended`), the noun states
+/// (`account deactivation`, `subscription
+/// cancellation`), the lapsed/on-hold/under-suspension
+/// states, and `access has been revoked` beside its
+/// `access is revoked` twin stated none either. A
+/// negated bridge states no verdict, and a stated
 /// per-model scope still wins over the account
-/// reading.
+/// reading. The flagged/gated/paywalled/seized/
+/// insolvent/bankrupt/written-off/struck-off/dormant
+/// states stay honestly deferred: each can describe an
+/// account that still serves.
 pub fn is_account_state_wording(text: &str) -> bool {
     const CONTAINERS: &[&str] = &[
         "account holder",
+        "account holders",
         "account",
+        "accounts",
         "workspace",
+        "workspaces",
         "organization",
+        "organizations",
         "organisation",
+        "organisations",
         "org",
+        "orgs",
         "tenant",
+        "tenants",
         "company",
+        "companies",
         "business",
+        "businesses",
         "customer",
+        "customers",
         "subscriber",
+        "subscribers",
         "vendor",
+        "vendors",
         "seller",
+        "sellers",
         "merchant",
+        "merchants",
         "subscription",
+        "subscriptions",
         "plan",
+        "plans",
         "membership",
+        "memberships",
         "profile",
+        "profiles",
         "project",
+        "projects",
         "billing",
         "team",
+        "teams",
         "user",
+        "users",
     ];
     const STATES: &[&str] = &[
         "suspended",
@@ -22989,116 +23305,306 @@ pub fn is_account_state_wording(text: &str) -> bool {
         "in default",
         "defaulted",
         "dissolved",
+        // Wave 152 batch A: the lapsed/inactive/on-hold/
+        // under-suspension states beside their
+        // subscription/on-hold needle twins.
+        "inactive",
+        "lapsed",
+        "on hold",
+        "placed on hold",
+        "put on hold",
+        "under suspension",
+        "in suspension",
+        "not active",
+        "no longer active",
+        "unsubscribed",
+        "disqualified",
+        "sanctioned",
     ];
-    const BRIDGES: &[&str] = &[
-        " ",
-        " is ",
-        " was ",
-        " has been ",
-        " is now ",
-        " has now been ",
-        " remains ",
-        " is currently ",
-        " currently ",
-        " became ",
-        " stands ",
-        " got ",
-        " status: ",
-        " status is ",
-        " state: ",
-        " is in a ",
-        " is in ",
-        "_status ",
-        "_status: ",
-        "_",
+    const NOUN_STATES: &[&str] = &[
+        "suspension",
+        "termination",
+        "closure",
+        "deactivation",
+        "cancellation",
+        "cancelation",
+        "ban",
+        "freeze",
+        "lockout",
+        "revocation",
+        "expiration",
+        "expiry",
+        "lapse",
+        "delinquency",
+        "blacklist",
+        "shutdown",
+        "shut-down",
+        "disablement",
+        "inactivation",
+    ];
+    // `access` states the account verdict only for the
+    // hard states its `access is suspended/revoked/
+    // blocked` needle twins book; `access denied` stays
+    // the permission verdict and `access expired` the
+    // credential one.
+    const ACCESS_STATES: &[&str] = &[
+        "suspended",
+        "blocked",
+        "revoked",
+        "locked",
+        "frozen",
+        "banned",
+        "barred",
+        "terminated",
+        "disabled",
+        "deactivated",
+        "restricted",
+        "blacklisted",
+        "quarantined",
     ];
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     // No state word, no verdict: the gate keeps the
     // compositional scan off the quota/pacing/auth
     // texts that state none of these states.
     if !STATES.iter().any(|state| lower.contains(state))
+        && !NOUN_STATES.iter().any(|state| lower.contains(state))
         && !lower.contains("shut_down")
         && !lower.contains("in_arrears")
         && !lower.contains("under_review")
         && !lower.contains("in_default")
+        && !lower.contains("on_hold")
+        && !lower.contains("under_suspension")
+        && !lower.contains("not_active")
+        && !lower.contains("no_longer_active")
     {
         return false;
     }
     if is_model_scoped_wording(&lower) {
         return false;
     }
-    const STATES_UNDERSCORED: &[&str] = &[
-        "suspended",
+    container_state_wording(&lower, CONTAINERS, STATES, NOUN_STATES)
+        || container_state_wording(&lower, &["access"], ACCESS_STATES, &[])
+}
+
+/// Key-container state wording (wave 152 batch A): the
+/// same bridges on a credential container (`api key is
+/// currently disabled`, `api key status: revoked`,
+/// `credentials are suspended`, `the api key provided
+/// is disabled`) stated no auth verdict beside their
+/// bare `api key disabled` twins, so a 400 envelope
+/// stopped terminal, the in-stream twin booked a
+/// generic 502, and no key rotated or retired. A dead
+/// key is not the account: this is the auth verdict
+/// alone, never the clear-account sibling skip, so a
+/// sibling on another key still serves.
+fn is_key_state_wording(text: &str) -> bool {
+    const CONTAINERS: &[&str] = &[
+        "api key",
+        "api keys",
+        "api-key",
+        "api_key",
+        "apikey",
+        "secret key",
+        "secret-key",
+        "secret_key",
+        "access key",
+        "access-key",
+        "access_key",
+        "auth key",
+        "auth_key",
+        "master key",
+        "service key",
+        "private key",
+        "credential",
+        "credentials",
+        "access token",
+        "auth token",
+        "bearer token",
+        "session token",
+        "refresh token",
+        "token",
+        "key",
+    ];
+    const STATES: &[&str] = &[
         "disabled",
-        "terminated",
-        "closed",
-        "banned",
-        "barred",
-        "blocked",
-        "locked",
-        "frozen",
-        "deactivated",
-        "restricted",
         "revoked",
         "expired",
-        "cancelled",
-        "canceled",
+        "suspended",
+        "blocked",
+        "inactive",
+        "deactivated",
+        "invalid",
+        "wrong",
+        "incorrect",
+        "not active",
+        "no longer active",
+        "terminated",
         "deleted",
-        "removed",
-        "paused",
-        "shut_down",
-        "inactivated",
-        "delinquent",
-        "in_arrears",
-        "overdue",
+        "banned",
+        "barred",
+        "locked",
+        "frozen",
         "blacklisted",
-        "under_review",
-        "quarantined",
-        "denylisted",
-        "blocklisted",
-        "in_default",
-        "defaulted",
-        "dissolved",
+        "restricted",
     ];
-    let bytes = lower.as_bytes();
-    for container in CONTAINERS {
-        let mut from = 0;
-        // Bounded occurrences per container: the verdict
-        // bridge follows its container directly, and a
-        // body repeating a container word hundreds of
-        // times states it at an early occurrence.
-        for _ in 0..16 {
-            let Some(pos) = lower[from..].find(container) else {
-                break;
-            };
-            let start = from + pos;
-            from = start + 1;
-            if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
-                continue;
-            }
-            let rest = &lower[start + container.len()..];
-            for bridge in BRIDGES {
-                let Some(after_bridge) = rest.strip_prefix(bridge) else {
-                    continue;
-                };
-                // The underscore bridge is the machine-code
-                // form (`subscription_cancelled`); its state
-                // states underscores for spaces.
-                let states = if *bridge == "_" {
-                    STATES_UNDERSCORED
-                } else {
-                    STATES
-                };
-                if states
-                    .iter()
-                    .any(|state| after_bridge.strip_prefix(state).is_some())
-                {
-                    return true;
-                }
-            }
-        }
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
+    if !STATES.iter().any(|state| lower.contains(state))
+        && !lower.contains("not_active")
+        && !lower.contains("no_longer_active")
+    {
+        return false;
     }
-    false
+    container_state_wording(&lower, CONTAINERS, STATES, &[])
+}
+
+/// Exhausted-allowance classes (wave 152 batch A):
+/// `(quota, allowance, credit)` evidence stated
+/// compositionally. The consumed/gone/used-up/empty
+/// predicates on the credit/budget/free-tier
+/// containers (`credits are gone`, `budget depleted`,
+/// `allowance consumed`, `free tier gone`), the
+/// verb-first forms (`used up all credits`), and the
+/// zero-remaining forms (`0 credits remaining`,
+/// `remaining allowance is 0`, `balance is 0` beside
+/// its `balance is zero` twin) stated no verdict, so a
+/// 400 envelope stopped terminal and siblings
+/// re-burned the dead allowance. Quota-class evidence
+/// is the 429 quota verdict alone (a quota may be
+/// per-key or per-model, so no sibling skip);
+/// allowance/credit evidence is the account state
+/// every sibling shares. `insufficient credit(s)`
+/// stays ambiguous and states none of these classes;
+/// a stated per-model scope wins over all three.
+fn exhausted_classes(text: &str) -> (bool, bool, bool) {
+    const PREDICATES: &[&str] = &[
+        "exhausted",
+        "depleted",
+        "gone",
+        "consumed",
+        "used up",
+        "fully used",
+        "completely used",
+        "entirely used",
+        "all used",
+        "empty",
+        "finished",
+        "spent",
+        "drained",
+        "ran out",
+        "run out",
+    ];
+    const QUOTA_CONTAINERS: &[&str] = &[
+        "token quota",
+        "request quota",
+        "usage limit",
+        "quota",
+        "usage",
+        "limit",
+        "cap",
+    ];
+    const ALLOWANCE_CONTAINERS: &[&str] = &[
+        "free token allowance",
+        "free allowance",
+        "token allowance",
+        "daily allowance",
+        "monthly allowance",
+        "allowance",
+        "free tier",
+    ];
+    const CREDIT_CONTAINERS: &[&str] = &[
+        "credit balance",
+        "credits",
+        "credit",
+        "balance",
+        "budget",
+        "funds",
+    ];
+    const QUOTA_NEEDLES_152: &[&str] = &[
+        "0 quota remaining",
+        "remaining quota is 0",
+        "remaining quota: 0",
+    ];
+    const ALLOWANCE_NEEDLES_152: &[&str] = &[
+        "zero allowance remaining",
+        "0 allowance remaining",
+        "allowance remaining: 0",
+        "allowance remaining is 0",
+        "remaining allowance is 0",
+        "remaining allowance: 0",
+    ];
+    const CREDIT_NEEDLES_152: &[&str] = &[
+        "used up all credits",
+        "exhausted all credits",
+        "consumed all credits",
+        "spent all credits",
+        "depleted all credits",
+        "used all credits",
+        "used all your credits",
+        "depleted your credits",
+        "depleted the credits",
+        "no credit left",
+        "no budget left",
+        "0 credits remaining",
+        "credits remaining: 0",
+        "credits remaining is 0",
+        "remaining credits is 0",
+        "remaining credits: 0",
+        "balance is 0",
+        "balance is $0",
+        "balance: 0",
+        "top up to continue",
+        "top-up to continue",
+        "refill credits",
+        "refill your credits",
+    ];
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
+    // No predicate or zero-remaining word, no verdict:
+    // the gate keeps the compositional scan off the
+    // pacing/auth/transient texts that state none.
+    if ![
+        "exhausted",
+        "depleted",
+        "gone",
+        "consumed",
+        "used",
+        "empty",
+        "finished",
+        "spent",
+        "drained",
+        "ran out",
+        "run out",
+        "remaining",
+        "left",
+        "balance is",
+        "balance:",
+        "top up",
+        "top-up",
+        "refill",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+    {
+        return (false, false, false);
+    }
+    if is_model_scoped_wording(&lower) {
+        return (false, false, false);
+    }
+    // A negated predicate (`quota is not exhausted`)
+    // states nothing; a bare `quota used: 500` info
+    // statement is not the completeness predicate.
+    let quota = container_state_wording(&lower, QUOTA_CONTAINERS, PREDICATES, &[])
+        || QUOTA_NEEDLES_152
+            .iter()
+            .any(|needle| needle_at_token_start(&lower, needle));
+    let allowance = container_state_wording(&lower, ALLOWANCE_CONTAINERS, PREDICATES, &[])
+        || ALLOWANCE_NEEDLES_152
+            .iter()
+            .any(|needle| needle_at_token_start(&lower, needle));
+    let credit = container_state_wording(&lower, CREDIT_CONTAINERS, PREDICATES, &[])
+        || CREDIT_NEEDLES_152
+            .iter()
+            .any(|needle| needle_at_token_start(&lower, needle));
+    (quota, allowance, credit)
 }
 
 /// Account/billing-blocked wording (wave 92 batch A):
@@ -23117,7 +23623,12 @@ pub fn is_account_billing_wording(text: &str) -> bool {
         && (ACCOUNT_BLOCKED_NEEDLES
             .iter()
             .any(|needle| needle_at_token_start(&lower, needle))
-            || is_account_state_wording(text))
+            || is_account_state_wording(text)
+            // Wave 152 batch A: exhausted credit/balance/
+            // budget evidence (`credits are gone`,
+            // `budget depleted`) is the account billing
+            // state its `credits exhausted` twin books.
+            || exhausted_classes(text).2)
 }
 
 /// Quota/free-allowance wording (wave 92 batch A): the
@@ -23130,11 +23641,24 @@ pub fn is_account_billing_wording(text: &str) -> bool {
 /// stated per-model scope keeps the pacing path.
 pub fn is_quota_wording(text: &str) -> bool {
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
-    !is_model_scoped_wording(&lower)
-        && (needle_at_token_start(&lower, "quota exceeded")
-            || QUOTA_NEEDLES
-                .iter()
-                .any(|needle| needle_at_token_start(&lower, needle)))
+    if is_model_scoped_wording(&lower) {
+        return false;
+    }
+    if needle_at_token_start(&lower, "quota exceeded")
+        || QUOTA_NEEDLES
+            .iter()
+            .any(|needle| needle_at_token_start(&lower, needle))
+    {
+        return true;
+    }
+    // Wave 152 batch A: the consumed/gone/zero-remaining
+    // quota and allowance predicates (`quota completely
+    // used`, `allowance consumed`, `free tier gone`)
+    // state the allowance window their exhausted twins
+    // book; credit evidence is the billing verdict, not
+    // this pacing one.
+    let (quota, allowance, _) = exhausted_classes(text);
+    quota || allowance
 }
 
 /// Generic rate-limit wording (wave 93 batch A): the
@@ -23149,6 +23673,14 @@ pub fn is_quota_wording(text: &str) -> bool {
 /// floor, sibling skip).
 pub fn is_rate_limit_wording(text: &str) -> bool {
     const NEEDLES: &[&str] = &[
+        // Wave 152 batch A: too-much-concurrency beside
+        // concurrency-limit-exceeded stated no pacing
+        // verdict.
+        "too much concurrency",
+        "too_much_concurrency",
+        "too-much-concurrency",
+        "too.much.concurrency",
+        "toomuchconcurrency",
         "rate_limit",
         "rate limit exceeded",
         "rate limit reached",
@@ -25681,6 +26213,14 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         .any(|needle| needle_at_token_start(&lower, needle))
         || lower.trim() == "overloaded"
         || lower.contains("code: overloaded)")
+        // Wave 152 batch A: capacity-exceeded beside
+        // reached-capacity / at-capacity stated no
+        // overload verdict; the context-capacity form
+        // is the overflow verdict, never this one.
+        || (needle_at_token_start(&lower, "capacity exceeded")
+            && !lower.contains("context capacity exceeded"))
+        || (needle_at_token_start(&lower, "capacity_exceeded")
+            && !lower.contains("context_capacity_exceeded"))
 }
 
 /// Typed transient upstream verdict (wave 117 batch
@@ -26691,6 +27231,11 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "socket hang up",
         "service interrupted",
         "retry later",
+        // Wave 152 batch A: try-again-soon / please-retry
+        // beside try-again-shortly / retry-later stated
+        // no transient verdict.
+        "try again soon",
+        "please retry",
         "retry_later",
         // Wave 129 batch A: try-again-shortly beside
         // retry later / try again later, and the
@@ -31402,6 +31947,17 @@ pub fn is_auth_wording(text: &str) -> bool {
     // verdict and rotated/cooled a healthy key, as
     // `membership blocked` booked permission on the
     // `ip blocked` substring (wave 143).
+    // Wave 152 batch A: the key-container states in
+    // their adverb/status bridges (`api key is
+    // currently disabled`) and the timestamp/request
+    // expiry beside `nonce expired` state the auth
+    // verdict their bare twins book.
+    if is_key_state_wording(text)
+        || needle_at_token_start(&lower, "timestamp expired")
+        || needle_at_token_start(&lower, "request expired")
+    {
+        return true;
+    }
     NEEDLES.iter().any(|needle| {
         // Wave 145 batch A: every separator/squashed
         // key/secret form (`secret-key-expired`,
@@ -32753,6 +33309,11 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
     let lower_owned = with_normalized_code_segments(&text.to_ascii_lowercase());
     let lower = &lower_owned;
     const PHRASES: &[&str] = &[
+        // Wave 152 batch A: model-is-invalid beside its
+        // invalid-model twin booked a generic 502
+        // in-stream (bounded, so a parameter suffix
+        // still refuses).
+        "model is invalid",
         "invalid model or alias",
         "invalid model:",
         "invalid model '",
@@ -34647,7 +35208,11 @@ pub fn key_cooldown_floor(text: &str) -> Duration {
         // Wave 151 batch A: the copula/status account
         // states floor at the account scale as their
         // bare twins do.
-        || is_account_state_wording(text);
+        || is_account_state_wording(text)
+        // Wave 152 batch A: exhausted credit evidence
+        // floors at the account scale as its
+        // `credits exhausted` needle twin does.
+        || exhausted_classes(text).2;
     if account {
         Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS)
     } else {
@@ -41244,7 +41809,18 @@ pub fn is_clear_account_wording(text: &str) -> bool {
             // as their bare twins do; without this the
             // 402 booked and every sibling re-burned
             // the stated-dead account.
-            || is_account_state_wording(text))
+            || is_account_state_wording(text)
+            // Wave 152 batch A: exhausted allowance/
+            // credit evidence engages the skip as
+            // `allowance exhausted` / `credits
+            // exhausted` do; quota-class evidence alone
+            // does not (it may be per-key/per-model),
+            // and insufficient credit(s) stays
+            // ambiguous.
+            || {
+                let (_, allowance, credit) = exhausted_classes(text);
+                allowance || credit
+            })
 }
 
 /// Quota/account wording on an auth status (wave 91
@@ -56646,5 +57222,365 @@ mod in_stream_error_status_tests {
                 format!("{label} is invalid")
             );
         }
+    }
+
+    #[test]
+    fn account_is_presently_suspended_and_friends_wave152() {
+        // Wave 152 batch A: the next hostile layer past
+        // wave 151. The adverb/punctuation/plural bridges
+        // of the account states (`account is presently/
+        // temporarily/still suspended`, `account:
+        // suspended`, `accounts are suspended`,
+        // `account status is currently suspended`), the
+        // noun states (`account deactivation`), the
+        // lapsed/on-hold/under-suspension states, and
+        // `access has been revoked` stated no verdict, so
+        // a 400 envelope stopped terminal, the in-stream
+        // twin booked a generic 502, and siblings
+        // re-burned the account with no clear-account
+        // skip. The same bridges on a key container
+        // (`api key is currently disabled`, `api key
+        // status: revoked`, `credentials are suspended`)
+        // stated no auth verdict, so no key rotated. The
+        // consumed/gone/used-up quota predicates on the
+        // credit/budget/free-tier containers, the
+        // verb-first and zero-remaining forms, and the
+        // typed key/access/allowance/credit/balance
+        // status fields were dropped likewise. In-stream,
+        // a bare `quota`/`rate limit` mention in the
+        // message (`quota field must be a positive
+        // integer`, `quota is not exhausted`) booked the
+        // 429 pacing verdict its pre-stream twin refuses.
+        // Each shape proven failing pre-fix by
+        // differential probe (~900 forms: terminal 400 /
+        // generic 502 / clear=false / no wait / leaked
+        // value / false 429); insufficient credit(s)
+        // stays ambiguous, the settled generic prose
+        // stays unjudged, and the deferred ambiguous
+        // states stay deferred.
+        for (message, want) in [
+            ("account is presently suspended", 402),
+            ("account is temporarily suspended", 402),
+            ("account is permanently suspended", 402),
+            ("account is still suspended", 402),
+            ("account is already suspended", 402),
+            ("account is now currently suspended", 402),
+            ("account currently is suspended", 402),
+            ("account remains currently blocked", 402),
+            ("account is being suspended", 402),
+            ("accounts are suspended", 402),
+            ("workspaces were blocked", 402),
+            ("account: suspended", 402),
+            ("account - suspended", 402),
+            ("account (suspended)", 402),
+            ("account=suspended", 402),
+            ("account status = suspended", 402),
+            ("account status is currently suspended", 402),
+            ("account state is suspended", 402),
+            ("account's status is suspended", 402),
+            ("workspace status suspended", 402),
+            ("account deactivation", 402),
+            ("subscription cancellation", 402),
+            ("account ban", 402),
+            ("account freeze", 402),
+            ("workspace lockout", 402),
+            ("account is lapsed", 402),
+            ("plan has lapsed", 402),
+            ("account has been placed on hold", 402),
+            ("account is under suspension", 402),
+            ("subscription under suspension", 402),
+            ("account is no longer active", 402),
+            ("access has been revoked", 402),
+            ("access is currently suspended", 402),
+            ("api key is currently disabled", 401),
+            ("api key remains disabled", 401),
+            ("api key status: revoked", 401),
+            ("key status is disabled", 401),
+            ("key is blocked", 401),
+            ("api key is inactive", 401),
+            ("api key is wrong", 401),
+            ("api key is not active", 401),
+            ("api_key is disabled", 401),
+            ("apikey disabled", 401),
+            ("credentials are suspended", 401),
+            ("credential is revoked", 401),
+            ("the api key provided is disabled", 401),
+            ("timestamp expired", 401),
+            ("request expired", 401),
+            ("credits are gone", 402),
+            ("credits are exhausted", 402),
+            ("credit is depleted", 402),
+            ("budget depleted", 402),
+            ("budget is gone", 402),
+            ("allowance consumed", 429),
+            ("allowance is depleted", 429),
+            ("quota completely used", 429),
+            ("cap exhausted", 429),
+            ("free tier gone", 429),
+            ("used up all credits", 402),
+            ("exhausted all credits", 402),
+            ("depleted your credits", 402),
+            ("no credit left", 402),
+            ("no budget left", 402),
+            ("zero allowance remaining", 429),
+            ("0 credits remaining", 402),
+            ("credits remaining: 0", 402),
+            ("remaining allowance is 0", 429),
+            ("balance is 0", 402),
+            ("balance is $0", 402),
+            ("top up to continue", 402),
+            ("too much concurrency", 429),
+            ("capacity exceeded", 529),
+            ("try again soon", 502),
+            ("please retry", 502),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                want,
+                "{message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+        }
+        for message in [
+            "account is presently suspended",
+            "accounts are suspended",
+            "account: suspended",
+            "account deactivation",
+            "plan has lapsed",
+            "access has been revoked",
+            "credits are gone",
+            "budget depleted",
+            "allowance consumed",
+            "allowance is depleted",
+            "free tier gone",
+            "used up all credits",
+            "zero allowance remaining",
+            "0 credits remaining",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        // A dead key is not the account: siblings on
+        // other keys may serve, so no sibling skip.
+        for message in [
+            "api key is currently disabled",
+            "api key status: revoked",
+            "credentials are suspended",
+            "insufficient credits",
+            "insufficient credit",
+            "quota completely used",
+            "cap exhausted",
+        ] {
+            assert!(
+                !super::is_clear_account_wording(message),
+                "not clear {message}"
+            );
+        }
+        // Typed container-status fields beyond the
+        // wave-151 account/quota set state the same
+        // verdict as their code twins; hyphenated and
+        // camelCase field spellings beside the
+        // underscored twin.
+        for (body, want) in [
+            (
+                json!({"error": {"message": "request failed", "key_status": "disabled"}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "api_key_status": "revoked"}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "apiKeyStatus": "disabled"}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "api-key-status": "disabled"}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "access_status": "suspended"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "account-status": "suspended"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "credential_status": "revoked"}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "token_status": "expired"}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "account_status": "lapsed"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "quota_status": "gone"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "allowance_status": "exhausted"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "credit_status": "exhausted"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "balance_status": "empty"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "key": {"status": "revoked"}}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "api_key": {"status": "disabled"}}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "access": {"status": "suspended"}}}),
+                402,
+            ),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, want, "{body}");
+            if want == 402 {
+                assert!(super::is_clear_account_wording(&detail), "{detail}");
+            }
+        }
+        for wait in [
+            "back online in 30 seconds",
+            "poll in 30 seconds",
+            "maintenance window 30 seconds",
+            "maintenance window of 30 seconds",
+            "downtime: 30 seconds",
+            "throttle window 30 seconds",
+            "lifts in 30 seconds",
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(wait),
+                Some(std::time::Duration::from_secs(30)),
+                "{wait}"
+            );
+        }
+        assert_eq!(super::parse_stated_wait("expires in 30 seconds"), None);
+        // Negative controls stay client/unjudged: the
+        // negated adverb bridges, the per-model scope,
+        // the settled generic prose, the deferred
+        // ambiguous states, and a bare quota/rate-limit
+        // mention in-stream.
+        for message in [
+            "account is not currently suspended",
+            "account is never suspended",
+            "account is still active",
+            "account status is active",
+            "api key is not disabled",
+            "api key is currently active",
+            "per-model account is presently suspended",
+            "quota is not exhausted",
+            "credits are not gone",
+            "upstream error",
+            "server error",
+            "service unavailable",
+            "account is flagged",
+            "account is gated",
+            "account is paywalled",
+            "account is bankrupt",
+            "account is dormant",
+            "seat is suspended",
+            "instance is terminated",
+            "model deprecated",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                400,
+                "neg {message}"
+            );
+            assert!(!super::is_clear_account_wording(message), "neg {message}");
+            let body = json!({"error": {"message": message}});
+            assert_ne!(
+                in_stream_error_status(&body["error"]).0,
+                402,
+                "neg in-stream {message}"
+            );
+        }
+        for message in [
+            "quota field must be a positive integer",
+            "rate limit field must be a positive integer",
+            "quota parameter must be positive",
+            "quota is not exhausted",
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                502,
+                "bare mention in-stream {message}"
+            );
+        }
+        // `model is invalid` books the dead-model 400
+        // in-stream as its `invalid model` twin does.
+        let body = json!({"error": {"message": "model is invalid"}});
+        assert_eq!(in_stream_error_status(&body["error"]).0, 400);
+    }
+
+    #[test]
+    fn scrub_container_key_label_wave152() {
+        // Wave 152 batch A: the underscored and squashed
+        // camelCase container-key labels beside their
+        // spaced/hyphenated twins leaked whole, in
+        // colon, is, equals, and quoted forms alike.
+        let tail = "q8mNvK2xR7tYwZ4p";
+        for label in [
+            "org_key",
+            "tenant_key",
+            "customer_key",
+            "user_key",
+            "workspace_key",
+            "project_key",
+            "team_key",
+            "vendor_key",
+            "merchant_key",
+            "subscriber_key",
+            "billing_key",
+            "plan_key",
+            "workspaceKey",
+            "projectKey",
+            "tenantKey",
+            "customerKey",
+            "userKey",
+        ] {
+            for input in [
+                format!("error {label}: {tail} end"),
+                format!("error {label} is {tail} end"),
+                format!("error {label}={tail} end"),
+                format!("error \"{label}\": \"{tail}\" end"),
+            ] {
+                let scrubbed = scrub_upstream_error_message(&input);
+                assert!(!scrubbed.contains(tail), "{input} -> {scrubbed}");
+            }
+            assert_eq!(
+                scrub_upstream_error_message(&format!("{label} is invalid")),
+                format!("{label} is invalid")
+            );
+        }
+        // A non-credential key label stays prose.
+        assert_eq!(
+            scrub_upstream_error_message(&format!("monkey: {tail} end")),
+            format!("monkey: {tail} end")
+        );
     }
 }

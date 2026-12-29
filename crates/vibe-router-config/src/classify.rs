@@ -52,12 +52,12 @@
 use std::time::Duration;
 
 use vibe_router_core::{
-    floor_fallback_cooldown, is_account_state_wording, is_auth_wording,
-    is_content_filter_only_wording, is_context_overflow_only_wording, is_context_overflow_wording,
-    is_dead_model_only_wording, is_invalid_model_wording, is_non_json_gateway_detail,
-    is_overloaded_wording, is_permission_wording, is_rate_limit_wording, needle_at_token_start,
-    parse_stated_wait, transient_upstream_status, with_normalized_code_segments, CooldownScope,
-    ErrorClassifier, Fallback, Outcome, RetryHint,
+    floor_fallback_cooldown, is_account_billing_wording, is_account_state_wording, is_auth_wording,
+    is_clear_account_wording, is_content_filter_only_wording, is_context_overflow_only_wording,
+    is_context_overflow_wording, is_dead_model_only_wording, is_invalid_model_wording,
+    is_non_json_gateway_detail, is_overloaded_wording, is_permission_wording, is_quota_wording,
+    is_rate_limit_wording, needle_at_token_start, parse_stated_wait, transient_upstream_status,
+    with_normalized_code_segments, CooldownScope, ErrorClassifier, Fallback, Outcome, RetryHint,
 };
 
 use crate::schema::{
@@ -225,8 +225,11 @@ impl ConfigClassifier {
                 .any(|needle| needle_at_token_start(lower, needle))
                 // Wave 151 batch A: the copula/status
                 // account states book the same verdict
-                // as their bare needle twins.
-                || is_account_state_wording(lower))
+                // as their bare needle twins. Wave 152
+                // batch A: exhausted credit/balance/
+                // budget evidence beside them.
+                || is_account_state_wording(lower)
+                || is_account_billing_wording(lower))
         {
             return self.account_blocked_verdict(status, lower);
         }
@@ -238,6 +241,10 @@ impl ConfigClassifier {
         // wins (checked earlier).
         if (matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500)
             && (lower.contains("quota exceeded")
+                // Wave 152 batch A: the consumed/gone/
+                // zero-remaining quota/allowance
+                // predicates beside the quota needles.
+                || is_quota_wording(lower)
                 || QUOTA_NEEDLES.iter().any(|needle| needle_at_token_start(lower, needle))
                 // Billing-only wording on a bare 402 keeps
                 // the account-blocked verdict below, not the
@@ -265,6 +272,7 @@ impl ConfigClassifier {
             .any(|needle| needle_at_token_start(lower, needle))
             // Wave 151 batch A: see the account arm above.
             || is_account_state_wording(lower)
+            || is_account_billing_wording(lower)
             || is_billing_wording(lower))
         {
             return self.account_blocked_verdict(status, lower);
@@ -273,6 +281,7 @@ impl ConfigClassifier {
             status,
             404 | 405 | 406 | 407 | 410 | 413 | 414 | 415 | 417 | 421 | 424 | 425 | 426 | 431 | 451
         ) && (lower.contains("quota exceeded")
+            || is_quota_wording(lower)
             || QUOTA_NEEDLES
                 .iter()
                 .any(|needle| needle_at_token_start(lower, needle))
@@ -387,12 +396,14 @@ impl ConfigClassifier {
                 .any(|needle| needle_at_token_start(lower, needle))
                 // Wave 151 batch A: see the account arm above.
                 || is_account_state_wording(lower)
+                || is_account_billing_wording(lower)
                 || is_billing_wording(lower))
         {
             return self.account_blocked_verdict(status, lower);
         }
         if matches!(status, 400 | 409 | 422)
             && (lower.contains("quota exceeded")
+                || is_quota_wording(lower)
                 || QUOTA_NEEDLES
                     .iter()
                     .any(|needle| needle_at_token_start(lower, needle))
@@ -1088,6 +1099,13 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         // states scope to the provider as their bare
         // twins do, so the sibling skip engages.
         || is_account_state_wording(lower)
+        // Wave 152 batch A: clear-account evidence is
+        // by definition the state every sibling shares
+        // (exhausted allowance/credit beside the
+        // account states), so it scopes to the
+        // provider; insufficient credit(s) is not
+        // clear and stays model scope.
+        || is_clear_account_wording(lower)
 }
 
 /// Wording that scopes a quota/allowance fault to one model
@@ -1392,6 +1410,21 @@ impl ErrorClassifier for ConfigClassifier {
         // account state pre-empts the status table.
         if text_plausible && is_account_state_wording(&judged) {
             return self.account_blocked_verdict(status, &judged);
+        }
+        // Wave 152 batch A: the same for account-billing
+        // and quota wording no text rule matched
+        // (`credits are gone` on a 429 envelope booked
+        // generic pacing at model scope, where its
+        // `credits exhausted` twin books the provider
+        // account verdict through the text table).
+        // Allowance wording takes the quota verdict
+        // below, as its exhausted twin does, never the
+        // account-blocked scale.
+        if text_plausible && is_account_billing_wording(&judged) {
+            return self.account_blocked_verdict(status, &judged);
+        }
+        if text_plausible && status != 402 && is_quota_wording(&judged) {
+            return self.quota_verdict(status, &judged, prev_level);
         }
         for rule in &self.rules {
             if let ErrorRuleMatch::Status(s) = &rule.match_ {
@@ -5264,6 +5297,96 @@ mod tests {
             failover_without_cooldown: false,
         }]);
         let outcome = operator.classify(403, "account is currently suspended", 0);
+        assert_eq!(
+            fb(&outcome).cooldown,
+            Some(Duration::from_secs(5)),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn account_is_presently_suspended_and_friends_wave152() {
+        // Wave 152 batch A: the adverb/punctuation
+        // account states, the consumed/gone credit and
+        // allowance forms, and the key-state forms
+        // matched no default text needle, so a 400
+        // envelope stopped terminal and a 401/403/429/
+        // 5xx envelope booked generic auth/pacing at
+        // model scope, where their bare needle twins
+        // book the provider-scope account verdict and
+        // engage the sibling skip. A dead key stated in
+        // the same bridges fails over without cooling.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "account is presently suspended",
+                "account is still suspended",
+                "accounts are suspended",
+                "account: suspended",
+                "account deactivation",
+                "plan has lapsed",
+                "access has been revoked",
+                "credits are gone",
+                "budget depleted",
+                "allowance consumed",
+                "free tier gone",
+                "used up all credits",
+                "request failed (code: account_lapsed)",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "api key is currently disabled",
+            "api key status: revoked",
+            "credentials are suspended",
+            "quota completely used",
+            "cap exhausted",
+            "too much concurrency",
+            "capacity exceeded",
+            "timestamp expired",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_) | Outcome::FailoverNoCooldown { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "account is not currently suspended",
+            "account is still active",
+            "quota field must be a positive integer",
+            "upstream error",
+            "service unavailable",
+            "account is flagged",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        // An operator text rule still wins over the
+        // account-state verdict.
+        let operator = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Text("presently suspended".into()),
+            fallback: true,
+            backoff: false,
+            cooldown_ms: Some(5_000),
+            failover_without_cooldown: false,
+        }]);
+        let outcome = operator.classify(403, "account is presently suspended", 0);
         assert_eq!(
             fb(&outcome).cooldown,
             Some(Duration::from_secs(5)),
