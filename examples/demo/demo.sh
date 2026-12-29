@@ -1219,6 +1219,12 @@ for m in resp["data"]:
                        ("throughput_p50_tps_milli",
                         "throughput_samples")):
         assert (m.get(p50) is None) == (m.get(count) is None), resp
+        # Wave 146 batch C (proof.sh twin):
+        # ttft/throughput are measured-only; beside
+        # a stated block (success_samples null)
+        # they completed the demo.
+        if m.get(p50) is not None:
+            assert m.get("success_samples") is not None, resp
     if owned == "combo":
         for key in ("rpm_used", "rpm_limit",
                     "rpm_reset_after_ms", "observed_limit"):
@@ -1242,7 +1248,179 @@ for m in resp["data"]:
             want = (False if any(v is False for v in vals)
                     else True if all(v is True for v in vals) else None)
             assert m.get(key) == want, resp
+        # Wave 146 batch C: the combo aggregates
+        # wave 134 left unjudged - offer (worst
+        # case, grant/note only when identical),
+        # unit price (identical or none), data
+        # policy (guarantee aggregation, source/
+        # as_of never stated), and the stated
+        # latency/success/samples block (slowest/
+        # weakest/weakest, judged only when no
+        # measured block overrides it) - each
+        # contradicting its members scored 9/9.
+        def _shape(offer):
+            if not isinstance(offer, dict):
+                return None
+            return {k: offer.get(k) for k in (
+                "type", "grant_tokens_total", "note")}
+        _offers = [_shape(x.get("offer")) for x in mem]
+        if all(o is None for o in _offers):
+            _want_offer = None
+        else:
+            _kinds = [o["type"] if o else None
+                      for o in _offers]
+            if "one_time_credit" in _kinds:
+                _kind = "one_time_credit"
+            elif "unknown" in _kinds:
+                _kind = "unknown"
+            elif "card_or_deposit" in _kinds:
+                _kind = "card_or_deposit"
+            elif all(k == "free_tier" for k in _kinds):
+                _kind = "free_tier"
+            else:
+                _kind = None
+            if _kind is None:
+                _want_offer = None
+            else:
+                def _identical(key):
+                    vals = [o.get(key) if o else None
+                            for o in _offers]
+                    if any(o is None for o in _offers):
+                        return None
+                    return vals[0] if all(
+                        v == vals[0] for v in vals) else None
+                _want_offer = {
+                    "type": _kind,
+                    "grant_tokens_total": (
+                        _identical("grant_tokens_total")
+                        if _kind == "one_time_credit"
+                        else None),
+                    "note": _identical("note")}
+        assert _shape(m.get("offer")) == _want_offer, resp
+        def _unit_shape(unit):
+            if not isinstance(unit, dict):
+                return None
+            return {k: unit.get(k) for k in (
+                "image", "speech_char",
+                "transcription_second", "search_unit")}
+        _units = [_unit_shape(x.get("unit_price_micros"))
+                  for x in mem]
+        _want_unit = (_units[0] if _units and all(
+            u == _units[0] for u in _units) else None)
+        assert _unit_shape(
+            m.get("unit_price_micros")) == _want_unit, resp
+        def _policy_shape(policy):
+            if not isinstance(policy, dict):
+                return None
+            return {k: policy.get(k) for k in (
+                "training", "retention",
+                "retention_days", "regions", "source",
+                "as_of", "declared_by")}
+        _policies = [_policy_shape(x.get("data_policy"))
+                     for x in mem]
+        if any(pol is None for pol in _policies):
+            _want_policy = None
+        else:
+            if any(pol["training"] is True
+                   for pol in _policies):
+                _training = True
+            elif all(pol["training"] is False
+                     for pol in _policies):
+                _training = False
+            else:
+                _training = None
+            _ret_order = ["zero", "safety_only", "retained"]
+            if all(pol["retention"] in _ret_order
+                   for pol in _policies):
+                _retention = max(
+                    (pol["retention"] for pol in _policies),
+                    key=_ret_order.index)
+            else:
+                _retention = None
+            _retained = [pol for pol in _policies
+                         if pol["retention"] == "retained"]
+            if (_retention == "retained" and _retained
+                    and all(type(pol["retention_days"])
+                            is int for pol in _retained)):
+                _ret_days = max(
+                    pol["retention_days"]
+                    for pol in _retained)
+            else:
+                _ret_days = None
+            if all(isinstance(pol["regions"], list)
+                   and pol["regions"]
+                   for pol in _policies):
+                _regions = sorted({
+                    str(r).strip().lower()
+                    for pol in _policies
+                    for r in pol["regions"]})
+            else:
+                _regions = None
+            if (_training is None and _retention is None
+                    and not _regions):
+                _want_policy = None
+            else:
+                _want_policy = {
+                    "training": _training,
+                    "retention": _retention,
+                    "retention_days": _ret_days,
+                    "regions": _regions,
+                    "source": None, "as_of": None,
+                    "declared_by": "operator"}
+        assert _policy_shape(
+            m.get("data_policy")) == _want_policy, resp
+        if all(x.get("success_samples") is None
+               for x in mem) and \
+                m.get("success_samples") is None:
+            _lats = [x.get("latency_p50_ms") for x in mem]
+            _want_lat = (max(_lats) if all(
+                type(v) is int for v in _lats) else None)
+            assert m.get("latency_p50_ms") == _want_lat, resp
+            _rates = [x.get("success_rate") for x in mem]
+            _want_rate = (min(_rates) if all(
+                type(v) in (int, float)
+                for v in _rates) else None)
+            assert m.get("success_rate") == _want_rate, resp
+            _samples = [x.get("samples") for x in mem]
+            _want_samples = (min(_samples) if all(
+                type(v) is int for v in _samples) else None)
+            assert m.get("samples") == _want_samples, resp
+# Wave 146 batch C: an alias stating members is
+# an alias onto a combo (its models copy the
+# combo members, its figures copy the combo figures,
+# and its rpm/observed figures state null like
+# the combo); an alias naming a concrete entry
+# as its member list, stating rpm beside a combo
+# target, or stating figures contradicting that
+# combo scored 9/9.
+_combos = [x for x in resp["data"]
+           if x.get("owned_by") == "combo"]
+for m in resp["data"]:
+    if m.get("owned_by") != "alias":
+        continue
+    _members = m.get("models")
+    if _members is None:
+        continue
+    _target = next(
+        (c for c in _combos
+         if c.get("models") == _members), None)
+    assert _target is not None, resp
+    for _key in ("rpm_used", "rpm_limit",
+                 "rpm_reset_after_ms", "observed_limit"):
+        assert m.get(_key) is None, resp
+    for _field in ("name", "effort_levels",
+                   "context_length", "max_output",
+                   "supports_tools", "supports_vision",
+                   "free", "price_micros",
+                   "unit_price_micros", "tier",
+                   "quality_score", "quality_source",
+                   "capabilities", "data_policy",
+                   "offer"):
+        if _field in m:
+            assert m[_field] == _target.get(_field), \
+                resp
 '
+
 assert_ctype application/json
 assert_headers_clean plain
 
@@ -1391,6 +1569,14 @@ if isinstance(usage, dict):
     for _key in ("accepted_prediction_tokens",
                  "rejected_prediction_tokens"):
         assert _cdet.get(_key) in (None, 0), resp
+    # Wave 146 batch C (proof.sh twin): a total
+    # below the one stated side completed the demo.
+    _total = _count(usage.get("total_tokens"))
+    _sides = [v for v in (_count(usage.get("prompt_tokens")),
+             _count(usage.get("completion_tokens")))
+             if v is not None]
+    assert _total is None or len(_sides) != 1 \
+        or _total >= _sides[0], resp
 # Wave 136 batch C: a second clean choice for a
 # one-choice request and zero usage sides beside
 # the exact content completed the demo (proof twin).
@@ -1653,6 +1839,12 @@ for event_type, payload in events:
     assert not frame.get("error") and frame.get("type") is None, frame
     assert frame.get("_vibe_stated_prompt") is None, frame
     assert frame.get("object") in (None, "chat.completion.chunk"), frame
+    # Wave 146 batch C (proof.sh twin): a frame
+    # service_tier outside the judged vocabulary
+    # completed the demo.
+    assert frame.get("service_tier") in (
+        None, "auto", "default", "flex",
+        "priority", "scale"), frame
     # Wave 134 batch C: frames naming another model
     # than requested completed the demo.
     assert frame.get("model") in (None, "demo"), frame
@@ -1705,6 +1897,13 @@ for event_type, payload in events:
                  ("prompt_tokens", "completion_tokens", "total_tokens")]
         assert not (all(type(v) is int for v in sides)
                     and sides[2] != sides[0] + sides[1]), frame
+        # Wave 146 batch C (proof.sh twin): a total
+        # below the one stated side completed it.
+        _stated_sides = [v for v in sides[:2]
+                         if type(v) is int]
+        assert not (type(sides[2]) is int
+                    and len(_stated_sides) == 1
+                    and sides[2] < _stated_sides[0]), frame
         # Wave 136 batch C: zero usage sides and a
         # nonzero frame cost on the priced-free mock
         # completed the demo (proof twin).

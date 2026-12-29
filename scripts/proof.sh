@@ -1646,6 +1646,16 @@ for key in ("accepted_prediction_tokens",
             "rejected_prediction_tokens"):
     if completion_details.get(key) not in (None, 0):
         sys.exit(1)
+# Wave 146 batch C: a total below the one stated
+# side (the normalizer raises it to that side)
+# scored 9/9 beside the judged two-side sum.
+_total = count(usage.get("total_tokens"))
+_sides = [v for v in (prompt,
+         count(usage.get("completion_tokens")))
+         if v is not None]
+if _total is not None and len(_sides) == 1 \
+        and _total < _sides[0]:
+    sys.exit(1)
 '
 }
 
@@ -1870,6 +1880,15 @@ if sys.argv[1] == "responses":
             if isinstance(details, dict) and \
                     not set(details) <= known_det:
                 sys.exit(1)
+        # Wave 146 batch C (chat twin): a total
+        # below the one stated side scored 9/9.
+        _total = usage.get("total_tokens")
+        _sides = [usage.get(k) for k in
+                  ("input_tokens", "output_tokens")
+                  if type(usage.get(k)) is int]
+        if type(_total) is int and len(_sides) == 1 \
+                and _total < _sides[0]:
+            sys.exit(1)
         det_in = usage.get("input_tokens_details")
         if isinstance(det_in, dict) \
                 and type(usage.get("input_tokens")) is int:
@@ -2201,7 +2220,11 @@ else
   # and a "banana" suffix (the stamp is exactly
   # YYYY-MM-DDTHH:MM:SSZ, now), a quality_score of
   # 0.1234 (scores state in milli steps) scored 9/9.
-  READY="$(printf '%s' "$BODY" | json_get "(lambda vis: isinstance(d,dict) and not d.get('error') and type(d.get('offline_fallback_recommended')) in (bool,type(None)) and d.get('offline_fallback_recommended') is not True and type(d.get('catalog_replay_pending')) in (bool,type(None)) and (lambda ts: ts is None or (isinstance(ts,str) and len(ts) == 20 and ts[4] == '-' and ts[7] == '-' and ts[10] == 'T' and ts[13] == ':' and ts[16] == ':' and ts[19] == 'Z' and time.time() - 86400 <= calendar.timegm((int(ts[:4]),int(ts[5:7]),int(ts[8:10]),int(ts[11:13]),int(ts[14:16]),int(ts[17:19]))) <= time.time() + 604800 and ts[:4].isdigit() and ts[5:7].isdigit() and ts[8:10].isdigit() and ts[11:13].isdigit() and ts[14:16].isdigit() and ts[17:19].isdigit() and 1 <= int(ts[5:7]) <= 12 and 1 <= int(ts[8:10]) <= 31 and int(ts[11:13]) <= 23 and int(ts[14:16]) <= 59 and int(ts[17:19]) <= 59 and int(ts[8:10]) <= (29 if int(ts[5:7]) == 2 and int(ts[:4]) % 4 == 0 and (int(ts[:4]) % 100 != 0 or int(ts[:4]) % 400 == 0) else 28 if int(ts[5:7]) == 2 else 30 if int(ts[5:7]) in (4,6,9,11) else 31)))(d.get('refreshed_at')) and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0') and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and v['readiness'].get('basis') in ('observed_success','observed_success_not_ready_member','evidence_unavailable','never_observed') and v['readiness'].get('retry_after_secs') is None and not (v['readiness'].get('basis') in ('never_observed','evidence_unavailable','observed_success_not_ready_member') and v['readiness'].get('last_success_age_secs') is not None) and (v['readiness'].get('last_success_age_secs') is None or (type(v['readiness'].get('last_success_age_secs')) is int and 0 <= v['readiness'].get('last_success_age_secs') <= 3155760000)) and (v['readiness'].get('last_error_age_secs') is None or (type(v['readiness'].get('last_error_age_secs')) is int and 0 <= v['readiness'].get('last_error_age_secs') <= 3155760000)) and (v['readiness'].get('last_error_status') is None or (type(v['readiness'].get('last_error_status')) is int and 100 <= v['readiness'].get('last_error_status') <= 599)) and v.get('tier') in (None,'weak','standard','strong') and (v.get('quality_score') is None or (type(v.get('quality_score')) in (int,float) and 0 <= v.get('quality_score') <= 1 and abs(v.get('quality_score') * 1000 - round(v.get('quality_score') * 1000)) < 0.000001)) and (v.get('context_window') is None or (type(v.get('context_window')) is int and 0 < v.get('context_window') <= 1000000000)) and type(v.get('context_window_defaulted')) in (bool,type(None)) and (r in ('boss','code') or v.get('context_window_defaulted') is not True) and vis(v.get('name')) and vis(v.get('class')) and vis(v.get('recommended_ticket_size')) and (r == 'code' or v.get('recommended_ticket_size') is None) and (v.get('context_window_defaulted') is not True or v.get('context_window') == (131072 if r == 'boss' else 65536)) and (v.get('offer') is None or (isinstance(v.get('offer'),dict) and v['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and (v['offer'].get('grant_tokens_total') is None or (v['offer'].get('type') == 'one_time_credit' and type(v['offer'].get('grant_tokens_total')) is int and 0 < v['offer'].get('grant_tokens_total') <= 1000000000000000)) and vis(v['offer'].get('note')))) for r,v in d.get('roles',{}).items()))(lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
+  # Wave 146 batch C: a last_error_status of 200
+  # (an error that succeeded) and a status stated
+  # beside a null age (the pair states together or
+  # not at all) scored 9/9 beside them.
+  READY="$(printf '%s' "$BODY" | json_get "(lambda vis: isinstance(d,dict) and not d.get('error') and type(d.get('offline_fallback_recommended')) in (bool,type(None)) and d.get('offline_fallback_recommended') is not True and type(d.get('catalog_replay_pending')) in (bool,type(None)) and (lambda ts: ts is None or (isinstance(ts,str) and len(ts) == 20 and ts[4] == '-' and ts[7] == '-' and ts[10] == 'T' and ts[13] == ':' and ts[16] == ':' and ts[19] == 'Z' and time.time() - 86400 <= calendar.timegm((int(ts[:4]),int(ts[5:7]),int(ts[8:10]),int(ts[11:13]),int(ts[14:16]),int(ts[17:19]))) <= time.time() + 604800 and ts[:4].isdigit() and ts[5:7].isdigit() and ts[8:10].isdigit() and ts[11:13].isdigit() and ts[14:16].isdigit() and ts[17:19].isdigit() and 1 <= int(ts[5:7]) <= 12 and 1 <= int(ts[8:10]) <= 31 and int(ts[11:13]) <= 23 and int(ts[14:16]) <= 59 and int(ts[17:19]) <= 59 and int(ts[8:10]) <= (29 if int(ts[5:7]) == 2 and int(ts[:4]) % 4 == 0 and (int(ts[:4]) % 100 != 0 or int(ts[:4]) % 400 == 0) else 28 if int(ts[5:7]) == 2 else 30 if int(ts[5:7]) in (4,6,9,11) else 31)))(d.get('refreshed_at')) and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0') and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and v['readiness'].get('basis') in ('observed_success','observed_success_not_ready_member','evidence_unavailable','never_observed') and v['readiness'].get('retry_after_secs') is None and not (v['readiness'].get('basis') in ('never_observed','evidence_unavailable','observed_success_not_ready_member') and v['readiness'].get('last_success_age_secs') is not None) and (v['readiness'].get('last_success_age_secs') is None or (type(v['readiness'].get('last_success_age_secs')) is int and 0 <= v['readiness'].get('last_success_age_secs') <= 3155760000)) and (v['readiness'].get('last_error_age_secs') is None or (type(v['readiness'].get('last_error_age_secs')) is int and 0 <= v['readiness'].get('last_error_age_secs') <= 3155760000)) and (('last_error_status' not in v['readiness'] or 'last_error_age_secs' not in v['readiness']) or (v['readiness'].get('last_error_status') is None) == (v['readiness'].get('last_error_age_secs') is None)) and (v['readiness'].get('last_error_status') is None or (type(v['readiness'].get('last_error_status')) is int and 300 <= v['readiness'].get('last_error_status') <= 599)) and v.get('tier') in (None,'weak','standard','strong') and (v.get('quality_score') is None or (type(v.get('quality_score')) in (int,float) and 0 <= v.get('quality_score') <= 1 and abs(v.get('quality_score') * 1000 - round(v.get('quality_score') * 1000)) < 0.000001)) and (v.get('context_window') is None or (type(v.get('context_window')) is int and 0 < v.get('context_window') <= 1000000000)) and type(v.get('context_window_defaulted')) in (bool,type(None)) and (r in ('boss','code') or v.get('context_window_defaulted') is not True) and vis(v.get('name')) and vis(v.get('class')) and vis(v.get('recommended_ticket_size')) and (r == 'code' or v.get('recommended_ticket_size') is None) and (v.get('context_window_defaulted') is not True or v.get('context_window') == (131072 if r == 'boss' else 65536)) and (v.get('offer') is None or (isinstance(v.get('offer'),dict) and v['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and (v['offer'].get('grant_tokens_total') is None or (v['offer'].get('type') == 'one_time_credit' and type(v['offer'].get('grant_tokens_total')) is int and 0 < v['offer'].get('grant_tokens_total') <= 1000000000000000)) and vis(v['offer'].get('note')))) for r,v in d.get('roles',{}).items()))(lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
   # Closed assignment vocabulary (wave 141 batch
   # C, health_keys_ok twin): invented top-level /
   # role / readiness / offer fields scored 9/9.
@@ -2470,6 +2493,14 @@ try:
                            ("throughput_p50_tps_milli",
                             "throughput_samples")):
             assert (m.get(p50) is None) == (m.get(count) is None), m
+            # Wave 146 batch C: ttft/throughput are
+            # measured-only figures, yet they rode a
+            # stated block (samples/success stated,
+            # success_samples null) and scored 9/9;
+            # a measured aggregate always states its
+            # success_samples beside them.
+            if m.get(p50) is not None:
+                assert m.get("success_samples") is not None, m
             if type(m.get(count)) is int and type(m.get("samples")) is int:
                 assert m[count] <= m["samples"], m
         if owned == "combo":
@@ -2622,6 +2653,177 @@ try:
                         for v in x["unit_price_micros"].values())
                 for x in mem)
             assert price == want or (price is None and unit_priced), m
+            # Wave 146 batch C: the combo aggregates
+            # wave 134 left unjudged - offer (worst
+            # case, grant/note only when identical),
+            # unit price (identical or none), data
+            # policy (guarantee aggregation, source/
+            # as_of never stated), and the stated
+            # latency/success/samples block (slowest/
+            # weakest/weakest, judged only when no
+            # measured block overrides it) - each
+            # contradicting its members scored 9/9.
+            def _shape(offer):
+                if not isinstance(offer, dict):
+                    return None
+                return {k: offer.get(k) for k in (
+                    "type", "grant_tokens_total", "note")}
+            _offers = [_shape(x.get("offer")) for x in mem]
+            if all(o is None for o in _offers):
+                _want_offer = None
+            else:
+                _kinds = [o["type"] if o else None
+                          for o in _offers]
+                if "one_time_credit" in _kinds:
+                    _kind = "one_time_credit"
+                elif "unknown" in _kinds:
+                    _kind = "unknown"
+                elif "card_or_deposit" in _kinds:
+                    _kind = "card_or_deposit"
+                elif all(k == "free_tier" for k in _kinds):
+                    _kind = "free_tier"
+                else:
+                    _kind = None
+                if _kind is None:
+                    _want_offer = None
+                else:
+                    def _identical(key):
+                        vals = [o.get(key) if o else None
+                                for o in _offers]
+                        if any(o is None for o in _offers):
+                            return None
+                        return vals[0] if all(
+                            v == vals[0] for v in vals) else None
+                    _want_offer = {
+                        "type": _kind,
+                        "grant_tokens_total": (
+                            _identical("grant_tokens_total")
+                            if _kind == "one_time_credit"
+                            else None),
+                        "note": _identical("note")}
+            assert _shape(m.get("offer")) == _want_offer, m
+            def _unit_shape(unit):
+                if not isinstance(unit, dict):
+                    return None
+                return {k: unit.get(k) for k in (
+                    "image", "speech_char",
+                    "transcription_second", "search_unit")}
+            _units = [_unit_shape(x.get("unit_price_micros"))
+                      for x in mem]
+            _want_unit = (_units[0] if _units and all(
+                u == _units[0] for u in _units) else None)
+            assert _unit_shape(
+                m.get("unit_price_micros")) == _want_unit, m
+            def _policy_shape(policy):
+                if not isinstance(policy, dict):
+                    return None
+                return {k: policy.get(k) for k in (
+                    "training", "retention",
+                    "retention_days", "regions", "source",
+                    "as_of", "declared_by")}
+            _policies = [_policy_shape(x.get("data_policy"))
+                         for x in mem]
+            if any(pol is None for pol in _policies):
+                _want_policy = None
+            else:
+                if any(pol["training"] is True
+                       for pol in _policies):
+                    _training = True
+                elif all(pol["training"] is False
+                         for pol in _policies):
+                    _training = False
+                else:
+                    _training = None
+                _ret_order = ["zero", "safety_only", "retained"]
+                if all(pol["retention"] in _ret_order
+                       for pol in _policies):
+                    _retention = max(
+                        (pol["retention"] for pol in _policies),
+                        key=_ret_order.index)
+                else:
+                    _retention = None
+                _retained = [pol for pol in _policies
+                             if pol["retention"] == "retained"]
+                if (_retention == "retained" and _retained
+                        and all(type(pol["retention_days"])
+                                is int for pol in _retained)):
+                    _ret_days = max(
+                        pol["retention_days"]
+                        for pol in _retained)
+                else:
+                    _ret_days = None
+                if all(isinstance(pol["regions"], list)
+                       and pol["regions"]
+                       for pol in _policies):
+                    _regions = sorted({
+                        str(r).strip().lower()
+                        for pol in _policies
+                        for r in pol["regions"]})
+                else:
+                    _regions = None
+                if (_training is None and _retention is None
+                        and not _regions):
+                    _want_policy = None
+                else:
+                    _want_policy = {
+                        "training": _training,
+                        "retention": _retention,
+                        "retention_days": _ret_days,
+                        "regions": _regions,
+                        "source": None, "as_of": None,
+                        "declared_by": "operator"}
+            assert _policy_shape(
+                m.get("data_policy")) == _want_policy, m
+            if all(x.get("success_samples") is None
+                   for x in mem) and \
+                    m.get("success_samples") is None:
+                _lats = [x.get("latency_p50_ms") for x in mem]
+                _want_lat = (max(_lats) if all(
+                    type(v) is int for v in _lats) else None)
+                assert m.get("latency_p50_ms") == _want_lat, m
+                _rates = [x.get("success_rate") for x in mem]
+                _want_rate = (min(_rates) if all(
+                    type(v) in (int, float)
+                    for v in _rates) else None)
+                assert m.get("success_rate") == _want_rate, m
+                _samples = [x.get("samples") for x in mem]
+                _want_samples = (min(_samples) if all(
+                    type(v) is int for v in _samples) else None)
+                assert m.get("samples") == _want_samples, m
+    # Wave 146 batch C: an alias stating members is
+    # an alias onto a combo (its models copy the
+    # combo members, its figures copy the combo figures,
+    # and its rpm/observed figures state null like
+    # the combo); an alias naming a concrete entry
+    # as its member list, stating rpm beside a combo
+    # target, or stating figures contradicting that
+    # combo scored 9/9.
+    _combos = [x for x in data
+               if x.get("owned_by") == "combo"]
+    for m in data:
+        if m.get("owned_by") != "alias":
+            continue
+        _members = m.get("models")
+        if _members is None:
+            continue
+        _target = next(
+            (c for c in _combos
+             if c.get("models") == _members), None)
+        assert _target is not None, m
+        for _key in ("rpm_used", "rpm_limit",
+                     "rpm_reset_after_ms", "observed_limit"):
+            assert m.get(_key) is None, m
+        for _field in ("name", "effort_levels",
+                       "context_length", "max_output",
+                       "supports_tools", "supports_vision",
+                       "free", "price_micros",
+                       "unit_price_micros", "tier",
+                       "quality_score", "quality_source",
+                       "capabilities", "data_policy",
+                       "offer"):
+            if _field in m:
+                assert m[_field] == _target.get(_field), \
+                    (_field, m, _target)
     print("True")
 except Exception:
     print("False")
@@ -2939,6 +3141,12 @@ def dispatch():
     # after the finish all scored 9/9.
     if frame.get("type") is not None:
         error = True
+    # Wave 146 batch C: a frame service_tier outside
+    # the vocabulary the chat body judges scored 9/9.
+    if frame.get("service_tier") not in (
+            None, "auto", "default", "flex",
+            "priority", "scale"):
+        error = True
     # Wave 132 batch C: frames restating a different
     # id/model/created mid-stream, an invisible-only
     # id/model, a numeric system_fingerprint, usage
@@ -3049,6 +3257,14 @@ def dispatch():
             sides = [usage.get(k) for k in
                      ("prompt_tokens", "completion_tokens", "total_tokens")]
             if all(type(v) is int for v in sides) and sides[2] != sides[0] + sides[1]:
+                error = True
+            # Wave 146 batch C (chat twin): a total
+            # below the one stated side scored 9/9.
+            _stated_sides = [v for v in sides[:2]
+                             if type(v) is int]
+            if (type(sides[2]) is int
+                    and len(_stated_sides) == 1
+                    and sides[2] < _stated_sides[0]):
                 error = True
             for det_key, side, keys in (
                 ("prompt_tokens_details", sides[0],
@@ -3924,6 +4140,38 @@ def clean_row(r):
                     "cache_creation_input_tokens"):
             value = r.get(key)
             if type(value) is int and value > prompt:
+                return False
+        # Wave 146 batch C: cache reads plus
+        # creations past the prompt they subset
+        # (each alone fit; the canonical clamp
+        # bounds their sum) scored 9/9.
+        _cache_sum = sum(
+            r[key] for key in (
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens")
+            if type(r.get(key)) is int)
+        if _cache_sum > prompt:
+            return False
+    # Wave 146 batch C: two served attempts, a
+    # success verdict on a failed attempt, and a
+    # served attempt stating zero sends scored 9/9
+    # beside the judged last-attempt relations; one
+    # request serves once, through a real send.
+    route = r.get("route")
+    if isinstance(route, dict) and isinstance(
+            route.get("attempts"), list):
+        _attempts = [a for a in route["attempts"]
+                     if isinstance(a, dict)]
+        if sum(1 for a in _attempts
+               if a.get("outcome") == "served") > 1:
+            return False
+        for a in _attempts:
+            if a.get("verdict") == "success" and \
+                    a.get("outcome") not in (None, "served"):
+                return False
+            if a.get("outcome") == "served" and \
+                    type(a.get("sends")) is int and \
+                    a["sends"] < 1:
                 return False
     return True
 matching = [r for r in rows
