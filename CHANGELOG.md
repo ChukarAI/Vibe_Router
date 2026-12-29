@@ -6,6 +6,26 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 150 launch rehearsal, docs batch** (owner queue
+  item 5, final 1.0.0 rehearsal without bump/tag/publish):
+  every stranger-facing number re-checked against the
+  wave-149 measurements — 3071 tests listed (adjusted
+  3070 pass, 1 sandbox UDP-loopback environmental fail),
+  binary 19,630,328 bytes (19.63 MB / 18.72 MiB, x86_64
+  Linux), catalog at deploy 63 entries (tier 23, strong
+  7; latency 53, offer 54; feed-dependent, never a fixed
+  inventory), zero-key demo 12 beats in 6.8s, honest
+  proof 9/9. The release-notes draft's stale ~16.5 MB
+  figure is corrected to the measured size, the README
+  install note now matches the installers' refuse-by-name
+  behaviour for the old v0.1.0 (no installer assets) and
+  the draft-then-manual-publish flow, and one-time
+  credits are labelled not-recurring with grant claiming
+  stated as the operator's own action, not done by the
+  router. `docs/release-1.0.0.md` carries the ordered
+  launch checklist, the exact remaining owner gates, and
+  rollback/abort criteria. No version bump, no tag, no
+  publish; old v0.1.0 untouched.
 - **Wave 149 numbers** (owner queue item 4,
   stranger rehearsal): binary 19,630,328 bytes
   (19.63 MB / 18.72 MiB, sha256

@@ -94,6 +94,10 @@ auto_discover_local = false
 # (alias "free") from all resolvable candidates. Disabled by default.
 # Free upstreams can rate-limit, shrink, change terms, or disappear;
 # daily-free is best-effort failover, never a guarantee of free capacity.
+# One-time credit grants in the catalog are labelled as such, never
+# counted as recurring free, and excluded from daily-free; claiming
+# a grant is the operator's own action at the provider (the router
+# surfaces the claim URL, it does not claim grants for you).
 # Catalog models may also carry "effort_levels" (same ladder as the
 # per-model override below); unknown level strings are dropped fail-closed,
 # and a config declaration for the same model wins over the catalog value.

@@ -54,8 +54,9 @@ are declared free, so its `usage.cost_micros` reads `0`), and
 cleans up after itself — including its demo database. Success
 is the final line `== Demo complete: failover, cache honesty,
 streaming, Anthropic surface, round-robin, embeddings ==` and
-exit code 0 (about 7 seconds once the binary is built, in our
-rehearsal). If a demo port is already taken on your machine,
+exit code 0 (6.8 seconds once the binary is built, in our
+wave-149 rehearsal on 2026-12-29; your machine will differ).
+If a demo port is already taken on your machine,
 the script fails naming it; pick spare ports with
 `VIBE_DEMO_PORT` (router, default 20150),
 `VIBE_DEMO_PRIMARY_PORT` / `VIBE_DEMO_BACKUP_PORT` /
@@ -86,15 +87,17 @@ up the mock upstreams and the demo database.
 > publishes no installer assets in the layout the scripts below
 > expect, so until 1.0.0 is published the one-line install
 > scripts have **nothing to download** (they resolve v0.1.0 as
-> "latest", get a 404, and say so) — building from source
-> (Quick Start, below) or the Docker image (built from a clone)
+> "latest" and refuse it by name before downloading anything,
+> rather than fetching an archive that is not there) — building
+> from source (Quick Start, below) or the Docker image (built from a clone)
 > is the way in today. The release pipeline, installers, and
 > checksums are already in the repo and rehearsed locally
 > (single-target archive, checksum, and installer simulation);
 > the GitHub five-target `workflow_dispatch` dry run is still
 > on the release checklist and must be green before the tag.
-> Publishing is then a single tag push; this section flips to leading
-> with the one-liner once 1.0.0 exists.
+> The tag then builds a **draft** release a human reviews and
+> publishes manually; this section flips to leading with the
+> one-liner once 1.0.0 exists.
 
 **Docker (works today, needs a clone):**
 
@@ -512,7 +515,7 @@ environment and is never printed.
   - Both the legacy `providers` + `daily_free_chain` shape and Radar-native `generated_at` + `provider_models` + `keyless_endpoints` shape are accepted, including mixed documents.
   - Advertised models overlay existing providers **without touching configured endpoints or credentials**. Radar `provider_models` only augment an existing `openrouter`. The whole `daily-free` chain (legacy chain + OpenRouter models + keyless + auto-registered catalog models, deduplicated) is then ranked globally: stated tier first (strong → weak, unknown last), then stated quality score, then tool support (known tool-capable, then unknown, then known-incapable), then feed order. Free upstreams are unstable by nature: a stated free tier can rate-limit, shrink, change its terms, or disappear between syncs, and catalog counts / tier coverage are whatever the feed states at sync time, never a fixed inventory. `daily-free` is a best-effort failover chain over whatever currently resolves, not a guarantee of free capacity: when every member is cooling or exhausted it answers an honest `429`/`503` instead of inventing a success.
   - **Honest free-tiers view** (dashboard Free Tiers tab, `GET /api/free-tiers`, admin-guarded): per registered provider, the catalog-stated free-tier limits (`rpm`/`rpd`/`rpw`/`rpmo`/`tpm`/`tpd`/`tpw`/`tpmo`/`concurrency`, plus stated basis/reset/source) exactly as stated — a dimension no source stated is unknown / not stated, never unlimited or zero. Identical stated limit sets across a provider's models are shown once and never multiplied by model count (the catalog does not say whether quota is shared per account or per model). Monthly estimates derive only from stated daily limits (×30 days) and/or stated monthly limits (the smaller cap when both are stated); minute/weekly limits never scale to a month. Headline totals sum stated-only estimates from providers whose single stated set covers known-free models only, with the count of providers lacking a stated estimate beside them; duplicate registrations (identical endpoint + identical stated limits) count once.
-  - **One-time credit, labelled as such** (wave 94 batch E): catalog billing/access statements (`free_credits`, `credits_only`, a stated `grant_tokens_total`) ingest as a stated offer on the model, with the grant size only where the catalog states one (unstated stays unknown, never invented), the source note verbatim, and the claim URL. A finite grant is never daily or recurring free: it is excluded from `daily-free`, `auto_free_only`, budget exemption, and known-free advertising even beside `free: true`, `truly_free`, a zero stated price, or subscription billing, while normal direct/combo/auto routing with the operator credential still works. `GET /api/free-tiers` carries the offer per limit set and the grant in stated limits, excludes grants from quota counts, monthly estimates, and headline totals, and lists unregistered credits-only catalog providers separately in `catalog_offers` (name, stated grant or size not stated, note, claim URL; no route until the operator registers them). `/v1/models` and assignment roles carry additive `offer: {type, grant_tokens_total, note} | null`.
+  - **One-time credit, labelled as such** (wave 94 batch E): catalog billing/access statements (`free_credits`, `credits_only`, a stated `grant_tokens_total`) ingest as a stated offer on the model, with the grant size only where the catalog states one (unstated stays unknown, never invented), the source note verbatim, and the claim URL. A finite grant is never daily or recurring free: it is excluded from `daily-free`, `auto_free_only`, budget exemption, and known-free advertising even beside `free: true`, `truly_free`, a zero stated price, or subscription billing, while normal direct/combo/auto routing with the operator credential still works. `GET /api/free-tiers` carries the offer per limit set and the grant in stated limits, excludes grants from quota counts, monthly estimates, and headline totals, and lists unregistered credits-only catalog providers separately in `catalog_offers` (name, stated grant or size not stated, note, claim URL; no route until the operator registers them). Claiming a grant is the operator's own action at the provider: the router surfaces the claim URL, it does not claim grants for you, and an unclaimed or exhausted grant is not capacity. `/v1/models` and assignment roles carry additive `offer: {type, grant_tokens_total, note} | null`.
   - Public keyless endpoints become anonymous passthrough `radar-<kebab-name>` OpenAI providers; new catalog-only providers and keyless endpoints are SSRF-guarded. Candidates are deduplicated in feed order, and stale providers/overlays are removed on later syncs. A feed with no collections, or one generated before the last applied feed, is a sync error (fast retry), never a silent rollback; redirects from the feed host are not followed. The applied catalog persists as a snapshot in the local database and replays at startup before the first fetch (only while the feed URL still matches), so a restart does not start nearly empty while the mirror is down.
 - **Auto Models (`auto` + four ladders)**: five generated models over every declared model — `auto` (known-free first), `auto/coding`, `auto/fast`, `auto/cheap`, and `auto/tiered` (subscription → priced → unknown → known-free cost ladder) — each a bounded failover chain (cap 64) ordered by stated metadata and measured reliability, demoting never dropping. Detail under Budgets, Ordering & Stated Model Metadata below.
 - **Context-Window Eligibility & Overflow Retry**: a candidate whose *stated* `context_length` cannot hold the estimated request (serialized body bytes / 3, base64 media payloads by a flat allowance, plus the stated `max_tokens`/`max_completion_tokens` reserve) is demoted behind every candidate that can — demoted, never dropped; an unknown window is never demoted, and latency ordering and affinity promotion stay inside that context tier. If an upstream still answers 400/413 with wording that clearly names a context-window overflow, that is candidate-scoped, not terminal: the chain fails over preferring larger stated windows (largest first, unknown next, at-or-below the proven-too-small floor last resort), with no cooldown, bounded by the attempt cap and request deadline; with no larger or unknown window left the upstream's own 400 answers terminally, and genuine client errors stay terminal.
@@ -1551,7 +1554,11 @@ Commands:
 
 ## Testing & Quality
 
-Vibe Router maintains a test suite across all crates with zero warnings:
+Vibe Router maintains a test suite across all crates. As of the
+wave-149 rehearsal (2026-12-29) it lists 3071 tests (adjusted
+3070 pass; the one remaining failure is a sandbox UDP-loopback
+test that cannot run in that environment), with `clippy
+-D warnings` and `fmt --check` clean:
 
 ```bash
 cargo test --workspace --all-features

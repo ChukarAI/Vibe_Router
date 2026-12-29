@@ -95,7 +95,10 @@
 
 ## Release notes draft (user-facing, honest)
 
-Vibe Router 1.0.0 — one small binary (~16.5 MB, ~15 MiB RAM) that sits
+Vibe Router 1.0.0 — one small binary (19.63 MB / 18.72 MiB on
+x86_64 Linux as measured at the wave-149 rehearsal, 2026-12-29;
+size varies by platform/toolchain; ~15 MiB RAM typical, mean
+15.59 MiB over the live sampler frozen 2026-12-23) that sits
 between your AI tools and every model you can reach:
 
 - OpenAI + Anthropic + Responses client surfaces on one port, with
@@ -143,7 +146,13 @@ between your AI tools and every model you can reach:
   config.
 
 Known limits, stated plainly: free upstreams are flaky by nature
-(failover is the answer, not a promise), no OAuth subscription
+(failover is the answer, not a promise; a stated free tier can
+rate-limit, shrink, change terms, or disappear, and catalog
+counts are whatever the feed states at sync time, never a fixed
+inventory), one-time credit grants are labelled as such and are
+never recurring free (claiming a grant is the operator's own
+action at the provider — the router surfaces the claim URL, it
+does not claim grants for you), no OAuth subscription
 pooling, Anthropic `max_tokens: 0` pre-warm only toward
 Anthropic-format upstreams (other shapes refuse it locally),
 per-key spend caps not yet (fairness caps yes; named-client spend
@@ -189,7 +198,11 @@ caps are designed, not shipped).
    printed. Dry-exercised 9/9 PASS against the zero-key demo
    instance; the live run waits for owner keys.
 6. Intro brief + demo script numbers re-frozen (tests, waves, size,
-   sampler window, catalog counts) on rehearsal day.
+   sampler window, catalog counts) on rehearsal day. No intro
+   brief or demo script lives in this repo (the zero-key demo is
+   `examples/demo/`); any intro copy kept elsewhere must be
+   re-frozen from the wave-150 numbers table below, not from
+   older waves.
 7. Tag `v1.0.0` on the bump commit → workflow creates a **draft**
    release with these notes; review assets + combined
    `checksums.txt`, then publish the draft manually. Rollback
@@ -254,8 +267,8 @@ publish**. Results, with the exact commands:
   2026-12-20T19:27Z; RSS mean 14.24 MiB, median 13.80 MiB,
   range 7.6-22.5 MiB, rss_kb/1024 over assignment=200 rows).
   README/ARCHITECTURE/CHANGELOG and the intro brief/demo
-  script carry these; the release-notes draft above now says
-  ~16.5 MB. The CHANGELOG `## Unreleased` section is the
+  script carried these at the time; the release-notes draft
+  then said ~16.5 MB (superseded by the wave-150 table below). The CHANGELOG `## Unreleased` section is the
   1.0.0 section in waiting — not dated as released; the
   rename above stays a release-wave step.
 
@@ -282,12 +295,106 @@ install, tampered archive refused, staged-version guard
 refused); `install.ps1` and Docker remain suitable-
 machine checks (neither runtime exists in this VM).
 
-Still owner-gated, in order: (1) live proof with owner keys
-(`scripts/proof.sh` against the live instance + Codex
-smoke); (2) GitHub `workflow_dispatch` cross-target dry run
-(all 5 targets, download + verify one artifact per OS,
-`install.ps1` over local HTTP on Windows, Docker build from
-clone); (3) the bump commit (12 manifests 0.1.0 → 1.0.0,
-CHANGELOG rename + date, pre-1.0 wording flips listed
-above); (4) tag `v1.0.0`, review the draft release assets +
-combined `checksums.txt`, publish manually.
+## Wave 150 rehearsal record + launch-day checklist (2026-12-29)
+
+Final rehearsal (owner queue item 5) **without bump, tag, or
+publish**. Numbers re-frozen from the wave-149 measurements
+(binary size and Rust line count re-verified on disk this
+wave; no build was run):
+
+| Figure | Value | Source |
+|---|---|---|
+| Tests listed | 3071 (adjusted 3070 pass, 1 sandbox UDP-loopback environmental fail; one heartbeat timing flake green isolated) | wave-149 batch D full run |
+| Binary | 19,630,328 bytes (19.63 MB / 18.72 MiB), sha256 `192f0c87…22ad1`, x86_64 Linux stripped, glibc-dynamic | wave 149; size re-verified on disk wave 150 |
+| Rust | 334,995 lines (crates `.rs`) | wave 149; re-counted wave 150 |
+| Catalog at deploy | 63 entries, tier 23 (strong 7), latency 53, offer 54 | wave-149 deploy; feed-dependent snapshot, never a fixed inventory |
+| Zero-key demo | 12 beats, exit 0, 6.8s | wave-149 stranger rehearsal |
+| Honest proof | 9/9 against the demo instance | wave 149 |
+| RSS | ~15 MiB typical, mean 15.59 MiB, 6121 assignment-200 sampler rows, frozen 2026-12-23 | README freeze; not re-measured wave 150 |
+| Cold build | ~9 min on a small 1.5-CPU VM | earlier rehearsal; not re-timed wave 149/150, labelled as rehearsal figure in README |
+
+Stale figures fixed this wave: release-notes draft
+~16.5 MB → measured 19.63 MB; README installer wording
+(404 → refuse-by-name before download, matching wave-149
+batch B; "single tag push" → draft + manual publish);
+README demo timing ~7s → measured 6.8s dated; README
+Testing section now states the dated 3071/adjusted-3070
+figures instead of an undated zero-warnings claim.
+Historical wave-76 figures above stay as a dated record.
+ARCHITECTURE.md binary size synced by the coordinator
+(batch D) to the wave-149 measured 19,630,328 bytes and
+the doc test `first_touch_contracts_wave89` pin updated
+to the measured 19.63 MB figure.
+
+### Remaining owner gates (exact, all still open)
+
+1. **Bump/tag approval** — explicit owner go for the bump
+   commit and the `v1.0.0` tag push. Nothing in this file
+   authorises either.
+2. **Old v0.1.0 delete/mark decision** — the published
+   v0.1.0 release (single pre-installer-layout Windows zip,
+   no installer assets) still resolves as "latest" until
+   1.0.0 publishes or the owner deletes/marks it. Untouched
+   by every wave so far.
+3. **install.ps1 / Docker suitable-machine proof** —
+   neither runtime exists in the rehearsal VM; both are
+   static-checked only. Needs a Windows machine (install.ps1
+   over local HTTP) and a Docker host (build from clone,
+   non-root, healthcheck green) before the tag.
+4. **Grant claiming** — not done. Catalog one-time grants
+   are surfaced with claim URLs only; claiming is the
+   owner's/operator's own action at each provider.
+5. **nararouter recharge** — owner action; not done, and
+   no launch copy may assume that capacity.
+6. **Pooled-402 rotate decision** — rotate-on-bare/
+   ambiguous-pooled-402 is **not implemented**; option 1
+   (wave-147 recommendation) is the recommended choice,
+   awaiting the owner's decision. Launch copy must not
+   claim pooled-402 rotation either way until decided and,
+   if approved, implemented and tested.
+7. Live proof with owner keys (`scripts/proof.sh` against
+   the live instance + Codex smoke) and the GitHub
+   `workflow_dispatch` five-target dry run (download +
+   verify one artifact per OS) — dry-run checklist items
+   1–5 above.
+
+### Ordered launch steps (after gates 1–3, 7 are green)
+
+1. Bump commit: 12 manifests 0.1.0 → 1.0.0, `Cargo.lock`
+   refresh, CHANGELOG rename + date, pre-1.0 wording flips
+   (list above), numbers table re-frozen if anything moved.
+2. Full gates on the bump commit (fmt, clippy `-D warnings`,
+   tests, release build); `--version`, `/api/status`, and
+   dashboard badge all say 1.0.0.
+3. `workflow_dispatch` dry run on the bump commit (empty or
+   `1.0.0` version input), all 5 targets green, checksums
+   verified on a clean machine.
+4. Tag `v1.0.0` on the bump commit → workflow creates a
+   **draft** release. Review notes + five archives +
+   combined `checksums.txt`; publish the draft manually.
+5. Post-publish stranger check: one-line install from the
+   published release, `update --check` from a 0.1.0 build,
+   zero-key demo, dashboard portrait check.
+6. Only then flip README Install to lead with the one-liner
+   (already in the bump commit's wording flips if the flip
+   is staged there — verify it does not land before the
+   release is actually published).
+
+### Rollback / abort criteria
+
+- **Abort before tag** if: any dry-run target fails, a
+  checksum does not verify, install.ps1/Docker proof fails
+  on a suitable machine, live proof fails, or any owner
+  gate above is still open. No partial launch: the tag is
+  the point of no return for the version number.
+- **Abort at draft** if assets, notes, or checksums are
+  wrong: delete the draft, fix, re-tag only with a new
+  owner decision (never force-move `v1.0.0` silently; a
+  moved tag must be announced in the notes).
+- **After publish**, rollback is a new patch release, not
+  a rewrite: keep the previous binary in the deploy dir,
+  never force-push, never reuse or move the old `v0.1.0`
+  tag, and state the defect plainly in the patch notes.
+  If the published binary is broken for strangers, mark
+  the release as prerelease/withdrawn in its notes first,
+  then ship the fix.
