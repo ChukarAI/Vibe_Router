@@ -5096,7 +5096,7 @@ mod tests {
             "per-model quota exceeded",
             "shard overloaded",
             "planned maintenance",
-            "service unavailable",
+            "database unavailable",
             "jwt invalid",
             "privilege required",
             "model not loaded",

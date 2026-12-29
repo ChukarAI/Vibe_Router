@@ -27294,13 +27294,12 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "storage.full",
         "storagefull",
         // Wave 146 batch A: the
-        // service/database/redis/cache/dependency-unavailable,
+        // database/redis/cache/dependency-unavailable,
         // process-exited, segfault, no-route-to-host, server/service-died,
         // instance/container/pod/service-crashed, gpu-error, kernel-panic,
         // service-restarting, and model-is-offline transient forms beside
         // service is unavailable / worker crashed / model offline stated
         // no verdict, so a 400 envelope stopped terminal.
-        "service unavailable",
         "process exited",
         "process_exited",
         "process-exited",
@@ -55319,7 +55318,7 @@ mod in_stream_error_status_tests {
         // envelope), the call-rate/queue-limit pacing
         // forms, the shard/cache overloaded, traffic-
         // surge, and planned-maintenance overload
-        // forms, the service-unavailable/segfault/
+        // forms, the database-unavailable/segfault/
         // crashed transient forms, the jwt-invalid/
         // invalid-client/otp-expired auth forms, the
         // privilege-required/resource-denied
@@ -55374,7 +55373,7 @@ mod in_stream_error_status_tests {
             ("capacity is unavailable", 529),
             ("no nodes available", 529),
             ("overloaded please retry", 529),
-            ("service unavailable", 502),
+            ("redis unavailable", 502),
             ("segfault", 502),
             ("process exited", 502),
             ("database unavailable", 502),
