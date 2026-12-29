@@ -539,6 +539,19 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "until reset: ",
         "until retry: ",
         "until reopen: ",
+        // Wave 151 batch A: the wait-colon, down/
+        // offline/maintenance-for, and requeue/poll-
+        // again-in stated waits beside wait= /
+        // unavailable for / resubmit in stated no
+        // window, so the key reopened inside it.
+        "wait: ",
+        "down for ",
+        "offline for ",
+        "maintenance for ",
+        "requeue in ",
+        "requeue after ",
+        "poll again in ",
+        "poll again after ",
     ];
     const SOFTENERS: &[&str] = &[
         "another ",
@@ -564,6 +577,10 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         // least stated no window.
         "no less than ",
         "at minimum ",
+        // Wave 151 batch A: a parenthesised stated
+        // wait (`retry in (30 seconds)`) beside its
+        // bare twin stated no window.
+        "(",
     ];
     // Wave 101 batch A: millisecond spellings too
     // ("retry in 90000ms" stated no wait at all, where
@@ -1111,6 +1128,10 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         };
         let tail = tail.trim_start_matches([' ', '\t', '-', ':']);
         let suffix = [
+            // Wave 151 batch A: the number-first
+            // `30-second wait` beside `30 second
+            // cooldown` stated no window.
+            "wait",
             "cooldown",
             "cool down",
             "cool-down",
@@ -3747,6 +3768,15 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "conversationlimitexceeded",
         "doesn't fit in context",
         "won't fit in context",
+        // Wave 151 batch A: the context-length-is-exceeded
+        // overflow form beside context length exceeded stated
+        // no overflow verdict, so a 429 envelope cooled the
+        // model instead of failing over to a larger window.
+        "context length is exceeded",
+        "context_length_is_exceeded",
+        "context-length-is-exceeded",
+        "context.length.is.exceeded",
+        "contextlengthisexceeded",
     ];
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     PHRASES.iter().any(|phrase| bounded_phrase(&lower, phrase))
@@ -4361,6 +4391,15 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "suspension",
             "restriction",
             "freeze",
+            // Wave 151 batch A: a stated wait nested
+            // under a penalty-box/lock/block/suspend
+            // object paced nothing beside the penalty/
+            // lockout/suspension containers.
+            "penalty_box",
+            "penaltyBox",
+            "lock",
+            "block",
+            "suspend",
         ] {
             match value.get(field) {
                 Some(child @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
@@ -4451,6 +4490,16 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "retry-after",
             "x-retry-after",
             "retry-after-seconds",
+            // Wave 151 batch A: the capitalised header
+            // spelling and the after/in-seconds fields
+            // a retry/reset container states
+            // (`retry: {after_seconds: ...}`) paced
+            // nothing beside their lowercase twins.
+            "Retry-After",
+            "after_seconds",
+            "afterSeconds",
+            "in_seconds",
+            "inSeconds",
             // Wave 108 batch A: camelCase twins of the
             // seconds fields above.
             "waitSeconds",
@@ -4643,6 +4692,10 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "unlockAfter",
             "unlock_in",
             "unlockIn",
+            // Wave 151 batch A: see the after/in-
+            // seconds fields above.
+            "unlock_in_seconds",
+            "unlockInSeconds",
             // Wave 132 batch A: the reset-after
             // seconds fields (the Discord
             // x-ratelimit-reset-after spelling and
@@ -4743,6 +4796,10 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "limitedFor",
             "resume_after",
             "resumeAfter",
+            // Wave 151 batch A: see the after/in-
+            // seconds fields above.
+            "resume_after_seconds",
+            "resumeAfterSeconds",
             "restore_after",
             "restoreAfter",
             "replenish_after",
@@ -5403,6 +5460,30 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "unfreeze_until",
             "unfreezeUntil",
             "refillsAt",
+            // Wave 151 batch A: the ratelimit-reset,
+            // reset/available/unlock-timestamp,
+            // blocked/window-end, and reset/retry-epoch
+            // instants beside rate_limit_reset /
+            // retry_timestamp / cooldown_end paced
+            // nothing (the instant reader judges
+            // magnitude, so a small count states no
+            // wait).
+            "ratelimit_reset",
+            "ratelimitReset",
+            "reset_timestamp",
+            "resetTimestamp",
+            "available_timestamp",
+            "availableTimestamp",
+            "unlock_timestamp",
+            "unlockTimestamp",
+            "blocked_end",
+            "blockedEnd",
+            "window_end",
+            "windowEnd",
+            "reset_epoch",
+            "resetEpoch",
+            "retry_epoch",
+            "retryEpoch",
         ] {
             if let Some(value) = container.get(field) {
                 consider(instant_value(value, now_unix_secs));
@@ -5942,6 +6023,89 @@ fn numeric_code_value(value: &serde_json::Value) -> Option<u64> {
 /// pump health/key accounting, client-surface usage rows),
 /// so a typed error cannot classify one way pre-content
 /// and as a generic 502 after it (wave 76 audit).
+/// Typed container-status tokens (wave 151 batch A):
+/// an account/quota verdict stated only as a typed
+/// status field (`account_status: "suspended"`,
+/// `subscription_status: "cancelled"`,
+/// `quota_status: "exhausted"`) or nested under its
+/// container (`account: {status: "suspended"}`,
+/// `billing: {status: "suspended"}`) beside a generic
+/// message was dropped by both readers, so the 400
+/// envelope stopped terminal and the in-stream twin
+/// booked a generic 502 where the same verdict stated
+/// as `error.code: "account_suspended"` books the
+/// account fault and engages the sibling skip. The
+/// synthesised `container_state` token states exactly
+/// that code; the value stays bounded machine-token
+/// shaped, so prose in the field states nothing.
+fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
+    const CONTAINERS: &[&str] = &[
+        "account",
+        "workspace",
+        "organization",
+        "organisation",
+        "org",
+        "tenant",
+        "company",
+        "business",
+        "customer",
+        "subscriber",
+        "vendor",
+        "seller",
+        "merchant",
+        "subscription",
+        "plan",
+        "membership",
+        "profile",
+        "project",
+        "billing",
+        "quota",
+        "team",
+        "user",
+    ];
+    fn bounded_state(raw: &str) -> Option<String> {
+        let token = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        if token.is_empty()
+            || token.chars().count() > 32
+            || !token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        Some(token)
+    }
+    let mut tokens = Vec::new();
+    let Some(map) = value.as_object() else {
+        return tokens;
+    };
+    for (key, field_value) in map {
+        // `account_status` / `accountStatus` /
+        // `account_state` / `accountState` stated flat.
+        for suffix in ["_status", "Status", "_state", "State"] {
+            if let Some(container) = key.strip_suffix(suffix) {
+                if CONTAINERS.contains(&container) {
+                    if let Some(state) = field_value.as_str().and_then(bounded_state) {
+                        tokens.push(format!("{container}_{state}"));
+                    }
+                }
+                break;
+            }
+        }
+        // `account: {status: ...}` stated nested.
+        if CONTAINERS.contains(&key.as_str()) {
+            for field in ["status", "state"] {
+                if let Some(state) = field_value
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(bounded_state)
+                {
+                    tokens.push(format!("{key}_{state}"));
+                }
+            }
+        }
+    }
+    tokens
+}
+
 pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duration>) {
     // Every body-stated wait shape, clamped inside the
     // helper (an absurd 1e300 must not panic a conversion,
@@ -5968,6 +6132,8 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         if depth > 4 || vocabulary.len() > 32 {
             return;
         }
+        // Wave 151 batch A: see `typed_status_tokens`.
+        vocabulary.extend(typed_status_tokens(value));
         if let Some(text) = value.as_str() {
             messages.push(text.to_string());
             return;
@@ -8885,6 +9051,26 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "azure-key",
         "openai-key",
         "anthropic-key",
+        // Wave 151 batch A: the organization/resource/
+        // shared/bearer-key labels, the auth_key
+        // spelling, and the squashed camelCase secret
+        // labels beside their spaced/hyphenated twins
+        // leaked whole, in colon, is, equals, and
+        // quoted forms alike.
+        "organization-key",
+        "organization key",
+        "resource-key",
+        "resource key",
+        "shared-key",
+        "shared key",
+        "bearer-key",
+        "bearer key",
+        "auth_key",
+        "sharedsecret",
+        "signingsecret",
+        "webhooksecret",
+        "encryptionkey",
+        "serviceaccountkey",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -22529,6 +22715,89 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "used-all-your-quota",
     "used.all.your.quota",
     "usedallyourquota",
+    // Wave 151 batch A: the ran-out/gone/ceiling/zero-remaining
+    // quota forms beside quota ran out / allowance exhausted
+    // stated no quota verdict pre-stream (the in-stream bare-
+    // quota vocabulary booked some 429), so a 400 envelope
+    // stopped terminal and the daily-free chain died on a
+    // quota-dead member instead of failing over.
+    "zero quota remaining",
+    "zero_quota_remaining",
+    "zero-quota-remaining",
+    "zero.quota.remaining",
+    "zeroquotaremaining",
+    "quota at 100%",
+    "100% of quota used",
+    "limit ran out",
+    "limit_ran_out",
+    "limit-ran-out",
+    "limit.ran.out",
+    "limitranout",
+    "ran out of allowance",
+    "ran_out_of_allowance",
+    "ran-out-of-allowance",
+    "ran.out.of.allowance",
+    "ranoutofallowance",
+    "out of allowance",
+    "out_of_allowance",
+    "out-of-allowance",
+    "out.of.allowance",
+    "outofallowance",
+    "quota is gone",
+    "quota_is_gone",
+    "quota-is-gone",
+    "quota.is.gone",
+    "quotaisgone",
+    "limit is gone",
+    "limit_is_gone",
+    "limit-is-gone",
+    "limit.is.gone",
+    "limitisgone",
+    "allowance is gone",
+    "allowance_is_gone",
+    "allowance-is-gone",
+    "allowance.is.gone",
+    "allowanceisgone",
+    "daily limit finished",
+    "daily_limit_finished",
+    "daily-limit-finished",
+    "daily.limit.finished",
+    "dailylimitfinished",
+    "quota window exhausted",
+    "quota_window_exhausted",
+    "quota-window-exhausted",
+    "quota.window.exhausted",
+    "quotawindowexhausted",
+    "cap has been reached",
+    "cap_has_been_reached",
+    "cap-has-been-reached",
+    "cap.has.been.reached",
+    "caphasbeenreached",
+    "quota consumption exceeded",
+    "quota_consumption_exceeded",
+    "quota-consumption-exceeded",
+    "quota.consumption.exceeded",
+    "quotaconsumptionexceeded",
+    "above your quota",
+    "above_your_quota",
+    "above-your-quota",
+    "above.your.quota",
+    "aboveyourquota",
+    "overage limit reached",
+    "overage_limit_reached",
+    "overage-limit-reached",
+    "overage.limit.reached",
+    "overagelimitreached",
+    "quota ceiling reached",
+    "quota_ceiling_reached",
+    "quota-ceiling-reached",
+    "quota.ceiling.reached",
+    "quotaceilingreached",
+    "limit ceiling reached",
+    "limit_ceiling_reached",
+    "limit-ceiling-reached",
+    "limit.ceiling.reached",
+    "limitceilingreached",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -22641,6 +22910,197 @@ fn is_model_scoped_wording(lower: &str) -> bool {
         .any(|needle| needle_at_token_start(lower, needle))
 }
 
+/// Account-container state wording (wave 151 batch A):
+/// the copula/status forms of the account states the
+/// needle lists judge in their bare/is/has-been forms
+/// (`account is currently suspended`, `workspace
+/// remains blocked`, `subscription status: cancelled`,
+/// `account_status suspended`) stated no verdict, so a
+/// 400 envelope stopped terminal, the in-stream twin
+/// booked a generic 502, and siblings re-burned the
+/// account with no clear-account skip; the
+/// quarantined/denylisted/blocklisted/in-default/
+/// defaulted/dissolved states and the account-holder
+/// container stated none either, and the
+/// subscription/plan/membership blacklisted/deleted/
+/// shut-down forms booked the 402 without the
+/// clear-account sibling skip their account twins
+/// engage. Judged compositionally (container, then a
+/// copula/status bridge, then the state) instead of
+/// another container-by-state-by-copula needle cross
+/// product; a negated bridge (`account is not
+/// suspended`) states no verdict, and a stated
+/// per-model scope still wins over the account
+/// reading.
+pub fn is_account_state_wording(text: &str) -> bool {
+    const CONTAINERS: &[&str] = &[
+        "account holder",
+        "account",
+        "workspace",
+        "organization",
+        "organisation",
+        "org",
+        "tenant",
+        "company",
+        "business",
+        "customer",
+        "subscriber",
+        "vendor",
+        "seller",
+        "merchant",
+        "subscription",
+        "plan",
+        "membership",
+        "profile",
+        "project",
+        "billing",
+        "team",
+        "user",
+    ];
+    const STATES: &[&str] = &[
+        "suspended",
+        "disabled",
+        "terminated",
+        "closed",
+        "banned",
+        "barred",
+        "blocked",
+        "locked",
+        "frozen",
+        "deactivated",
+        "restricted",
+        "revoked",
+        "expired",
+        "cancelled",
+        "canceled",
+        "deleted",
+        "removed",
+        "paused",
+        "shut down",
+        "inactivated",
+        "delinquent",
+        "in arrears",
+        "overdue",
+        "blacklisted",
+        "under review",
+        "quarantined",
+        "denylisted",
+        "blocklisted",
+        "in default",
+        "defaulted",
+        "dissolved",
+    ];
+    const BRIDGES: &[&str] = &[
+        " ",
+        " is ",
+        " was ",
+        " has been ",
+        " is now ",
+        " has now been ",
+        " remains ",
+        " is currently ",
+        " currently ",
+        " became ",
+        " stands ",
+        " got ",
+        " status: ",
+        " status is ",
+        " state: ",
+        " is in a ",
+        " is in ",
+        "_status ",
+        "_status: ",
+        "_",
+    ];
+    let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
+    // No state word, no verdict: the gate keeps the
+    // compositional scan off the quota/pacing/auth
+    // texts that state none of these states.
+    if !STATES.iter().any(|state| lower.contains(state))
+        && !lower.contains("shut_down")
+        && !lower.contains("in_arrears")
+        && !lower.contains("under_review")
+        && !lower.contains("in_default")
+    {
+        return false;
+    }
+    if is_model_scoped_wording(&lower) {
+        return false;
+    }
+    const STATES_UNDERSCORED: &[&str] = &[
+        "suspended",
+        "disabled",
+        "terminated",
+        "closed",
+        "banned",
+        "barred",
+        "blocked",
+        "locked",
+        "frozen",
+        "deactivated",
+        "restricted",
+        "revoked",
+        "expired",
+        "cancelled",
+        "canceled",
+        "deleted",
+        "removed",
+        "paused",
+        "shut_down",
+        "inactivated",
+        "delinquent",
+        "in_arrears",
+        "overdue",
+        "blacklisted",
+        "under_review",
+        "quarantined",
+        "denylisted",
+        "blocklisted",
+        "in_default",
+        "defaulted",
+        "dissolved",
+    ];
+    let bytes = lower.as_bytes();
+    for container in CONTAINERS {
+        let mut from = 0;
+        // Bounded occurrences per container: the verdict
+        // bridge follows its container directly, and a
+        // body repeating a container word hundreds of
+        // times states it at an early occurrence.
+        for _ in 0..16 {
+            let Some(pos) = lower[from..].find(container) else {
+                break;
+            };
+            let start = from + pos;
+            from = start + 1;
+            if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let rest = &lower[start + container.len()..];
+            for bridge in BRIDGES {
+                let Some(after_bridge) = rest.strip_prefix(bridge) else {
+                    continue;
+                };
+                // The underscore bridge is the machine-code
+                // form (`subscription_cancelled`); its state
+                // states underscores for spaces.
+                let states = if *bridge == "_" {
+                    STATES_UNDERSCORED
+                } else {
+                    STATES
+                };
+                if states
+                    .iter()
+                    .any(|state| after_bridge.strip_prefix(state).is_some())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Account/billing-blocked wording (wave 92 batch A):
 /// the classifier scopes this evidence to the provider
 /// account, so the transport marks the tried pooled key
@@ -22654,9 +23114,10 @@ fn is_model_scoped_wording(lower: &str) -> bool {
 pub fn is_account_billing_wording(text: &str) -> bool {
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     !is_model_scoped_wording(&lower)
-        && ACCOUNT_BLOCKED_NEEDLES
+        && (ACCOUNT_BLOCKED_NEEDLES
             .iter()
             .any(|needle| needle_at_token_start(&lower, needle))
+            || is_account_state_wording(text))
 }
 
 /// Quota/free-allowance wording (wave 92 batch A): the
@@ -23567,6 +24028,24 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "model-allowance-exhausted",
         "model.allowance.exhausted",
         "modelallowanceexhausted",
+        // Wave 151 batch A: the back-off/too-fast pacing forms
+        // beside slow down stated no pacing verdict, so a 400
+        // envelope stopped terminal instead of booking 429.
+        "back off",
+        "back_off",
+        "back-off",
+        "back.off",
+        "backoff",
+        "please back off",
+        "please_back_off",
+        "please-back-off",
+        "please.back.off",
+        "pleasebackoff",
+        "too fast",
+        "too_fast",
+        "too-fast",
+        "too.fast",
+        "toofast",
     ];
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     // Wave 135 batch A: qualified
@@ -25077,6 +25556,25 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "load-balancer-saturated",
         "load.balancer.saturated",
         "loadbalancersaturated",
+        // Wave 151 batch A: the busy-try-again/reached-capacity/
+        // waiting-room-full overload forms beside at capacity /
+        // queue full stated no overload verdict, so a 400
+        // envelope stopped terminal instead of booking 529.
+        "busy try again",
+        "busy_try_again",
+        "busy-try-again",
+        "busy.try.again",
+        "busytryagain",
+        "reached capacity",
+        "reached_capacity",
+        "reached-capacity",
+        "reached.capacity",
+        "reachedcapacity",
+        "waiting room full",
+        "waiting_room_full",
+        "waiting-room-full",
+        "waiting.room.full",
+        "waitingroomfull",
     ];
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     // Wave 129 batch A: "model not available for
@@ -27386,6 +27884,37 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "model-is-offline",
         "model.is.offline",
         "modelisoffline",
+        // Wave 151 batch A: the eof/backend-disconnected/
+        // premature-end and invalid-json/html-response-from-
+        // upstream transient forms beside unexpected eof /
+        // upstream disconnected stated no transient verdict,
+        // so a 400 envelope stopped terminal instead of
+        // booking the 502 candidate fault.
+        "eof occurred",
+        "eof_occurred",
+        "eof-occurred",
+        "eof.occurred",
+        "eofoccurred",
+        "backend disconnected",
+        "backend_disconnected",
+        "backend-disconnected",
+        "backend.disconnected",
+        "backenddisconnected",
+        "premature end",
+        "premature_end",
+        "premature-end",
+        "premature.end",
+        "prematureend",
+        "invalid json from upstream",
+        "invalid_json_from_upstream",
+        "invalid-json-from-upstream",
+        "invalid.json.from.upstream",
+        "invalidjsonfromupstream",
+        "html response from upstream",
+        "html_response_from_upstream",
+        "html-response-from-upstream",
+        "html.response.from.upstream",
+        "htmlresponsefromupstream",
     ];
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     if TIMEOUT
@@ -30777,6 +31306,91 @@ pub fn is_auth_wording(text: &str) -> bool {
         "mutual-tls-failed",
         "mutual.tls.failed",
         "mutualtlsfailed",
+        // Wave 151 batch A: the no-such-key/mismatch/nonce/
+        // timestamp-skew and user/account-not-found auth forms
+        // beside unknown api key / client not found stated no
+        // auth verdict, so a 400 envelope stopped terminal and
+        // no key rotated or retired.
+        "no such api key",
+        "no_such_api_key",
+        "no-such-api-key",
+        "no.such.api.key",
+        "nosuchapikey",
+        "api key mismatch",
+        "api_key_mismatch",
+        "api-key-mismatch",
+        "api.key.mismatch",
+        "apikeymismatch",
+        "nonce expired",
+        "nonce_expired",
+        "nonce-expired",
+        "nonce.expired",
+        "nonceexpired",
+        "nonce reused",
+        "nonce_reused",
+        "nonce-reused",
+        "nonce.reused",
+        "noncereused",
+        "timestamp too old",
+        "timestamp_too_old",
+        "timestamp-too-old",
+        "timestamp.too.old",
+        "timestamptooold",
+        "timestamp skew",
+        "timestamp_skew",
+        "timestamp-skew",
+        "timestamp.skew",
+        "timestampskew",
+        "clock skew",
+        "clock_skew",
+        "clock-skew",
+        "clock.skew",
+        "clockskew",
+        "no such key",
+        "no_such_key",
+        "no-such-key",
+        "no.such.key",
+        "nosuchkey",
+        "token mismatch",
+        "token_mismatch",
+        "token-mismatch",
+        "token.mismatch",
+        "tokenmismatch",
+        "username not found",
+        "username_not_found",
+        "username-not-found",
+        "username.not.found",
+        "usernamenotfound",
+        "user not found",
+        "user_not_found",
+        "user-not-found",
+        "user.not.found",
+        "usernotfound",
+        "account not found",
+        "account_not_found",
+        "account-not-found",
+        "account.not.found",
+        "accountnotfound",
+        "no such account",
+        "no_such_account",
+        "no-such-account",
+        "no.such.account",
+        "nosuchaccount",
+        "unknown account",
+        "unknown_account",
+        "unknown-account",
+        "unknown.account",
+        "unknownaccount",
+        "unknown user",
+        "unknown_user",
+        "unknown-user",
+        "unknown.user",
+        "unknownuser",
+        "unrecognized user",
+        "unrecognized_user",
+        "unrecognized-user",
+        "unrecognized.user",
+        "unrecognizeduser",
     ];
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     // Wave 144 batch A: the `key ...` / `secret ...`
@@ -32023,6 +32637,51 @@ pub fn is_permission_wording(text: &str) -> bool {
         "terms-acceptance-required",
         "terms.acceptance.required",
         "termsacceptancerequired",
+        // Wave 151 batch A: the plan-enablement/tier/scope-
+        // missing/privileges-insufficient permission forms
+        // beside feature not enabled / missing scope stated no
+        // permission verdict, so a 400 envelope stopped
+        // terminal instead of booking 403.
+        "not enabled on your plan",
+        "not_enabled_on_your_plan",
+        "not-enabled-on-your-plan",
+        "not.enabled.on.your.plan",
+        "notenabledonyourplan",
+        "tier too low",
+        "tier_too_low",
+        "tier-too-low",
+        "tier.too.low",
+        "tiertoolow",
+        "model not included in plan",
+        "model_not_included_in_plan",
+        "model-not-included-in-plan",
+        "model.not.included.in.plan",
+        "modelnotincludedinplan",
+        "scope missing",
+        "scope_missing",
+        "scope-missing",
+        "scope.missing",
+        "scopemissing",
+        "oauth scope missing",
+        "oauth_scope_missing",
+        "oauth-scope-missing",
+        "oauth.scope.missing",
+        "oauthscopemissing",
+        "privileges insufficient",
+        "privileges_insufficient",
+        "privileges-insufficient",
+        "privileges.insufficient",
+        "privilegesinsufficient",
+        "not allowed for your account",
+        "not_allowed_for_your_account",
+        "not-allowed-for-your-account",
+        "not.allowed.for.your.account",
+        "notallowedforyouraccount",
+        "forbidden for your account",
+        "forbidden_for_your_account",
+        "forbidden-for-your-account",
+        "forbidden.for.your.account",
+        "forbiddenforyouraccount",
     ];
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     // Wave 143 batch A: the `ip ...` needles match at a
@@ -33176,6 +33835,46 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "no-endpoint-for-model",
         "no.endpoint.for.model",
         "noendpointformodel",
+        // Wave 151 batch A: the end-of-life/eol/is-down/
+        // missing/archived/suspended/blocked model forms
+        // beside model retired / model missing stated no dead-
+        // model verdict, so the candidate cooled nothing and
+        // re-burned an attempt every request.
+        "model end of life",
+        "model_end_of_life",
+        "model-end-of-life",
+        "model.end.of.life",
+        "modelendoflife",
+        "model eol",
+        "model_eol",
+        "model-eol",
+        "model.eol",
+        "modeleol",
+        "model is down",
+        "model_is_down",
+        "model-is-down",
+        "model.is.down",
+        "modelisdown",
+        "missing model",
+        "missing_model",
+        "missing-model",
+        "missing.model",
+        "missingmodel",
+        "model archived",
+        "model_archived",
+        "model-archived",
+        "model.archived",
+        "modelarchived",
+        "model suspended",
+        "model_suspended",
+        "model-suspended",
+        "model.suspended",
+        "modelsuspended",
+        "model blocked",
+        "model_blocked",
+        "model-blocked",
+        "model.blocked",
+        "modelblocked",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
         return true;
@@ -33944,7 +34643,11 @@ pub fn key_cooldown_floor(text: &str) -> Duration {
     // the key mark mirrors it rather than overcooling.
     let account = ACCOUNT_BLOCKED_NEEDLES
         .iter()
-        .any(|needle| needle_at_token_start(&lower, needle));
+        .any(|needle| needle_at_token_start(&lower, needle))
+        // Wave 151 batch A: the copula/status account
+        // states floor at the account scale as their
+        // bare twins do.
+        || is_account_state_wording(text);
     if account {
         Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS)
     } else {
@@ -40513,12 +41216,35 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "payment not received",
         "cost cap reached",
         "used all your quota",
+        // Wave 151 batch A: the allowance ran-out/gone forms
+        // engage the sibling skip as allowance exhausted does.
+        "ran out of allowance",
+        "ran_out_of_allowance",
+        "ran-out-of-allowance",
+        "ran.out.of.allowance",
+        "ranoutofallowance",
+        "out of allowance",
+        "out_of_allowance",
+        "out-of-allowance",
+        "out.of.allowance",
+        "outofallowance",
+        "allowance is gone",
+        "allowance_is_gone",
+        "allowance-is-gone",
+        "allowance.is.gone",
+        "allowanceisgone",
     ];
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     !is_model_scoped_wording(&lower)
-        && NEEDLES
+        && (NEEDLES
             .iter()
             .any(|needle| needle_at_token_start(&lower, needle))
+            // Wave 151 batch A: the copula/status
+            // account states engage the sibling skip
+            // as their bare twins do; without this the
+            // 402 booked and every sibling re-burned
+            // the stated-dead account.
+            || is_account_state_wording(text))
 }
 
 /// Quota/account wording on an auth status (wave 91
@@ -41045,6 +41771,12 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         Some(token.to_string())
     }
     fn push_tokens(tokens: &mut Vec<String>, value: &serde_json::Value, status: u16) {
+        // Wave 151 batch A: see `typed_status_tokens`.
+        for token in typed_status_tokens(value) {
+            if !tokens.iter().any(|t| t.eq_ignore_ascii_case(&token)) {
+                tokens.push(token);
+            }
+        }
         for field in [
             "code",
             "type",
@@ -55610,6 +56342,295 @@ mod in_stream_error_status_tests {
             "verification-key",
             "openai-key",
             "anthropic-key",
+        ] {
+            for input in [
+                format!("error {label}: {tail} end"),
+                format!("error {label} is {tail} end"),
+                format!("error {label}={tail} end"),
+                format!("error \"{label}\": \"{tail}\" end"),
+            ] {
+                let scrubbed = scrub_upstream_error_message(&input);
+                assert!(!scrubbed.contains(tail), "{input} -> {scrubbed}");
+            }
+            assert_eq!(
+                scrub_upstream_error_message(&format!("{label} is invalid")),
+                format!("{label} is invalid")
+            );
+        }
+    }
+
+    #[test]
+    fn account_is_currently_suspended_and_friends_wave151() {
+        // Wave 151 batch A: the copula/status forms of
+        // the account container states (account is
+        // currently suspended, workspace remains
+        // blocked, subscription status: cancelled),
+        // the quarantined/denylisted/blocklisted/
+        // in-default/defaulted/dissolved states, and
+        // the account-holder container stated no
+        // verdict, so a 400 envelope stopped terminal,
+        // the in-stream twin booked a generic 502, and
+        // siblings re-burned the account with no
+        // clear-account skip; the subscription/plan/
+        // membership blacklisted/deleted/shut-down
+        // forms booked the 402 without the skip. The
+        // ran-out/gone/ceiling quota forms, back-off
+        // pacing, no-such-key/nonce/skew auth,
+        // plan-enablement/scope-missing permission,
+        // busy-try-again overload, eof/disconnected
+        // transient, end-of-life/missing/archived
+        // dead-model, and context-length-is-exceeded
+        // overflow forms stated no verdict either, and
+        // a typed account_status/subscription_status/
+        // quota_status field (or its nested container
+        // twin) beside a generic message was dropped
+        // by both readers. Each shape proven failing
+        // pre-fix by differential probe (~2,100 forms:
+        // terminal 400 / generic 502 / clear=false /
+        // no wait / leaked value); insufficient
+        // credit(s) stays ambiguous and the settled
+        // generic prose stays unjudged.
+        for (message, want) in [
+            ("account is currently suspended", 402),
+            ("account is now suspended", 402),
+            ("account has now been suspended", 402),
+            ("workspace remains blocked", 402),
+            ("subscription status: cancelled", 402),
+            ("account_status suspended", 402),
+            ("account holder suspended", 402),
+            ("organization under review", 402),
+            ("merchant blacklisted", 402),
+            ("account quarantined", 402),
+            ("tenant denylisted", 402),
+            ("company blocklisted", 402),
+            ("account in default", 402),
+            ("billing account defaulted", 402),
+            ("company dissolved", 402),
+            ("subscription blacklisted", 402),
+            ("plan blacklisted", 402),
+            ("membership deleted", 402),
+            ("membership shut down", 402),
+            ("zero quota remaining", 429),
+            ("quota at 100%", 429),
+            ("limit ran out", 429),
+            ("ran out of allowance", 429),
+            ("out of allowance", 429),
+            ("allowance is gone", 429),
+            ("cap has been reached", 429),
+            ("quota ceiling reached", 429),
+            ("back off", 429),
+            ("too fast", 429),
+            ("no such api key", 401),
+            ("api key mismatch", 401),
+            ("nonce expired", 401),
+            ("clock skew", 401),
+            ("user not found", 401),
+            ("account not found", 401),
+            ("not enabled on your plan", 403),
+            ("tier too low", 403),
+            ("scope missing", 403),
+            ("privileges insufficient", 403),
+            ("busy try again", 529),
+            ("reached capacity", 529),
+            ("waiting room full", 529),
+            ("eof occurred", 502),
+            ("backend disconnected", 502),
+            ("invalid json from upstream", 502),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                want,
+                "{message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+        }
+        for message in [
+            "account is currently suspended",
+            "workspace remains blocked",
+            "subscription status: cancelled",
+            "account holder suspended",
+            "subscription blacklisted",
+            "membership deleted",
+            "ran out of allowance",
+            "out of allowance",
+            "allowance is gone",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        assert!(!super::is_clear_account_wording("insufficient credits"));
+        assert!(!super::is_clear_account_wording("insufficient credit"));
+        for message in [
+            "model end of life",
+            "model eol",
+            "model is down",
+            "missing model",
+            "model archived",
+            "model suspended",
+            "model blocked",
+        ] {
+            assert!(super::is_dead_model_only_wording(message), "dead {message}");
+            assert_eq!(
+                super::pre_stream_effective_status(429, message),
+                400,
+                "{message}"
+            );
+        }
+        assert!(super::is_context_overflow_only_wording(
+            "context length is exceeded"
+        ));
+        assert_eq!(
+            super::pre_stream_effective_status(429, "context length is exceeded"),
+            400
+        );
+        // Typed container-status fields state the same
+        // verdict as the `account_suspended` code.
+        for (body, want) in [
+            (
+                json!({"error": {"message": "request failed", "account_status": "suspended"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "account": {"status": "suspended"}}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "billing": {"status": "suspended"}}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "subscription_status": "cancelled"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "quota_status": "exhausted"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "quota": {"status": "exhausted"}}}),
+                429,
+            ),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, want, "{body}");
+            if want == 402 {
+                assert!(super::is_clear_account_wording(&detail), "{detail}");
+            }
+        }
+        for wait in [
+            "30-second wait",
+            "wait: 30 seconds",
+            "down for 30 seconds",
+            "offline for 30 seconds",
+            "maintenance for 30 seconds",
+            "retry in (30 seconds)",
+            "requeue in 30 seconds",
+            "poll again in 30 seconds",
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(wait),
+                Some(std::time::Duration::from_secs(30)),
+                "{wait}"
+            );
+        }
+        assert_eq!(super::parse_stated_wait("expires in 30 seconds"), None);
+        assert_eq!(super::parse_stated_wait("30 seconds of video"), None);
+        const NOW: u64 = 1_800_000_000;
+        for field in ["Retry-After", "unlock_in_seconds", "resume_after_seconds"] {
+            let body = json!({"error": {"message": "rate limit exceeded", field: 3600}});
+            assert_eq!(
+                super::body_stated_wait_at(&body, NOW),
+                Some(std::time::Duration::from_secs(3600)),
+                "{field}"
+            );
+        }
+        for field in [
+            "ratelimit_reset",
+            "reset_timestamp",
+            "available_timestamp",
+            "unlock_timestamp",
+            "blocked_end",
+            "window_end",
+            "reset_epoch",
+            "retry_epoch",
+        ] {
+            let body = json!({"error": {"message": "rate limit exceeded", field: NOW + 3600}});
+            assert_eq!(
+                super::body_stated_wait_at(&body, NOW),
+                Some(std::time::Duration::from_secs(3600)),
+                "{field}"
+            );
+        }
+        for body in [
+            json!({"error": {"message": "rate limit", "retry": {"after_seconds": 3600}}}),
+            json!({"error": {"message": "rate limit", "reset": {"in_seconds": 3600}}}),
+            json!({"error": {"message": "rate limit", "penalty_box": {"after": 3600}}}),
+            json!({"error": {"message": "rate limit", "lock": {"after": 3600}}}),
+            json!({"error": {"message": "rate limit", "block": {"after": 3600}}}),
+            json!({"error": {"message": "rate limit", "suspend": {"after": 3600}}}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait_at(&body, NOW),
+                Some(std::time::Duration::from_secs(3600)),
+                "{body}"
+            );
+        }
+        // Negative controls stay client/unjudged: the
+        // negated and substring forms, the settled
+        // generic prose, and the deferred ambiguous
+        // forms.
+        for message in [
+            "account is not suspended",
+            "account status: not suspended",
+            "steam suspended",
+            "businessman suspended",
+            "upstream error",
+            "server error",
+            "service unavailable",
+            "model deprecated",
+            "request too large",
+            "policy violation",
+            "seat suspended",
+            "instance terminated",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                400,
+                "neg {message}"
+            );
+            assert!(!super::is_clear_account_wording(message), "neg {message}");
+        }
+    }
+
+    #[test]
+    fn scrub_organization_key_label_wave151() {
+        // Wave 151 batch A: the organization/resource/
+        // shared/bearer-key labels, the auth_key
+        // spelling, and the squashed camelCase secret
+        // labels beside their spaced/hyphenated twins
+        // leaked whole, in colon, is, equals, and
+        // quoted forms alike.
+        let tail = "q8mNvK2xR7tYwZ4p";
+        for label in [
+            "organization-key",
+            "resource-key",
+            "shared-key",
+            "bearer-key",
+            "auth_key",
+            "sharedSecret",
+            "signingSecret",
+            "webhookSecret",
+            "encryptionKey",
+            "serviceAccountKey",
         ] {
             for input in [
                 format!("error {label}: {tail} end"),

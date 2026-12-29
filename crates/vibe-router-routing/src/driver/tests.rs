@@ -612,6 +612,15 @@ impl ErrorClassifier for TestClassifier {
                         || lower.contains("billing_error")
                         || lower.contains("payment required")
                         || lower.contains("billing disabled")
+                        // Wave 151 batch A: clear-account
+                        // wording (the copula/status
+                        // account states, allowance
+                        // ran-out) scopes to the provider
+                        // as the config classifier books
+                        // it; the mirror judged only the
+                        // enumerated needles above, so the
+                        // sibling skip never engaged here.
+                        || vibe_router_core::is_clear_account_wording(&lower)
                         || (matches!(status, 404 | 410)
                             && lower.contains(&format!(
                                 "upstream returned a non-json error response (http {status})"
@@ -1218,6 +1227,126 @@ async fn quota_dead_chain_terminal_no_paid_leak_wave148() {
         vec![Script::Json(
             429,
             err_body("quota_exceeded: your free allowance has been reached, retry in 9 hours"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_metadata(metadata)
+            .with_pool_less_providers(vec!["a".to_string()]),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    )
+    .with_budget_gate(Arc::new(FixedBudget(true)));
+    let start = std::time::Instant::now();
+    let err = r.route(chain_body()).await.expect_err("terminal error");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "fast terminal, no stated-wait sleep: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "only the quota-dead head contacted; sibling and paid never"
+    );
+    assert_eq!(err.status(), 429, "{}", err.message());
+    let retry_after = err.retry_after_secs().expect("bounded retry-after");
+    assert!(
+        (1..=86_400).contains(&retry_after),
+        "retry-after bounded: {retry_after}"
+    );
+}
+
+#[tokio::test]
+async fn clear_account_copula_sibling_skipped_wave151() {
+    // Wave 151 batch A: a clear-account verdict stated
+    // in copula form (`account is currently
+    // suspended` on a 400 envelope, `subscription
+    // status: cancelled` on a 403) stated no verdict,
+    // so the chain stopped terminal or the sibling
+    // re-burned the stated-dead account. It engages
+    // the sibling skip as its bare twin does: the
+    // sibling is never contacted and the distinct
+    // provider serves within cap 2.
+    for (status, message) in [
+        (400, "account is currently suspended"),
+        (403, "subscription status: cancelled"),
+        (400, "request failed (code: account_suspended)"),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "x".to_string(),
+            vec![Script::Json(status, err_body(message))],
+        );
+        scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+        scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+        let registry =
+            Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            upstream.clone(),
+            Policy {
+                max_attempts: 2,
+                ..quick_policy()
+            },
+        );
+        let (routed, explain) = explained(&r, chain_body()).await;
+        let routed = routed.expect("distinct provider serves");
+        assert_eq!(routed.candidate.model, "b/z", "{status} {message}");
+        assert_eq!(
+            upstream.calls.load(Ordering::SeqCst),
+            2,
+            "{status} {message}: sibling not contacted"
+        );
+        assert!(
+            outcomes(&explain).contains(&"blocked_cooldown"),
+            "{status} {message}: sibling explained blocked_cooldown: {:?}",
+            outcomes(&explain)
+        );
+    }
+}
+
+#[tokio::test]
+async fn quota_dead_allowance_ran_out_chain_wave151() {
+    // Wave 151 batch A: the daily-free head states it
+    // ran out of allowance with an hours-long wait on
+    // a 400 envelope; the form stated no verdict, so
+    // the chain stopped terminal on the head instead
+    // of booking the quota-dead verdict, skipping the
+    // sibling sharing the dead allowance, and ending
+    // fast with a bounded Retry-After while the paid
+    // member stays uncontacted over budget.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(true)));
+    metadata.insert("a/y".to_string(), (None, None, Some(true)));
+    metadata.insert("b/z".to_string(), (None, None, Some(false)));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("ran out of allowance, retry in 9 hours"),
         )],
     );
     scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);

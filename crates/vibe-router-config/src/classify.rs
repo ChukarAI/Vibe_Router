@@ -52,12 +52,12 @@
 use std::time::Duration;
 
 use vibe_router_core::{
-    floor_fallback_cooldown, is_auth_wording, is_content_filter_only_wording,
-    is_context_overflow_only_wording, is_context_overflow_wording, is_dead_model_only_wording,
-    is_invalid_model_wording, is_non_json_gateway_detail, is_overloaded_wording,
-    is_permission_wording, is_rate_limit_wording, needle_at_token_start, parse_stated_wait,
-    transient_upstream_status, with_normalized_code_segments, CooldownScope, ErrorClassifier,
-    Fallback, Outcome, RetryHint,
+    floor_fallback_cooldown, is_account_state_wording, is_auth_wording,
+    is_content_filter_only_wording, is_context_overflow_only_wording, is_context_overflow_wording,
+    is_dead_model_only_wording, is_invalid_model_wording, is_non_json_gateway_detail,
+    is_overloaded_wording, is_permission_wording, is_rate_limit_wording, needle_at_token_start,
+    parse_stated_wait, transient_upstream_status, with_normalized_code_segments, CooldownScope,
+    ErrorClassifier, Fallback, Outcome, RetryHint,
 };
 
 use crate::schema::{
@@ -220,9 +220,13 @@ impl ConfigClassifier {
         // to the transient window at model scope and siblings
         // re-burned the cap.
         if (matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500)
-            && ACCOUNT_BLOCKED_NEEDLES
+            && (ACCOUNT_BLOCKED_NEEDLES
                 .iter()
                 .any(|needle| needle_at_token_start(lower, needle))
+                // Wave 151 batch A: the copula/status
+                // account states book the same verdict
+                // as their bare needle twins.
+                || is_account_state_wording(lower))
         {
             return self.account_blocked_verdict(status, lower);
         }
@@ -259,6 +263,8 @@ impl ConfigClassifier {
         ) && (ACCOUNT_BLOCKED_NEEDLES
             .iter()
             .any(|needle| needle_at_token_start(lower, needle))
+            // Wave 151 batch A: see the account arm above.
+            || is_account_state_wording(lower)
             || is_billing_wording(lower))
         {
             return self.account_blocked_verdict(status, lower);
@@ -379,6 +385,8 @@ impl ConfigClassifier {
             && (ACCOUNT_BLOCKED_NEEDLES
                 .iter()
                 .any(|needle| needle_at_token_start(lower, needle))
+                // Wave 151 batch A: see the account arm above.
+                || is_account_state_wording(lower)
                 || is_billing_wording(lower))
         {
             return self.account_blocked_verdict(status, lower);
@@ -559,6 +567,12 @@ impl ConfigClassifier {
 /// explicitly even where one subsumes another.
 fn is_provider_scope_wording(lower: &str) -> bool {
     const NEEDLES: &[&str] = &[
+        // Wave 151 batch A: the allowance ran-out/gone
+        // forms scope to the provider as allowance
+        // exhausted does, as core clear-account judges.
+        "ran out of allowance",
+        "out of allowance",
+        "allowance is gone",
         "free allowance",
         "free token allowance",
         "free allowance reached",
@@ -1070,6 +1084,10 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         .iter()
         .chain(NEEDLES.iter())
         .any(|needle| needle_at_token_start(lower, needle))
+        // Wave 151 batch A: the copula/status account
+        // states scope to the provider as their bare
+        // twins do, so the sibling skip engages.
+        || is_account_state_wording(lower)
 }
 
 /// Wording that scopes a quota/allowance fault to one model
@@ -1360,6 +1378,20 @@ impl ErrorClassifier for ConfigClassifier {
                     }
                 }
             }
+        }
+        // Wave 151 batch A: a copula/status account
+        // state (`account is currently suspended` on a
+        // 401/403/429/5xx envelope) matches no default
+        // text needle, so the default status rule
+        // booked generic auth/pacing and siblings
+        // re-burned the stated-dead account, where its
+        // bare needle twin books the account verdict
+        // through the text table. Any text rule that
+        // does match (operator or default quota) keeps
+        // its verdict above; only the unmatched
+        // account state pre-empts the status table.
+        if text_plausible && is_account_state_wording(&judged) {
+            return self.account_blocked_verdict(status, &judged);
         }
         for rule in &self.rules {
             if let ErrorRuleMatch::Status(s) = &rule.match_ {
@@ -5140,5 +5172,102 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn account_is_currently_suspended_and_friends_wave151() {
+        // Wave 151 batch A: the copula/status account
+        // states matched no default text needle, so a
+        // 400 envelope stopped terminal and a 401/403/
+        // 429/5xx envelope booked generic auth/pacing
+        // at model scope, where their bare needle twins
+        // book the provider-scope account verdict and
+        // engage the sibling skip. The allowance
+        // ran-out/gone forms scope to the provider as
+        // allowance exhausted does.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "account is currently suspended",
+                "workspace remains blocked",
+                "subscription status: cancelled",
+                "account holder suspended",
+                "subscription blacklisted",
+                "membership deleted",
+                "account quarantined",
+                "request failed (code: account_suspended)",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "ran out of allowance",
+            "out of allowance",
+            "allowance is gone",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "zero quota remaining",
+            "back off",
+            "no such api key",
+            "scope missing",
+            "busy try again",
+            "eof occurred",
+            "model end of life",
+            "context length is exceeded",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "account is not suspended",
+            "steam suspended",
+            "businessman suspended",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        // An operator text rule still wins over the
+        // account-state verdict.
+        let operator = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Text("currently suspended".into()),
+            fallback: true,
+            backoff: false,
+            cooldown_ms: Some(5_000),
+            failover_without_cooldown: false,
+        }]);
+        let outcome = operator.classify(403, "account is currently suspended", 0);
+        assert_eq!(
+            fb(&outcome).cooldown,
+            Some(Duration::from_secs(5)),
+            "{outcome:?}"
+        );
     }
 }
