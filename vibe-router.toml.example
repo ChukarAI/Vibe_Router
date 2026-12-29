@@ -87,6 +87,8 @@ auto_discover_local = false
 # Models overlay existing providers without changing configured credentials;
 # public keyless endpoints register as radar-* providers. Builds "daily-free"
 # (alias "free") from all resolvable candidates. Disabled by default.
+# Free upstreams can rate-limit, shrink, change terms, or disappear;
+# daily-free is best-effort failover, never a guarantee of free capacity.
 # Catalog models may also carry "effort_levels" (same ladder as the
 # per-model override below); unknown level strings are dropped fail-closed,
 # and a config declaration for the same model wins over the catalog value.

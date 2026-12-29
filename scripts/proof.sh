@@ -2235,7 +2235,7 @@ else
   # no catalog entry states (and a catalog with no
   # entry for the model being proved) scored 9/9.
   ASSIGN_MODELS="$(printf '%s' "$BODY" | json_get "'\\n'.join(sorted({v.get('model') for v in d.get('roles',{}).values() if isinstance(v,dict) and isinstance(v.get('model'),str)})) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else ''")"
-  ASSIGN_ROLES="$(printf '%s' "$BODY" | json_get "json.dumps({k: {f: v[f] for f in ('model', 'name', 'tier', 'quality_score', 'offer') if f in v} for k, v in d.get('roles', {}).items() if isinstance(v, dict)}) if isinstance(d, dict) and isinstance(d.get('roles'), dict) else '{}'")"
+  ASSIGN_ROLES="$(printf '%s' "$BODY" | json_get "json.dumps({k: {f: v[f] for f in ('model', 'name', 'tier', 'quality_score', 'offer', 'status', 'readiness') if f in v} for k, v in d.get('roles', {}).items() if isinstance(v, dict)}) if isinstance(d, dict) and isinstance(d.get('roles'), dict) else '{}'")"
   ASSIGN_REFRESHED="$(printf '%s' "$BODY" | json_get "calendar.timegm((int(d['refreshed_at'][:4]),int(d['refreshed_at'][5:7]),int(d['refreshed_at'][8:10]),int(d['refreshed_at'][11:13]),int(d['refreshed_at'][14:16]),int(d['refreshed_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('refreshed_at'),str) and len(d.get('refreshed_at'))==20 and (d['refreshed_at'][:4]+d['refreshed_at'][5:7]+d['refreshed_at'][8:10]+d['refreshed_at'][11:13]+d['refreshed_at'][14:16]+d['refreshed_at'][17:19]).isdigit() else ''")"
   [ "$READY" = True ] && [ "$ASSIGN_KEYS" = True ] && headers_ok application/json plain "$(printf '%s' "$BODY" | wc -c)" && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
@@ -2433,6 +2433,40 @@ try:
             assert role["name"] in (
                 entry.get("name"), resolved.get("name")), \
                 (role, entry, resolved)
+        # Wave 148 batch C (upstream-instability
+        # labelling): the assignment readiness basis and
+        # the catalog live figures never met, so a
+        # ready role claiming never_observed /
+        # evidence_unavailable beside a measured
+        # trailing-24h success block on the same model
+        # (or a combo member), and a ready role whose
+        # every member stated an exhausted rpm window
+        # (the all-free-cooling shape), scored 9/9. A
+        # measured success grounds observed success; an
+        # rpm-exhausted member is rate-limited, never
+        # the ready member. Absent figures stay
+        # tolerated for older stubs.
+        _members = entry.get("models")
+        if isinstance(_members, list) and _members:
+            _pool = [catalog_by_id[x] for x in _members
+                     if x in catalog_by_id]
+        else:
+            _pool = [entry]
+        _basis = (role.get("readiness") or {}).get("basis") \
+            if isinstance(role.get("readiness"), dict) else None
+        if _basis in ("never_observed",
+                      "evidence_unavailable"):
+            assert not any(
+                type(x.get("success_samples")) is int
+                and x["success_samples"] > 0
+                for x in _pool + [entry]), (role, entry)
+        if role.get("status") == "ready" and _pool:
+            assert not all(
+                type(x.get("rpm_used")) is int
+                and type(x.get("rpm_limit")) is int
+                and x["rpm_limit"] > 0
+                and x["rpm_used"] >= x["rpm_limit"]
+                for x in _pool), (role, entry)
     assert len({m.get("created") for m in data
                 if m.get("created") is not None}) <= 1
     assert all(m.get("created") is None
@@ -2661,6 +2695,46 @@ try:
                 assert "tools" in m["capabilities"], m
             if m.get("supports_vision") is True:
                 assert "vision" in m["capabilities"], m
+        # Wave 148 batch C (upstream-instability
+        # labelling): free true beside an unknown offer
+        # (unrecognized vocabulary reads unknown, never
+        # known-free) and free null beside a one-time
+        # grant (a finite grant reads known-paid),
+        # throughput samples above the ttft samples
+        # they are a subset of (or stated beside no
+        # ttft), an exhausted rpm window stating no
+        # reset, a concrete entry stating a null
+        # rpm_used (concrete entries always state the
+        # number), and an observed limit whose stated
+        # horizon already expired (expired limits are
+        # not advertised) each scored 9/9.
+        if offer.get("type") == "unknown":
+            assert m.get("free") is not True, m
+        if offer.get("type") == "one_time_credit" \
+                and "free" in m:
+            assert m.get("free") is False, m
+        if type(m.get("throughput_samples")) is int:
+            assert type(m.get("ttft_samples")) is int \
+                and m["throughput_samples"] \
+                <= m["ttft_samples"], m
+        if type(m.get("rpm_used")) is int \
+                and type(m.get("rpm_limit")) is int \
+                and m["rpm_limit"] > 0 \
+                and m["rpm_used"] >= m["rpm_limit"] \
+                and "rpm_reset_after_ms" in m:
+            assert m.get("rpm_reset_after_ms") is not None, m
+        if owned not in ("combo", "alias") \
+                and "rpm_used" in m:
+            assert type(m.get("rpm_used")) is int, m
+        if isinstance(observed, dict):
+            _at = observed.get("observed_at_ms")
+            _horizons = [observed.get(k) for k in (
+                "reset_after_ms", "reset_tokens_after_ms",
+                "retry_after_ms")
+                if type(observed.get(k)) is int]
+            if type(_at) is int and _horizons:
+                assert _at + max(_horizons) \
+                    > (time.time() - 300) * 1000, m
         if (m.get("ttft_p50_ms") is not None
                 or m.get("throughput_p50_tps_milli")
                 is not None):

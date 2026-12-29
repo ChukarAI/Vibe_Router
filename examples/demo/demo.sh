@@ -868,7 +868,7 @@ HDRS="$(mktemp)"
 
 beat "4. Models: the demo combo is addressable next to both providers"
 curl -fsS -m 30 -D "$HDRS" "$BASE/v1/models" | python3 -c '
-import json, sys
+import json, sys, time
 def strict_object(pairs):
     obj = {}
     for key, value in pairs:
@@ -1244,6 +1244,43 @@ for m in resp["data"]:
             assert "tools" in m["capabilities"], resp
         if m.get("supports_vision") is True:
             assert "vision" in m["capabilities"], resp
+    # Wave 148 batch C (proof.sh twin):
+    # upstream-instability labelling - free true
+    # beside an unknown offer, free null beside a
+    # one-time grant, throughput samples above the
+    # ttft samples they are a subset of (or beside
+    # no ttft), an exhausted rpm window with no
+    # reset, a concrete null rpm_used, and an
+    # expired observed limit completed the demo.
+    _offer = m.get("offer") or {}
+    if _offer.get("type") == "unknown":
+        assert m.get("free") is not True, resp
+    if _offer.get("type") == "one_time_credit" \
+            and "free" in m:
+        assert m.get("free") is False, resp
+    if type(m.get("throughput_samples")) is int:
+        assert type(m.get("ttft_samples")) is int \
+            and m["throughput_samples"] \
+            <= m["ttft_samples"], resp
+    if type(m.get("rpm_used")) is int \
+            and type(m.get("rpm_limit")) is int \
+            and m["rpm_limit"] > 0 \
+            and m["rpm_used"] >= m["rpm_limit"] \
+            and "rpm_reset_after_ms" in m:
+        assert m.get("rpm_reset_after_ms") is not None, resp
+    if owned not in ("combo", "alias") \
+            and "rpm_used" in m:
+        assert type(m.get("rpm_used")) is int, resp
+    _observed = m.get("observed_limit")
+    if isinstance(_observed, dict):
+        _at = _observed.get("observed_at_ms")
+        _horizons = [_observed.get(k) for k in (
+            "reset_after_ms", "reset_tokens_after_ms",
+            "retry_after_ms")
+            if type(_observed.get(k)) is int]
+        if type(_at) is int and _horizons:
+            assert _at + max(_horizons) \
+                > (time.time() - 300) * 1000, resp
     price = m.get("price_micros")
     offer = m.get("offer") or {}
     if isinstance(price, dict):

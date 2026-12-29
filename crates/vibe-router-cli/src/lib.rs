@@ -20303,6 +20303,176 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
     }
 
     #[test]
+    fn first_touch_wave148_proof_upstream_instability() {
+        // Wave 148 batch C (owner queue item 3): wave 147
+        // closed the block/attempt relations and left the
+        // upstream-instability labelling unjudged, so the
+        // next layer scored a full 9/9 against a hostile
+        // stub stating a ready role whose basis claimed
+        // never-observed / evidence-unavailable beside a
+        // measured trailing-24h success block on the same
+        // model (or a combo member), a ready role (and a
+        // ready daily-free) whose every member stated an
+        // exhausted rpm window, free true beside an
+        // unknown offer and free null beside a one-time
+        // grant, throughput samples above the ttft
+        // samples they are a subset of (or stated beside
+        // no ttft at all), an exhausted rpm window with
+        // no reset, a concrete entry stating a null
+        // rpm_used, and an observed limit whose stated
+        // horizon expired long ago. demo.sh carries the
+        // catalog twins. Absent fields stay tolerated.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave148");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion='{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}'
+responses='{"id":"resp_1","object":"response","created_at":1700000000,"model":"m","status":"completed","incomplete_details":null,"output":[{"id":"msg_0","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[],"logprobs":[]}]}],"output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}'
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health='{"status":"ok"}'
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream='data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+'
+case "$PROOF_STUB_MODE" in
+  role_never_observed_measured_success)
+    role='{"model":"m","status":"ready","readiness":{"basis":"never_observed"}}'
+    assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":10,"success_rate":0.5,"samples":10,"success_samples":5}]}' ;;
+  role_evidence_unavailable_measured_success)
+    role='{"model":"m","status":"ready","readiness":{"basis":"evidence_unavailable"}}'
+    assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":10,"success_rate":0.5,"samples":10,"success_samples":5}]}' ;;
+  combo_member_measured_never_observed)
+    role='{"model":"combo1","status":"ready","readiness":{"basis":"never_observed"}}'
+    assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+    models='{"object":"list","data":[{"id":"a/m1","object":"model","owned_by":"a","tier":"strong","latency_p50_ms":10,"success_rate":0.5,"samples":10,"success_samples":5},{"id":"combo1","object":"model","owned_by":"combo","models":["a/m1"],"tier":"strong","latency_p50_ms":10},{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}' ;;
+  role_ready_rpm_exhausted)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"rpm_used":10,"rpm_limit":10,"rpm_reset_after_ms":30000}]}' ;;
+  daily_free_all_members_rpm_exhausted_ready)
+    role='{"model":"daily-free","status":"ready","readiness":{"basis":"observed_success"}}'
+    assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+    models='{"object":"list","data":[{"id":"a/m1","object":"model","owned_by":"a","tier":"strong","latency_p50_ms":1,"free":true,"offer":{"type":"free_tier","grant_tokens_total":null,"note":null},"rpm_used":10,"rpm_limit":10,"rpm_reset_after_ms":30000},{"id":"b/m2","object":"model","owned_by":"b","tier":"strong","latency_p50_ms":1,"free":true,"offer":{"type":"free_tier","grant_tokens_total":null,"note":null},"rpm_used":5,"rpm_limit":5,"rpm_reset_after_ms":30000},{"id":"daily-free","object":"model","owned_by":"combo","models":["a/m1","b/m2"],"tier":"strong","latency_p50_ms":1,"free":true,"offer":{"type":"free_tier","grant_tokens_total":null,"note":null}},{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}' ;;
+  free_true_unknown_offer)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"free":true,"offer":{"type":"unknown","grant_tokens_total":null,"note":null}}]}' ;;
+  free_null_one_time_offer)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"free":null,"offer":{"type":"one_time_credit","grant_tokens_total":100,"note":null}}]}' ;;
+  throughput_samples_above_ttft)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":100,"success_rate":1,"samples":10,"success_samples":10,"ttft_p50_ms":10,"ttft_samples":2,"throughput_p50_tps_milli":1000,"throughput_samples":5}]}' ;;
+  throughput_stated_ttft_null)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":100,"success_rate":1,"samples":10,"success_samples":10,"ttft_p50_ms":null,"ttft_samples":null,"throughput_p50_tps_milli":1000,"throughput_samples":2}]}' ;;
+  rpm_exhausted_no_reset)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"rpm_used":10,"rpm_limit":10,"rpm_reset_after_ms":null}]}' ;;
+  concrete_rpm_used_null)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"rpm_used":null}]}' ;;
+  observed_limit_expired)
+    models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1,"observed_limit":{"limit_requests":10,"remaining_requests":0,"reset_after_ms":1000,"observed_at_ms":1700000000000}}]}' ;;
+esac
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+if [ -n "$hdrs" ]; then
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+fi
+case "$url" in
+  */health/*) out=$health;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else printf '%s\n200' "$out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for (mode, needle) in [
+            ("role_never_observed_measured_success", "FAIL catalog"),
+            ("role_evidence_unavailable_measured_success", "FAIL catalog"),
+            ("combo_member_measured_never_observed", "FAIL catalog"),
+            ("role_ready_rpm_exhausted", "FAIL catalog"),
+            ("daily_free_all_members_rpm_exhausted_ready", "FAIL catalog"),
+            ("free_true_unknown_offer", "FAIL catalog"),
+            ("free_null_one_time_offer", "FAIL catalog"),
+            ("throughput_samples_above_ttft", "FAIL catalog"),
+            ("throughput_stated_ttft_null", "FAIL catalog"),
+            ("rpm_exhausted_no_reset", "FAIL catalog"),
+            ("concrete_rpm_used_null", "FAIL catalog"),
+            ("observed_limit_expired", "FAIL catalog"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(needle),
+                "{mode} must fail with {needle:?}: {text}"
+            );
+        }
+        // demo.sh twins (static: the demo beats run
+        // against the real binary in the gate).
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        for needle in [
+            "upstream-instability labelling",
+            "ttft samples they are a subset of",
+            "expired observed limit completed",
+        ] {
+            assert!(demo.contains(needle), "demo judges {needle}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn loopback_host_trailing_dot_wave85() {
         // Wave 85 batch B: `localhost.` (FQDN root dot) was
         // treated as remote by the admin CLI, refusing the
