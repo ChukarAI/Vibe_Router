@@ -1,7 +1,12 @@
 # Vibe Router — Example Configuration
 # This is the ONE canonical example; it is parsed by a test so it cannot
-# drift from the schema. Copy it to `vibe-router.toml` and adjust for
-# your providers. Secrets use env: references resolved at request time;
+# drift from the schema. Copy it to `vibe-router.toml`
+# (`cp vibe-router.toml.example vibe-router.toml`, then
+# `chmod 600 vibe-router.toml` on Unix so a literal key added
+# later is not group-readable) and adjust for your providers.
+# Check either file before serving:
+#   vibe-router config validate -c vibe-router.toml.example
+#   vibe-router config validate            # reads ./vibe-router.toml Secrets use env: references resolved at request time;
 # never commit literal keys. For private deployment details use
 # vibe-router.local.toml (that file is git-ignored) and load it
 # explicitly: `vibe-router serve -c vibe-router.local.toml` — it is

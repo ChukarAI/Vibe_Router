@@ -49,9 +49,19 @@ beats with assertions (combo failover to the backup, why a repeated
 combo request is still a cache MISS while a direct repeat HITs, a
 complete stream, `POST /v1/messages`, a round-robin combo alternating
 the backup and peer per success, and a stated-capability
-`POST /v1/embeddings` through the same combo with its priced
-`usage.cost_micros`), and cleans up after itself —
-including its demo database.
+`POST /v1/embeddings` through the same combo; the mock models
+are declared free, so its `usage.cost_micros` reads `0`), and
+cleans up after itself — including its demo database. Success
+is the final line `== Demo complete: failover, cache honesty,
+streaming, Anthropic surface, round-robin, embeddings ==` and
+exit code 0 (about 7 seconds once the binary is built, in our
+rehearsal). If a demo port is already taken on your machine,
+the script fails naming it; pick spare ports with
+`VIBE_DEMO_PORT` (router, default 20150),
+`VIBE_DEMO_PRIMARY_PORT` / `VIBE_DEMO_BACKUP_PORT` /
+`VIBE_DEMO_PEER_PORT` (mocks, default 20151/20152/20153), e.g.
+`VIBE_DEMO_PORT=20250 examples/demo/demo.sh`, and use that port
+for the dashboard below instead of 20150.
 
 To keep the demo running afterwards and look at the dashboard, run
 exactly:
@@ -97,7 +107,16 @@ docker run -d --name vibe-router -p 127.0.0.1:20128:20128 \
 ```
 
 The container starts the server itself — open the dashboard at
-<http://127.0.0.1:20128/> (no `vibe-router serve` step). With no
+<http://127.0.0.1:20128/> (no `vibe-router serve` step). This
+needs a working Docker install (`docker --version`); the first
+build downloads the base image and compiles the router, so it
+takes minutes, not seconds. Day to day: `docker logs -f
+vibe-router` follows the server log, `docker stop vibe-router`
+stops it, `docker start vibe-router` restarts it with the same
+volume, and `docker rm vibe-router` removes the container (the
+`vibe-router-data` volume, with its config and database,
+survives until you also run `docker volume rm
+vibe-router-data`). With no
 config mounted, the entrypoint creates `/data/vibe-router.toml`
 in the volume on first start (zero providers, and the dashboard
 shows the onboarding paths); it never overwrites an existing or
@@ -217,12 +236,12 @@ id = "groq"
 display_name = "Groq Cloud"
 base_url = "https://api.groq.com/openai/v1/chat/completions"
 auth = { scheme = "Bearer", secret = "env:GROQ_API_KEY" }
-models = [{ id = "llama-3.3-70b-versatile" }]
+models = [{ id = "openai/gpt-oss-120b" }]
 
 [[combos]]
 name = "smart-fallback"
 description = "Groq, with room for a backup below"
-models = ["groq/llama-3.3-70b-versatile"]
+models = ["groq/openai/gpt-oss-120b"]
 ```
 
 > **Open-auth warning:** as written, this config has **no auth at
@@ -289,13 +308,51 @@ auth = { scheme = { Custom = { header_name = "x-goog-api-key" } }, secret = "env
 models = [{ id = "gemini-3.6-flash", context = 1000000 }]
 ```
 
-Export the key the config references, then validate (skip the export
-if your config has no Groq provider):
+The key comes from Google AI Studio
+(<https://aistudio.google.com/apikey>), exported as
+`GEMINI_API_KEY` in the shell that runs `serve`, exactly like
+the Groq export below; confirm the model id is still current
+in AI Studio, as Gemini model ids retire on a schedule.
+
+Get a Groq key from the Groq console
+(<https://console.groq.com/keys>; creating one needs a Groq
+account). The model above is Groq's recommended replacement
+for the retired `llama-3.3-70b-versatile` (shut down for free
+and developer tiers on 16 August 2026); provider model lists
+move, so confirm the id is one your account can call, and if
+Groq has renamed or retired it, substitute a current model id
+from the console in both the provider's `models` list and the
+combo. Then export the key the config references and validate
+(skip the export if your config has no Groq provider). The export lives only in that shell session:
+run `serve` from the same shell, or re-export in the new one,
+or the provider secret will not resolve there. On Unix, also
+restrict the config file once written (`chmod 600
+vibe-router.toml`); without that, validate and serve warn that
+the file is group-readable/writable — the warnings are not a
+failure, but a config that later gains a literal key should
+not be group-readable.
 
 ```bash
 export GROQ_API_KEY="<your-groq-api-key>"
 ./target/release/vibe-router config validate
 ```
+
+For the one-provider config above, success (exit code 0) reads:
+
+```
+✓ Configuration is valid (vibe-router.toml)
+  Providers configured: 1
+    - groq             (1 declared model)
+  Combos configured:    1
+    - smart-fallback   [groq/openai/gpt-oss-120b]
+  Env secrets resolved: 1/1
+```
+
+(plus an `Error rules:` count and the resolved `Storage
+SQLite:` path). `Env secrets resolved: 0/1` with a warning
+naming `GROQ_API_KEY` means the export did not reach this
+shell; validate still exits 0, but requests to Groq will fail
+until it does.
 
 > **Note:** `config validate` resolves every `env:`/`file:` secret in
 > the file and mirrors `serve`: an unresolvable server/admin secret
@@ -310,6 +367,9 @@ export GROQ_API_KEY="<your-groq-api-key>"
 > `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and `OPENROUTER_API_KEY` are
 > exported (or those providers are deleted); use `--strict` in CI to
 > require them. Export only the keys for providers you actually keep.
+> Validate the example itself with `./target/release/vibe-router
+> config validate -c vibe-router.toml.example` (without `-c` the
+> command reads `./vibe-router.toml`, not the example).
 
 ### 3. Run the Server
 
@@ -339,7 +399,16 @@ variant; the one-provider config prints `Providers: 1`):
 └───────────────────────────────────────────────────┘
 ```
 
-Open `http://localhost:20128` in your browser to access the dashboard.
+The banner ends with `Press Ctrl+C to stop.` — the server runs
+in the foreground of that terminal until you do. If startup
+instead exits with `error: Server failed to bind to
+127.0.0.1:20128: ... Address already in use`, something else
+already serves that port (often an earlier Router): stop it,
+change `server.port` in the config, or override for one run
+with `./target/release/vibe-router serve --port 20129` (and use
+20129 in every URL below).
+
+Open `http://127.0.0.1:20128/` in your browser to access the dashboard.
 To try a request from the dashboard itself, open the **Combos** tab:
 the **Interactive Model / Combo Tester** (the API playground) lives
 at the bottom of that page, next to the combo editor — type a model,
@@ -349,15 +418,24 @@ combo to fill the tester in. There is no separate Playground tab.
 Smoke-test the combo from another terminal:
 
 ```bash
-curl -i http://127.0.0.1:20128/v1/chat/completions \
+curl -i --max-time 60 http://127.0.0.1:20128/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"smart-fallback","messages":[{"role":"user","content":"Say OK"}]}'
 ```
 
-Check the `x-vibe-router-provider:` response header: it names the
+Success is `HTTP/1.1 200 OK` and a JSON body whose
+`choices[0].message.content` is the model's reply (an `OK`, if
+it followed the instruction). Check the
+`x-vibe-router-provider:` response header: it names the
 provider that actually served the request (`groq`, or `ollama` if
 the combo failed over), alongside `x-vibe-router-cache:` and
-`x-vibe-router-cost-micros:`.
+`x-vibe-router-cost-micros:`. The `--max-time` bounds the wait:
+a first request against a dead network path or an unresolvable
+key can otherwise retry long enough to look hung. If it errors
+or times out, check in order that `GROQ_API_KEY` was exported
+in the shell running `serve` (not just the one that ran
+validate), that the key is valid, and that your Groq account
+can call the configured model id.
 
 For a whole-path check instead of one curl, `scripts/proof.sh`
 runs a bounded proof pass against a running router (health,
@@ -502,6 +580,12 @@ vibe-router/
 
 ## Integration Guides
 
+The commands below use the source-build path
+`./target/release/vibe-router` from the repository root. If you
+installed the binary (one-line installer, or copied it onto
+your `PATH`), run plain `vibe-router ...` instead, from the
+directory holding your `vibe-router.toml` (or pass `-c <path>`).
+
 ### Claude Code
 
 Run Vibe Router, then let the `env` tool print the exact shell
@@ -579,11 +663,16 @@ as Codex does. Live proof (2026-12-21): Codex returned the exact expected `OK` t
 
 ### OpenAI SDK
 
+Needs the OpenAI Python package (`pip install openai`) and the
+Router already serving. `api_key="none"` works only in open
+mode (no `server.api_keys` configured, the quickstart shape);
+if you set client keys, pass one of them instead.
+
 ```python
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://localhost:20128/v1",
+    base_url="http://127.0.0.1:20128/v1",
     api_key="none"
 )
 
@@ -604,18 +693,27 @@ for chunk in response:
 
 ### Model Context Protocol (MCP)
 
-To connect Vibe Router as an MCP tool server for Claude Desktop, Cursor, or Hermes:
+To connect Vibe Router as an MCP tool server for Claude Desktop, Cursor, or Hermes,
+add this to that client's MCP server config (where that file
+lives is the client's own convention). Both paths must be
+absolute — MCP clients do not run from your repository root —
+so substitute your real locations; for a source build in
+`~/Vibe_Router` they are:
 
 ```json
 {
   "mcpServers": {
     "vibe-router": {
-      "command": "/path/to/vibe-router",
-      "args": ["mcp", "--config", "/path/to/vibe-router.toml"]
+      "command": "/home/you/Vibe_Router/target/release/vibe-router",
+      "args": ["mcp", "--config", "/home/you/Vibe_Router/vibe-router.toml"]
     }
   }
 }
 ```
+
+No separate `serve` process is needed for MCP: the client
+spawns `vibe-router mcp` itself and speaks stdio JSON-RPC to
+it.
 
 ---
 
@@ -673,11 +771,13 @@ keep_latest = true         # newest results (after last assistant) stay whole
 curl http://localhost:20128/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -H 'x-vibe-rtk: on' \
-  -d '{"model":"smart-fallback","messages":[...]}'
+  -d '{"model":"smart-fallback","messages":[{"role":"user","content":"Summarise the tool output above."}]}'
 ```
 
-Only canonical `tool`/`function` text compresses — user, system,
-and assistant text, tool calls, and tool definitions are never
+(That curl shows the header shape; compression itself applies
+to the oversized tool results in real agent traffic, not to
+that user message.) Only canonical `tool`/`function` text
+compresses — user, system, and assistant text, tool calls, and tool definitions are never
 touched. Duplicate-line runs collapse first (exact count in the
 marker); if that is not enough, the middle is omitted behind
 `[vibe-router rtk: omitted N bytes (M lines) from tool output;
@@ -1422,25 +1522,29 @@ remote_catalog_interval_secs = 900   # 15 minutes; clamped to a 30s floor
 
 ## CLI Commands
 
+`vibe-router --help` (this list), `vibe-router <command>
+--help` for a command's own options and subcommands, and
+`vibe-router --version` are the authoritative spellings:
+
 ```
 Commands:
   serve      Start the OpenAI/Anthropic/Responses proxy server and dashboard (default)
-  config     Validate configuration (e.g., config validate)
-  providers  Inspect upstream providers and manage key pools
-  models     List addressable models (live server first via --endpoint/config;
-             labelled config-only fallback without runtime/catalog/alias entries)
-  combos     List combos with origin/auto/shadowed (live first, same fallback)
-  rates      Inspect/set/unset persisted pricing rates (list, set, unset)
+  config     Validate configuration
+  providers  Inspect upstream providers
+  models     List addressable models: live from the running server when reachable, otherwise a labelled config-only view (runtime, catalog, and alias entries are live-only)
+  combos     List combos with origin/auto/shadowed provenance: live from the running server when reachable, otherwise a labelled config-only view (file + auto combos)
+  rates      Inspect and edit persisted pricing rates (admin API of the running server; frontier estimates are flagged)
   status     Display usage and storage status
-  costs      Display USD cost breakdown and latency metrics (p50/p95/p99)
-  alias      Manage virtual model aliases (set, list)
-  proxy      Manage tagged proxies (add, list, remove)
-  relay      Cloudflare Worker reverse-proxy relay utilities (worker-script)
+  costs      Display USD cost breakdown and latency metrics
+  alias      Manage virtual model aliases
+  proxy      Manage tagged proxies
+  relay      Cloudflare Worker Reverse-Proxy Relay utilities
   env        Print a client connection snippet (claude-code, codex, cursor, cline, opencode, openai)
   tui        Live terminal status dashboard (alias: top)
   mcp        Model Context Protocol (MCP) stdio JSON-RPC 2.0 server
-  cache      Inspect and purge in-memory prompt cache (stats, purge; both accept --config)
-  update     Check whether a newer release is available (never installs; --check)
+  cache      Inspect and manage the in-memory prompt cache
+  update     Check whether a newer release is available (never installs)
+  help       Print this message or the help of the given subcommand(s)
 ```
 
 ---

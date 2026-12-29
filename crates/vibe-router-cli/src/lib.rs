@@ -21761,6 +21761,76 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
     }
 
     #[test]
+    fn first_touch_wave149_stranger_rehearsal_readme() {
+        // Wave 149 batch A (owner queue item 4): a timed
+        // stranger rehearsal from the README alone found
+        // the quickstart's Groq model retired for free and
+        // developer tiers (shut down 2026-08-16, Groq
+        // changelog) with no key source, no expected
+        // validate/serve/demo output, no port-busy or
+        // demo-port remedy, no same-shell export warning,
+        // an unquoted-shape RTK curl carrying invalid JSON
+        // (`"messages":[...]`), MCP `/path/to` placeholders
+        // with no absolute-path rule, an OpenAI SDK snippet
+        // with no package or open-mode key caveat, a Docker
+        // path with no stop/logs lifecycle, and a CLI list
+        // drifted from `--help`. Every forced guess is a
+        // bug: pin the answers so they cannot silently
+        // leave the README again.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        let example = std::fs::read_to_string(root.join("vibe-router.toml.example")).unwrap();
+        for needle in [
+            "console.groq.com/keys",
+            "openai/gpt-oss-120b",
+            "shut down for free",
+            "aistudio.google.com/apikey",
+            "Env secrets resolved: 1/1",
+            "chmod 600",
+            "config validate -c vibe-router.toml.example",
+            "Press Ctrl+C to stop",
+            "Address already in use",
+            "serve --port 20129",
+            "--max-time 60",
+            "choices[0].message.content",
+            "VIBE_DEMO_PORT",
+            "Demo complete: failover",
+            "docker stop vibe-router",
+            "docker volume rm",
+            "pip install openai",
+            "absolute",
+            "Inspect and manage the in-memory prompt cache",
+            "Inspect and edit persisted pricing rates",
+        ] {
+            assert!(
+                readme.contains(needle),
+                "README lost wave149 answer: {needle}"
+            );
+        }
+        assert!(
+            !readme.contains("\"messages\":[...]"),
+            "README RTK curl must stay valid JSON a stranger can paste"
+        );
+        assert!(
+            !readme.contains("/path/to/vibe-router"),
+            "README MCP snippet must not carry placeholder paths"
+        );
+        assert!(
+            !readme.contains("models = [{ id = \"llama-3.3-70b-versatile\" }]"),
+            "quickstart must not resurrect the retired Groq model"
+        );
+        for needle in [
+            "cp vibe-router.toml.example vibe-router.toml",
+            "config validate -c vibe-router.toml.example",
+        ] {
+            assert!(
+                example.contains(needle),
+                "example lost wave149 answer: {needle}"
+            );
+        }
+    }
+
+    #[test]
     fn config_validate_rejects_invalid_webhook_env_name_wave88() {
         // Wave 88 batch A: `webhook_secret = "env:A=B"`
         // validated exit-0 (warning only), then serve
