@@ -804,7 +804,7 @@ req() {
 # family it invents, and a stated status line is the
 # 200 it served.
 headers_ok() { # $1 = expected media type, $2 = surface, $3 = body bytes
-  PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
+  PROOF_TIMEOUT_VALUE="$TIMEOUT" PROOF_ANCHOR_VALUE="${PROCESS_STARTED:-${HEALTH_STARTED:-${CATALOG_CREATED:-}}}" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
 import calendar, os, re, sys, time, unicodedata
 try:
     raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -1484,7 +1484,13 @@ if healed is not None and (cache == "HIT"
 # batch C): an IMF-fixdate years stale or ahead
 # is a cached or wrong server's answer, and the
 # weekday must be the date's own. A week of slack
-# covers a skewed serving clock.
+# covers a skewed serving clock. Wave 154 batch
+# C: beside a stated process start (either health
+# probe, or the catalog created stating the same
+# instant) the serving clock is anchored like
+# every other stated timestamp waves 152-153
+# ceilinged, yet a Date six days ahead beside
+# that start scored 9/9 inside the week bound.
 date_value = stated("date")
 if date_value is not None:
     try:
@@ -1493,7 +1499,10 @@ if date_value is not None:
     except ValueError:
         sys.exit(1)
     epoch = calendar.timegm(parsed)
-    if abs(epoch - time.time()) > 604800:
+    _anchor = os.environ.get("PROOF_ANCHOR_VALUE") or ""
+    _bound = 300 if _anchor.replace(".", "", 1).isdigit() \
+        else 604800
+    if abs(epoch - time.time()) > _bound:
         sys.exit(1)
     if date_value[:3] != ("Mon", "Tue", "Wed", "Thu",
                           "Fri", "Sat", "Sun")[
@@ -2134,7 +2143,7 @@ BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
 # name scored 9/9 - one server states one identity.
 # Capture the live identity; the ready probe must
 # agree on every identity field both state.
-HEALTH_IDENTITY="$(printf '%s' "$BODY" | json_get "json.dumps({k: d[k] for k in ('version','name','service','build','commit','started_at','started_at_unix') if isinstance(d,dict) and d.get(k) is not None}) if isinstance(d,dict) else '{}'")"
+HEALTH_IDENTITY="$(printf '%s' "$BODY" | json_get "json.dumps({k: d[k] for k in ('version','name','service','build','commit','started_at','started_at_unix','uptime','uptime_secs') if isinstance(d,dict) and d.get(k) is not None}) if isinstance(d,dict) else '{}'")"
 # Wave 145 batch C: the health start instant and
 # the catalog created figure are the one process
 # start stated twice; capture it for the catalog
@@ -2153,8 +2162,8 @@ HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('statu
 # The health body is server-derived like the values
 # wave 117 sanitised; printing it raw let a newline
 # inject fake PASS lines (wave 118 batch C).
-HEALTH_SAME="$(printf '%s' "$BODY" | HEALTH_IDENTITY_VALUE="${HEALTH_IDENTITY:-}" python3 -c '
-import json, os, sys
+HEALTH_SAME="$(printf '%s' "$BODY" | HEALTH_IDENTITY_VALUE="${HEALTH_IDENTITY:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
+import calendar, json, os, sys
 def strict_object(pairs):
     obj = {}
     for key, value in pairs:
@@ -2168,9 +2177,62 @@ except Exception:
     print("False"); sys.exit(0)
 if not isinstance(live, dict) or not isinstance(ready, dict):
     print("False"); sys.exit(0)
+# Wave 154 batch C: the identity meet compared
+# same-spelling fields only, so live stating
+# started_at_unix=now beside ready stating
+# started_at six days earlier (the same instant
+# in the other spelling), and an uptime jumping
+# six days between the two probes seconds apart,
+# each scored 9/9. The start instant meets
+# across spellings and the uptime figures cohere
+# across probes (elapsed between them is at most
+# the ready request bound, plus slack).
+def _start(body):
+    value = body.get("started_at_unix")
+    if type(value) in (int, float):
+        return float(value)
+    stamp = body.get("started_at")
+    if isinstance(stamp, str) and len(stamp) == 20 and \
+            (stamp[:4] + stamp[5:7] + stamp[8:10]
+             + stamp[11:13] + stamp[14:16]
+             + stamp[17:19]).isdigit():
+        return float(calendar.timegm((
+            int(stamp[:4]), int(stamp[5:7]),
+            int(stamp[8:10]), int(stamp[11:13]),
+            int(stamp[14:16]), int(stamp[17:19]))))
+    return None
+def _uptime(body):
+    for key in ("uptime_secs", "uptime"):
+        if type(body.get(key)) in (int, float):
+            return float(body[key])
+    return None
+_live_start, _ready_start = _start(live), _start(ready)
+_live_up, _ready_up = _uptime(live), _uptime(ready)
+try:
+    _timeout = float(os.environ.get(
+        "PROOF_TIMEOUT_VALUE", "120"))
+except ValueError:
+    _timeout = 120.0
 print(all(ready.get(k) is None or ready.get(k) == v
-          for k, v in live.items()))
+          for k, v in live.items()
+          if k not in ("uptime", "uptime_secs"))
+      and (_live_start is None or _ready_start is None
+           or abs(_live_start - _ready_start) <= 300)
+      and (_live_up is None or _ready_up is None
+           or -300 <= _ready_up - _live_up
+           <= _timeout + 300))
 ')"
+# Wave 154 batch C: the stated-start anchor was
+# captured from the live probe alone, so a start
+# stated only by the ready probe anchored
+# nothing: a completion created (or a refreshed_at
+# an hour before that start) six days off beside
+# it scored 9/9. Either probe stating the start
+# anchors every later surface, like either
+# surface stating it in waves 151-153.
+if [ -z "${HEALTH_STARTED:-}" ]; then
+  HEALTH_STARTED="$(printf '%s' "$BODY" | json_get "d.get('started_at_unix') if isinstance(d,dict) and type(d.get('started_at_unix')) in (int,float) else (calendar.timegm((int(d['started_at'][:4]),int(d['started_at'][5:7]),int(d['started_at'][8:10]),int(d['started_at'][11:13]),int(d['started_at'][14:16]),int(d['started_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('started_at'),str) and len(d.get('started_at'))==20 and (d['started_at'][:4]+d['started_at'][5:7]+d['started_at'][8:10]+d['started_at'][11:13]+d['started_at'][14:16]+d['started_at'][17:19]).isdigit() else '')")"
+fi
 if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && [ "$HEALTH_SAME" = True ] && printf '%s' "$BODY" | health_keys_ok && headers_ok application/json health "$(printf '%s' "$BODY" | wc -c)"; then
   pass "health/ready 200"
 else
@@ -3224,6 +3286,8 @@ COMP_CACHE=""; COMP_FAILOVERS=""; COMP_SERVED_MODEL=""
 COMP_STRATEGY=""; COMP_AFFINITY=""; COST_HDR=""
 COMP_PROMPT=""
 COMP_COMPLETION=""
+COMP_CREATED=""
+COMP_LATENCY=""
 BODY="$(req POST /v1/chat/completions "$(json_body chat)")"; STATUS="$(cat "$STATUS_FILE")"
 COMPLETION_STATUS="$STATUS"
 REQ_ID="$(grep -i '^x-vibe-request-id:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
@@ -3292,6 +3356,8 @@ if [ "$STATUS" = 200 ]; then
   USAGE_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COMP_PROMPT="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('prompt_tokens') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COMP_COMPLETION="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('completion_tokens') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  COMP_CREATED="$(printf '%s' "$BODY" | json_get "d.get('created') if isinstance(d,dict) and type(d.get('created')) is int else ''")"
+  COMP_LATENCY="$(grep -i '^x-vibe-router-latency-ms:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   COST_OK=1
   if [ -n "$COST_HDR" ] && [ -n "$USAGE_COST" ] && [ "$USAGE_COST" != None ] && [ "$COST_HDR" != "$USAGE_COST" ]; then
     COST_OK=0
@@ -3352,8 +3418,12 @@ if [ "$STATUS" = 200 ]; then
   # 135 batch C: a created_at in year 2286 and a
   # max_output_tokens past the 512 cap the proof
   # requested (the echo states the requested cap)
-  # scored 9/9 too.
-  TEXT="$(printf '%s' "$BODY" | PROCESS_STARTED_VALUE="$PROCESS_STARTED" json_get "(lambda out,vis,det: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'response') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and type(d.get('parallel_tool_calls')) in (bool,type(None)) and (d.get('temperature') is None or (type(d.get('temperature')) in (int,float) and 0 <= d.get('temperature') <= 2)) and (d.get('top_p') is None or (type(d.get('top_p')) in (int,float) and 0 <= d.get('top_p') <= 1)) and (d.get('max_output_tokens') is None or (type(d.get('max_output_tokens')) is int and 0 < d.get('max_output_tokens') <= 512)) and d.get('service_tier') in (None,'auto','default','flex','priority','scale') and d.get('truncation') in (None,'auto','disabled') and (d.get('tool_choice') is None or d.get('tool_choice') in ('auto','none','required') or isinstance(d.get('tool_choice'),dict)) and (d.get('reasoning') is None or (isinstance(d.get('reasoning'),dict) and d['reasoning'].get('effort') in (None,'none','minimal','low','medium','high','xhigh','max') and d['reasoning'].get('summary') in (None,'auto','concise','detailed'))) and type(d.get('store')) in (bool,type(None)) and type(d.get('background')) in (bool,type(None)) and not (type(d.get('created_at')) is int and type(d.get('completed_at')) is int and d.get('completed_at') < d.get('created_at')) and d.get('_vibe_stated_prompt') is None and (d.get('completed_at') is None or (type(d.get('completed_at')) is int and 946684800 <= d.get('completed_at') <= time.time() + 604800 and (not os.environ.get('PROCESS_STARTED_VALUE','').replace('.','',1).isdigit() or d.get('completed_at') >= float(os.environ['PROCESS_STARTED_VALUE']) - 300) and (not os.environ.get('PROCESS_STARTED_VALUE','').replace('.','',1).isdigit() or d.get('completed_at') <= time.time() + 300))) and not (isinstance(d.get('output'),list) and not d.get('output') and isinstance(d.get('output_text'),str) and d.get('output_text').strip()) and (d.get('created_at') is None or (type(d.get('created_at')) is int and 946684800 <= d.get('created_at') <= time.time() + 604800 and (not os.environ.get('PROCESS_STARTED_VALUE','').replace('.','',1).isdigit() or d.get('created_at') >= float(os.environ['PROCESS_STARTED_VALUE']) - 300) and (not os.environ.get('PROCESS_STARTED_VALUE','').replace('.','',1).isdigit() or d.get('created_at') <= time.time() + 300))) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and d['usage'].get('cost_details') is None and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','total_tokens','cost_micros')) and all(d['usage'].get(k) is None or d['usage'].get(k) > 0 for k in ('input_tokens','output_tokens')) and (d['usage'].get('input_tokens') is None or d['usage'].get('input_tokens') <= 1000000) and (d['usage'].get('output_tokens') is None or d['usage'].get('output_tokens') <= 512) and (d['usage'].get('total_tokens') is None or d['usage'].get('total_tokens') <= 1000512) and (d['usage'].get('cost_micros') is None or d['usage'].get('cost_micros') <= 1000000000000) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and det(d['usage'].get('input_tokens_details'), d['usage'].get('input_tokens'), ('cached_tokens','cache_write_tokens','audio_tokens','text_tokens')) and det(d['usage'].get('output_tokens_details'), d['usage'].get('output_tokens'), ('reasoning_tokens','audio_tokens','text_tokens')) and not (type(d['usage'].get('input_tokens')) is int and type(d['usage'].get('output_tokens')) is int and type(d['usage'].get('total_tokens')) is int and d['usage'].get('total_tokens') != d['usage'].get('input_tokens') + d['usage'].get('output_tokens')) and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1))) and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and (o.get('error') or (o.get('id') is not None and not (vis(o.get('id')) and o.get('id') != '')) or o.get('status') not in (None,'completed') or o.get('type') in ('error','refusal') or (o.get('type')=='message' and o.get('role')!='assistant') or o.get('type') not in ('message','reasoning','function_call','function_call_output','custom_tool_call','custom_tool_call_output','web_search_call','file_search_call','computer_call','code_interpreter_call','image_generation_call','local_shell_call','shell_call','apply_patch_call','mcp_call','mcp_list_tools','mcp_approval_request','compaction','tool_search_call','tool_search_output','shell_call_output','local_shell_call_output','apply_patch_call_output') or (o.get('type')=='message' and (not isinstance(o.get('content'),list) or any(not isinstance(c,dict) or c.get('type') not in ('output_text','text','refusal') or (c.get('type') in ('output_text','text') and not isinstance(c.get('text'),str)) or (c.get('annotations') is not None and not (isinstance(c.get('annotations'),list) and all(isinstance(a,dict) and a.get('type') in ('url_citation','file_citation','container_file_citation','file_path') for a in c.get('annotations')))) for c in o.get('content',[])))) or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) and len({o.get('id') for o in out if isinstance(o,dict) and o.get('id') is not None}) == sum(1 for o in out if isinstance(o,dict) and o.get('id') is not None) and not (isinstance(d.get('output_text'),str) and d.get('output_text').strip() and out and d.get('output_text') != ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [], lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))), lambda det,side,keys: det is None or (isinstance(det,dict) and all(det.get(k) is None or (type(det.get(k)) is int and det.get(k) >= 0 and (type(side) is not int or det.get(k) <= side)) for k in keys)))")"
+  # scored 9/9 too. Wave 154 batch C: a stated
+  # duration of six days (created_at at an old
+  # process start, completed_at now) beside the
+  # bounded proof request scored 9/9; the stated
+  # span meets the per-request timeout.
+  TEXT="$(printf '%s' "$BODY" | PROCESS_STARTED_VALUE="$PROCESS_STARTED" PROOF_TIMEOUT_VALUE="$TIMEOUT" json_get "(lambda out,vis,det: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'response') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and type(d.get('parallel_tool_calls')) in (bool,type(None)) and (d.get('temperature') is None or (type(d.get('temperature')) in (int,float) and 0 <= d.get('temperature') <= 2)) and (d.get('top_p') is None or (type(d.get('top_p')) in (int,float) and 0 <= d.get('top_p') <= 1)) and (d.get('max_output_tokens') is None or (type(d.get('max_output_tokens')) is int and 0 < d.get('max_output_tokens') <= 512)) and d.get('service_tier') in (None,'auto','default','flex','priority','scale') and d.get('truncation') in (None,'auto','disabled') and (d.get('tool_choice') is None or d.get('tool_choice') in ('auto','none','required') or isinstance(d.get('tool_choice'),dict)) and (d.get('reasoning') is None or (isinstance(d.get('reasoning'),dict) and d['reasoning'].get('effort') in (None,'none','minimal','low','medium','high','xhigh','max') and d['reasoning'].get('summary') in (None,'auto','concise','detailed'))) and type(d.get('store')) in (bool,type(None)) and type(d.get('background')) in (bool,type(None)) and not (type(d.get('created_at')) is int and type(d.get('completed_at')) is int and (d.get('completed_at') < d.get('created_at') or d.get('completed_at') - d.get('created_at') > float(os.environ.get('PROOF_TIMEOUT_VALUE','120')) + 300)) and d.get('_vibe_stated_prompt') is None and (d.get('completed_at') is None or (type(d.get('completed_at')) is int and 946684800 <= d.get('completed_at') <= time.time() + 604800 and (not os.environ.get('PROCESS_STARTED_VALUE','').replace('.','',1).isdigit() or d.get('completed_at') >= float(os.environ['PROCESS_STARTED_VALUE']) - 300) and (not os.environ.get('PROCESS_STARTED_VALUE','').replace('.','',1).isdigit() or d.get('completed_at') <= time.time() + 300))) and not (isinstance(d.get('output'),list) and not d.get('output') and isinstance(d.get('output_text'),str) and d.get('output_text').strip()) and (d.get('created_at') is None or (type(d.get('created_at')) is int and 946684800 <= d.get('created_at') <= time.time() + 604800 and (not os.environ.get('PROCESS_STARTED_VALUE','').replace('.','',1).isdigit() or d.get('created_at') >= float(os.environ['PROCESS_STARTED_VALUE']) - 300) and (not os.environ.get('PROCESS_STARTED_VALUE','').replace('.','',1).isdigit() or d.get('created_at') <= time.time() + 300))) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and d['usage'].get('cost_details') is None and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','total_tokens','cost_micros')) and all(d['usage'].get(k) is None or d['usage'].get(k) > 0 for k in ('input_tokens','output_tokens')) and (d['usage'].get('input_tokens') is None or d['usage'].get('input_tokens') <= 1000000) and (d['usage'].get('output_tokens') is None or d['usage'].get('output_tokens') <= 512) and (d['usage'].get('total_tokens') is None or d['usage'].get('total_tokens') <= 1000512) and (d['usage'].get('cost_micros') is None or d['usage'].get('cost_micros') <= 1000000000000) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and det(d['usage'].get('input_tokens_details'), d['usage'].get('input_tokens'), ('cached_tokens','cache_write_tokens','audio_tokens','text_tokens')) and det(d['usage'].get('output_tokens_details'), d['usage'].get('output_tokens'), ('reasoning_tokens','audio_tokens','text_tokens')) and not (type(d['usage'].get('input_tokens')) is int and type(d['usage'].get('output_tokens')) is int and type(d['usage'].get('total_tokens')) is int and d['usage'].get('total_tokens') != d['usage'].get('input_tokens') + d['usage'].get('output_tokens')) and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1))) and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and (o.get('error') or (o.get('id') is not None and not (vis(o.get('id')) and o.get('id') != '')) or o.get('status') not in (None,'completed') or o.get('type') in ('error','refusal') or (o.get('type')=='message' and o.get('role')!='assistant') or o.get('type') not in ('message','reasoning','function_call','function_call_output','custom_tool_call','custom_tool_call_output','web_search_call','file_search_call','computer_call','code_interpreter_call','image_generation_call','local_shell_call','shell_call','apply_patch_call','mcp_call','mcp_list_tools','mcp_approval_request','compaction','tool_search_call','tool_search_output','shell_call_output','local_shell_call_output','apply_patch_call_output') or (o.get('type')=='message' and (not isinstance(o.get('content'),list) or any(not isinstance(c,dict) or c.get('type') not in ('output_text','text','refusal') or (c.get('type') in ('output_text','text') and not isinstance(c.get('text'),str)) or (c.get('annotations') is not None and not (isinstance(c.get('annotations'),list) and all(isinstance(a,dict) and a.get('type') in ('url_citation','file_citation','container_file_citation','file_path') for a in c.get('annotations')))) for c in o.get('content',[])))) or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) and len({o.get('id') for o in out if isinstance(o,dict) and o.get('id') is not None}) == sum(1 for o in out if isinstance(o,dict) and o.get('id') is not None) and not (isinstance(d.get('output_text'),str) and d.get('output_text').strip() and out and d.get('output_text') != ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [], lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))), lambda det,side,keys: det is None or (isinstance(det,dict) and all(det.get(k) is None or (type(det.get(k)) is int and det.get(k) >= 0 and (type(side) is not int or det.get(k) <= side)) for k in keys)))")"
   # Wave 136 batch C: the cost header contradicting
   # the body's usage.cost_micros was judged only on
   # the completion surface; responses/messages
@@ -3960,7 +4030,7 @@ else
   # the successful completion's row — a row stating
   # status 500 / error_code beside the id PASSed,
   # proving a failure was recorded, not the proof.
-  if [ "$USTATUS" = 200 ] && headers_ok application/json plain "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
+  if [ "$USTATUS" = 200 ] && headers_ok application/json plain "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" COMP_CREATED_VALUE="$COMP_CREATED" COMP_LATENCY_VALUE="$COMP_LATENCY" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
 import json, os, sys, time
 want = os.environ["REQ_ID_VALUE"]
 def strict_object(pairs):
@@ -4471,6 +4541,48 @@ def clean_row(r):
     if catalog_ids and r.get("served_model") not in (
             None, "cache") \
             and r.get("served_model") not in catalog_ids:
+        return False
+    # Wave 154 batch C: the route trail beside that
+    # row was never met with the catalog, so a
+    # route.served / attempt candidate naming a
+    # model no catalog entry states scored 9/9; the
+    # chain that served is catalog entries. The
+    # same request figures meet too: a completion
+    # created six days before its usage row ts_ms
+    # (both inside their own bounds beside an old
+    # process start), and a latency header of 60s
+    # beside a row latency of 1ms (the header is
+    # stamped after the row records, cache hits
+    # state 0 beside a small row figure), each
+    # scored 9/9.
+    if catalog_ids and isinstance(route, dict):
+        _route_served = route.get("served")
+        if _route_served not in (None, "cache") \
+                and _route_served not in catalog_ids:
+            return False
+        _attempts = route.get("attempts")
+        if isinstance(_attempts, list):
+            for _attempt in _attempts:
+                if isinstance(_attempt, dict) \
+                        and _attempt.get("candidate") \
+                        not in (None, "cache") \
+                        and _attempt.get("candidate") \
+                        not in catalog_ids:
+                    return False
+    _comp_created = os.environ.get(
+        "COMP_CREATED_VALUE") or ""
+    if _comp_created.isdigit() \
+            and type(r.get("ts_ms")) is int \
+            and abs(r["ts_ms"] / 1000
+                    - int(_comp_created)) \
+            > timeout_ms / 1000 + 300:
+        return False
+    _comp_latency = os.environ.get(
+        "COMP_LATENCY_VALUE") or ""
+    if _comp_latency.isdigit() \
+            and type(r.get("latency_ms")) is int \
+            and abs(int(_comp_latency)
+                    - r["latency_ms"]) > 5000:
         return False
     catalog_created = os.environ.get(
         "CATALOG_CREATED_VALUE") or ""

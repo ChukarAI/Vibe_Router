@@ -543,7 +543,13 @@ if date_value is not None:
     parsed = time.strptime(
         date_value, "%a, %d %b %Y %H:%M:%S GMT")
     epoch = calendar.timegm(parsed)
-    assert abs(epoch - time.time()) <= 604800, date_value
+    # Wave 154 batch C (proof.sh twin): the demo
+    # runs on this clock and every other demo
+    # ceiling sits at this clock plus 300s, yet a
+    # Date six days off completed the demo inside
+    # the generic week bound proof.sh keeps only
+    # for an unanchored serving clock.
+    assert abs(epoch - time.time()) <= 300, date_value
     assert date_value[:3] == ("Mon", "Tue", "Wed", "Thu",
                               "Fri", "Sat", "Sun")[
         time.gmtime(epoch).tm_wday], date_value
