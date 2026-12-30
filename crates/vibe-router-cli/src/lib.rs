@@ -22070,7 +22070,7 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
         }
         let release = read("docs/release-1.0.0.md");
         assert!(
-            release.contains("19.73 MB") && release.contains("~15 MiB RAM"),
+            release.contains("19.74 MB") && release.contains("~15 MiB RAM"),
             "release draft size/RAM current approx: {release}"
         );
         assert!(
