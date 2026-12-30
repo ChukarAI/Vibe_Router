@@ -453,7 +453,7 @@ environment and is never printed.
 
 ## Key Features
 
-- **Single Lightweight Binary**: One executable, 19.78 MB (18.86 MiB; 19,776,984 bytes) stripped on x86_64 Linux as measured on the current release build (wave 157, 2026-12-30) (dynamically linked against glibc, not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
+- **Single Lightweight Binary**: One executable, 19.79 MB (18.87 MiB; 19,785,592 bytes) stripped on x86_64 Linux as measured on the current release build (wave 158, 2026-12-30) (dynamically linked against glibc, not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
 - **Tiny Memory Footprint**: ~15 MiB RSS typical in our live local deployment (mean 15.59 MiB across 6121 live one-minute sampler samples with `GET /v1/assignment` answering 200, spanning redeploys (89 further rows sampled a redeploy/VM-restart moment, assignment not 200; 6210 samples in total, frozen 2026-12-23); measure on your own workload, cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
 - **Hardware-Aware Adaptive Runtime**:
   - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MiB with the measured ~15 MiB typical baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
@@ -1555,7 +1555,7 @@ Commands:
 ## Testing & Quality
 
 Vibe Router maintains a test suite across all crates. As of the
-wave-157 run (2026-12-30) it lists 3127 tests (3126 pass adjusted; the one remaining failure is a sandbox UDP-loopback
+wave-158 run (2026-12-30) it lists 3134 tests (3133 pass adjusted; the one remaining failure is a sandbox UDP-loopback
 test that cannot run in that environment), with `clippy
 -D warnings` and `fmt --check` clean:
 
