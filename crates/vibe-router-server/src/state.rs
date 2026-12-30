@@ -2263,8 +2263,12 @@ pub(crate) struct ModelFilterKey {
 /// `entries` (wave 98 batch B, see [`ModelFilterKey`]).
 #[derive(Debug)]
 pub(crate) struct ModelsListing {
-    pub entries: Arc<Vec<serde_json::Value>>,
-    pub filter_keys: Arc<Vec<ModelFilterKey>>,
+    // Entries and keys are individually reference-counted
+    // (wave 157 batch B) so a filtered selection shares
+    // the landed build's entries instead of deep-cloning
+    // every match on a tokio worker per poll.
+    pub entries: Arc<Vec<Arc<serde_json::Value>>>,
+    pub filter_keys: Arc<Vec<Arc<ModelFilterKey>>>,
     pub body: axum::body::Bytes,
 }
 
@@ -2286,20 +2290,23 @@ impl ModelsListing {
         }))
         .unwrap_or_else(|_| b"{\"object\":\"list\",\"data\":[]}".to_vec());
         Self {
-            entries: Arc::new(entries),
-            filter_keys: Arc::new(filter_keys),
+            entries: Arc::new(entries.into_iter().map(Arc::new).collect()),
+            filter_keys: Arc::new(filter_keys.into_iter().map(Arc::new).collect()),
             body: axum::body::Bytes::from(body),
         }
     }
 
     /// A filtered view of a landed listing (wave 98
-    /// batch B): matching entries cloned, no wire body
-    /// serialized — the filtered handler answers from
-    /// `entries` (pagination windows them), so a body
-    /// here would be pure waste on the async worker.
+    /// batch B): matching entries shared by reference
+    /// count (wave 157 batch B; the selection used to
+    /// deep-clone every match on the async worker),
+    /// no wire body serialized — the filtered handler
+    /// answers from `entries` (pagination windows
+    /// them), so a body here would be pure waste on
+    /// the async worker.
     pub(crate) fn filtered(
-        entries: Vec<serde_json::Value>,
-        filter_keys: Vec<ModelFilterKey>,
+        entries: Vec<Arc<serde_json::Value>>,
+        filter_keys: Vec<Arc<ModelFilterKey>>,
     ) -> Self {
         debug_assert_eq!(entries.len(), filter_keys.len());
         Self {
@@ -2318,7 +2325,7 @@ impl std::ops::Deref for AssignmentPayload {
 }
 
 impl std::ops::Deref for ModelsListing {
-    type Target = [serde_json::Value];
+    type Target = [Arc<serde_json::Value>];
     fn deref(&self) -> &Self::Target {
         &self.entries
     }

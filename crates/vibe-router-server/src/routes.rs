@@ -15251,7 +15251,10 @@ impl ModelFilters {
     /// beside the flight the herd shares; the page
     /// now serializes from the landed entries by
     /// reference.
-    fn paginate(&self, data: &[Value]) -> Result<(std::ops::Range<usize>, bool), String> {
+    fn paginate<T: std::ops::Deref<Target = Value>>(
+        &self,
+        data: &[T],
+    ) -> Result<(std::ops::Range<usize>, bool), String> {
         let position = |param: &str, cursor: &str| -> Result<usize, String> {
             data.iter()
                 .position(|entry| entry["id"].as_str() == Some(cursor))
@@ -15458,9 +15461,9 @@ mod model_filter_tests {
         // with limit/after_id/before_id; the window is
         // exclusive, cursors must exist in the filtered
         // listing, and garbage values are loud.
-        let data: Vec<Value> = ["a/m", "b/m", "c/m", "d/m"]
+        let data: Vec<Arc<Value>> = ["a/m", "b/m", "c/m", "d/m"]
             .iter()
-            .map(|id| json!({"id": id}))
+            .map(|id| Arc::new(json!({"id": id})))
             .collect();
         let page_ids = |query: &str| {
             let filters = ModelFilters::parse(Some(query)).unwrap();
@@ -15554,7 +15557,10 @@ mod model_filter_tests {
         // deep-cloning the listing per poll; the wire
         // bytes stay the `json!` body's, key order
         // included.
-        let entries = vec![json!({"id": "a/m"}), json!({"id": "b/m"})];
+        let entries = vec![
+            Arc::new(json!({"id": "a/m"})),
+            Arc::new(json!({"id": "b/m"})),
+        ];
         let body = axum::body::to_bytes(
             models_entries_response(&entries, None).into_body(),
             usize::MAX,
@@ -15563,9 +15569,12 @@ mod model_filter_tests {
         .unwrap();
         assert_eq!(
             body.as_ref(),
-            serde_json::to_vec(&json!({"object": "list", "data": entries}))
-                .unwrap()
-                .as_slice()
+            serde_json::to_vec(&json!({
+                "object": "list",
+                "data": [{"id": "a/m"}, {"id": "b/m"}],
+            }))
+            .unwrap()
+            .as_slice()
         );
         let first = json!("a/m");
         let body = axum::body::to_bytes(
@@ -15579,7 +15588,7 @@ mod model_filter_tests {
             body.as_ref(),
             serde_json::to_vec(&json!({
                 "object": "list",
-                "data": &entries[..1],
+                "data": [{"id": "a/m"}],
                 "has_more": true,
                 "first_id": "a/m",
                 "last_id": "a/m",
@@ -15588,7 +15597,7 @@ mod model_filter_tests {
             .as_slice()
         );
         let body = axum::body::to_bytes(
-            models_entries_response(&[], Some((false, None, None))).into_body(),
+            models_entries_response(&[] as &[Arc<Value>], Some((false, None, None))).into_body(),
             usize::MAX,
         )
         .await
@@ -15605,6 +15614,57 @@ mod model_filter_tests {
             .unwrap()
             .as_slice()
         );
+    }
+
+    /// Wave 157 batch B: a filtered models poll
+    /// deep-cloned every matching entry (and its
+    /// filter key) on a tokio worker before
+    /// pagination windowed the answer, so a herd
+    /// varying a filter value with `limit=1`
+    /// multiplied exactly the CPU the shared flight
+    /// exists to share — wave 117 removed the
+    /// handler's second clone, the selection's clone
+    /// remained. Selection now shares the landed
+    /// entries by reference count; the answered page
+    /// is the only serialization.
+    #[tokio::test]
+    async fn filtered_models_selection_shares_landed_entries_wave157() {
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m1\"\ncontext = 1000\n\
+             [[providers.models]]\nid = \"m2\"\ncontext = 2000\n\
+             [[providers.models]]\nid = \"m3\"\ncontext = 3000\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let landed = models_data(&state, &ModelFilters::default())
+            .await
+            .expect("unfiltered listing");
+        let filters = ModelFilters::parse(Some("min_context=1&limit=1")).unwrap();
+        let filtered = models_data(&state, &filters)
+            .await
+            .expect("filtered listing");
+        assert!(
+            filtered.entries.len() >= 3,
+            "filter matches the declared models: {}",
+            filtered.entries.len()
+        );
+        for entry in filtered.entries.iter() {
+            let id = entry["id"].as_str().expect("entry id");
+            let landed_entry = landed
+                .entries
+                .iter()
+                .find(|candidate| candidate["id"].as_str() == Some(id))
+                .expect("filtered entry came from the landed listing");
+            assert!(
+                std::ptr::eq(
+                    entry["id"].as_str().unwrap(),
+                    landed_entry["id"].as_str().unwrap()
+                ),
+                "filtered selection shares landed entry {id}, never deep-clones it"
+            );
+        }
     }
 
     #[test]
@@ -15714,14 +15774,31 @@ mod model_filter_tests {
 /// bytes are unchanged. `page` carries the pagination
 /// verdict (`has_more`, `first_id`, `last_id`) when
 /// the request paginated.
-fn models_entries_response(
-    entries: &[Value],
+fn models_entries_response<T: std::ops::Deref<Target = Value>>(
+    entries: &[T],
     page: Option<(bool, Option<&Value>, Option<&Value>)>,
 ) -> Response {
     let mut body = Vec::new();
-    body.extend_from_slice(b"{\"data\":");
-    if serde_json::to_writer(&mut body, entries).is_err() {
-        body = b"{\"data\":[]".to_vec();
+    body.extend_from_slice(b"{\"data\":[");
+    // Entries serialize in place through their
+    // reference count (wave 157 batch B); serde has
+    // no `Arc` impl without its `rc` feature, and a
+    // feature flip for one call site is not worth it.
+    let mut first = true;
+    let mut failed = false;
+    for entry in entries {
+        if !first {
+            body.push(b',');
+        }
+        first = false;
+        if serde_json::to_writer(&mut body, &**entry).is_err() {
+            body = b"{\"data\":[]".to_vec();
+            failed = true;
+            break;
+        }
+    }
+    if !failed {
+        body.push(b']');
     }
     if let Some((has_more, first_id, last_id)) = page {
         body.extend_from_slice(b",\"first_id\":");
@@ -15818,12 +15895,15 @@ pub async fn models(
             // landed entries by reference (wave 117
             // batch B): the handler deep-cloned the
             // whole entry vector on a tokio worker per
-            // poll (on top of the filtered selection's
-            // clone), so a herd varying `limit` or a
+            // poll, so a herd varying `limit` or a
             // filter value multiplied exactly the CPU
             // the shared flight exists to share, and
             // `?limit=1` cloned every entry to answer
             // one. Only the answered page serializes.
+            // Wave 157 batch B: the filtered selection
+            // behind this shares entries by reference
+            // count too; its deep clone of every match
+            // was the remaining per-poll copy.
             if !filters.paginated() {
                 return models_entries_response(&listing.entries, None);
             }
@@ -15913,6 +15993,12 @@ async fn models_data(
     if filters.listing_unfiltered() {
         return Ok(listing);
     }
+    // Selection shares landed entries/keys by
+    // reference count (wave 157 batch B): it used to
+    // deep-clone every match on this tokio worker
+    // before pagination windowed the answer, so a
+    // filtered herd with `limit=1` paid a full-match
+    // copy per poll beside the flight it shares.
     let mut entries = Vec::new();
     let mut keys = Vec::new();
     for (entry, key) in listing.entries.iter().zip(listing.filter_keys.iter()) {
@@ -16467,7 +16553,7 @@ pub async fn model_retrieve(
         .iter()
         .find(|entry| entry["id"] == id.as_str())
     {
-        Some(entry) => Json(entry.clone()).into_response(),
+        Some(entry) => Json((**entry).clone()).into_response(),
         // The empty id (`GET /v1/models/`, wave 101 batch
         // C) is not a model named ``: name the listing
         // that answers the question the caller plainly had.
