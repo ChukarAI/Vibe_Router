@@ -457,6 +457,14 @@ struct RegistryData {
     /// Only non-canonical twins are stored; absence =
     /// the provider's own id is its health identity.
     health_canonical: HashMap<String, String>,
+    /// Reverse twin index (wave 159 batch B): canonical
+    /// id -> every member of its exact-twin group,
+    /// canonical included, sorted. Twin lookup used to
+    /// scan the whole canonical map per entry/candidate,
+    /// so a catalog with many twins beside many models
+    /// paid entries x twins compares on every
+    /// listing/assignment build.
+    twin_groups: HashMap<String, Vec<String>>,
 }
 
 impl Registry {
@@ -471,6 +479,7 @@ impl Registry {
                 generated_free_only_combos: HashSet::new(),
                 known: HashSet::new(),
                 health_canonical: HashMap::new(),
+                twin_groups: HashMap::new(),
             })),
             runtime: Arc::new(RwLock::new(HashMap::new())),
             runtime_providers: Arc::new(RwLock::new(HashMap::new())),
@@ -831,6 +840,7 @@ impl Registry {
             }
         }
         let health_canonical = health_canonical_map(&providers);
+        let twin_groups = twin_groups_map(&health_canonical);
         *self.inner.write() = RegistryData {
             providers,
             file_providers,
@@ -840,6 +850,7 @@ impl Registry {
             generated_free_only_combos,
             known,
             health_canonical,
+            twin_groups,
         };
         // Log each persistent collision once, not on every rebuild.
         let mut logged = self.logged_collisions.write();
@@ -1539,8 +1550,11 @@ impl Registry {
         // stats of its own copies the first stated
         // twin's (sorted order); own stats win.
         let stats = {
-            let canonical = self.inner.read().health_canonical.clone();
-            expand_twin_measured(stats, &canonical)
+            let (canonical, groups) = {
+                let data = self.inner.read();
+                (data.health_canonical.clone(), data.twin_groups.clone())
+            };
+            expand_twin_measured(stats, &canonical, &groups)
         };
         {
             let refreshed = self.measured_refreshed.write();
@@ -1715,27 +1729,13 @@ impl Registry {
         // dropping it: the callback is the caller's.
         let twins: Vec<String> = {
             let data = self.inner.read();
-            if data.health_canonical.is_empty() {
-                return false;
-            }
-            let canonical = data
-                .health_canonical
-                .get(provider_id)
-                .map(String::as_str)
-                .unwrap_or(provider_id);
-            let mut twins = Vec::new();
-            if canonical != provider_id {
-                twins.push(format!("{canonical}/{suffix}"));
-            }
-            twins.extend(
-                data.health_canonical
-                    .iter()
-                    .filter(|(twin, target)| {
-                        target.as_str() == canonical && twin.as_str() != provider_id
-                    })
-                    .map(|(twin, _)| format!("{twin}/{suffix}")),
-            );
-            twins
+            // Reverse index (wave 159 batch B): group
+            // members only, never a whole-map scan per
+            // judged model.
+            twin_provider_ids(&data.health_canonical, &data.twin_groups, provider_id)
+                .into_iter()
+                .map(|twin| format!("{twin}/{suffix}"))
+                .collect()
         };
         twins.iter().any(|twin| judge(twin))
     }
@@ -1752,7 +1752,7 @@ impl Registry {
             return Vec::new();
         };
         let data = self.inner.read();
-        twin_provider_ids(&data.health_canonical, provider_id)
+        twin_provider_ids(&data.health_canonical, &data.twin_groups, provider_id)
             .into_iter()
             .map(|twin| format!("{twin}/{suffix}"))
             .collect()
@@ -1768,7 +1768,7 @@ impl Registry {
     /// field reads stated on the second pass.
     pub fn fill_exact_twin_metadata(&self, list: &mut [ModelInfo]) {
         let data = self.inner.read();
-        fill_twin_metadata(list, &data.health_canonical);
+        fill_twin_metadata(list, &data.health_canonical, &data.twin_groups);
     }
 
     /// One-generation snapshot for a request: the serving provider
@@ -2390,28 +2390,52 @@ fn adopt_same_id_pool(provider: &mut ConfigProvider, existing: &ConfigProvider) 
     true
 }
 
+/// Reverse exact-twin index (wave 159 batch B):
+/// canonical id -> sorted group members, canonical
+/// included, built once per rebuild from the
+/// canonical map.
+fn twin_groups_map(health_canonical: &HashMap<String, String>) -> HashMap<String, Vec<String>> {
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for (twin, canonical) in health_canonical {
+        groups
+            .entry(canonical.clone())
+            .or_insert_with(|| vec![canonical.clone()])
+            .push(twin.clone());
+    }
+    for members in groups.values_mut() {
+        members.sort();
+        members.dedup();
+    }
+    groups
+}
+
 /// Every exact-twin provider id of `provider_id`
 /// (wave 145 batch B), sorted, excluding itself: the
 /// canonical id plus every registration mapping to
-/// it. A provider with no twins yields none.
-fn twin_provider_ids(health_canonical: &HashMap<String, String>, provider_id: &str) -> Vec<String> {
-    if health_canonical.is_empty() {
+/// it. A provider with no twins yields none. Judged
+/// through the reverse index (wave 159 batch B), so
+/// the cost is the group size, never the whole
+/// canonical map.
+fn twin_provider_ids(
+    health_canonical: &HashMap<String, String>,
+    twin_groups: &HashMap<String, Vec<String>>,
+    provider_id: &str,
+) -> Vec<String> {
+    if twin_groups.is_empty() {
         return Vec::new();
     }
     let canonical = health_canonical
         .get(provider_id)
         .map(String::as_str)
         .unwrap_or(provider_id);
-    let mut twins: Vec<String> = health_canonical
-        .iter()
-        .filter(|(twin, target)| target.as_str() == canonical && twin.as_str() != provider_id)
-        .map(|(twin, _)| twin.clone())
-        .collect();
-    if canonical != provider_id {
-        twins.push(canonical.to_string());
+    match twin_groups.get(canonical) {
+        Some(members) => members
+            .iter()
+            .filter(|member| member.as_str() != provider_id)
+            .cloned()
+            .collect(),
+        None => Vec::new(),
     }
-    twins.sort();
-    twins
 }
 
 /// Copy measured stats onto exact twins stating
@@ -2422,22 +2446,22 @@ fn twin_provider_ids(health_canonical: &HashMap<String, String>, provider_id: &s
 fn expand_twin_measured(
     mut stats: HashMap<String, MeasuredStats>,
     health_canonical: &HashMap<String, String>,
+    twin_groups: &HashMap<String, Vec<String>>,
 ) -> HashMap<String, MeasuredStats> {
-    if health_canonical.is_empty() {
+    if twin_groups.is_empty() {
         return stats;
     }
     let mut stated: Vec<String> = stats.keys().cloned().collect();
     stated.sort();
     let mut additions: Vec<(String, MeasuredStats)> = Vec::new();
+    let mut added: HashSet<String> = HashSet::new();
     for id in &stated {
         let Some((provider_id, suffix)) = id.split_once('/') else {
             continue;
         };
-        for twin in twin_provider_ids(health_canonical, provider_id) {
+        for twin in twin_provider_ids(health_canonical, twin_groups, provider_id) {
             let twin_id = format!("{twin}/{suffix}");
-            if !stats.contains_key(&twin_id)
-                && !additions.iter().any(|(added, _)| added == &twin_id)
-            {
+            if !stats.contains_key(&twin_id) && added.insert(twin_id.clone()) {
                 additions.push((twin_id, stats[id]));
             }
         }
@@ -2482,8 +2506,12 @@ fn expand_twin_measured(
 /// effective-free/price reading the stated twin
 /// already gets. Data policy and subscription are
 /// per-registration declarations and never fill.
-fn fill_twin_metadata(list: &mut [ModelInfo], health_canonical: &HashMap<String, String>) {
-    if health_canonical.is_empty() {
+fn fill_twin_metadata(
+    list: &mut [ModelInfo],
+    health_canonical: &HashMap<String, String>,
+    twin_groups: &HashMap<String, Vec<String>>,
+) {
+    if twin_groups.is_empty() {
         return;
     }
     // Snapshot only twin-relevant entries: a catalog
@@ -2508,7 +2536,7 @@ fn fill_twin_metadata(list: &mut [ModelInfo], health_canonical: &HashMap<String,
         let Some((provider_id, suffix)) = info.id.split_once('/') else {
             continue;
         };
-        let twins: Vec<&ModelInfo> = twin_provider_ids(health_canonical, provider_id)
+        let twins: Vec<&ModelInfo> = twin_provider_ids(health_canonical, twin_groups, provider_id)
             .iter()
             .filter_map(|twin| snapshot.get(&format!("{twin}/{suffix}")))
             .collect();
@@ -2635,20 +2663,21 @@ fn fill_twin_metadata(list: &mut [ModelInfo], health_canonical: &HashMap<String,
 /// states the capability. A different endpoint is a
 /// different account and fills nothing.
 fn fill_candidate_twin_metadata(data: &RegistryData, qualified: &str, cand: &mut Candidate) {
-    if data.health_canonical.is_empty() {
+    if data.twin_groups.is_empty() {
         return;
     }
     let Some((provider_id, suffix)) = qualified.split_once('/') else {
         return;
     };
-    let twins: Vec<&ModelSpec> = twin_provider_ids(&data.health_canonical, provider_id)
-        .iter()
-        .filter_map(|twin| {
-            data.providers
-                .get(twin)
-                .and_then(|p| p.models.iter().find(|m| m.id == suffix))
-        })
-        .collect();
+    let twins: Vec<&ModelSpec> =
+        twin_provider_ids(&data.health_canonical, &data.twin_groups, provider_id)
+            .iter()
+            .filter_map(|twin| {
+                data.providers
+                    .get(twin)
+                    .and_then(|p| p.models.iter().find(|m| m.id == suffix))
+            })
+            .collect();
     if twins.is_empty() {
         return;
     }
@@ -3504,7 +3533,7 @@ impl ModelRegistry for Registry {
         // config listing, and assignment all read one
         // filled entry. Price/free never fill upward
         // (see `fill_twin_metadata`).
-        fill_twin_metadata(&mut out, &data.health_canonical);
+        fill_twin_metadata(&mut out, &data.health_canonical, &data.twin_groups);
         concrete = out.iter().map(|m| (m.id.clone(), m.clone())).collect();
         // Combos appear as virtual models — that is how clients address
         // them. Aggregated fields use guarantee semantics (see
@@ -6049,6 +6078,34 @@ mod tests {
         assert_eq!(r.health_model_id("c/y"), "c/y");
         assert_eq!(r.canonical_health_provider_id("b"), "a");
         assert_eq!(r.canonical_health_provider_id("a"), "a");
+    }
+
+    #[test]
+    fn twin_metadata_fill_not_quadratic_in_twin_map_wave159() {
+        // Wave 159 batch B: the listing fill judged
+        // every concrete entry by scanning the whole
+        // twin map for its provider, so a catalog with
+        // many exact twins (one keyless endpoint under
+        // many ids) beside many unrelated models paid
+        // entries x twins string compares on every
+        // listing/assignment build, inside the payload
+        // flight the herd shares. Twin lookup must be
+        // indexed by canonical group, not a map scan
+        // per entry.
+        let canonical: HashMap<String, String> = (0..4_000)
+            .map(|i| (format!("twin{i}"), "canon".to_string()))
+            .collect();
+        let mut list: Vec<ModelInfo> = (0..20_000)
+            .map(|i| ModelInfo::unknown(format!("p{i}/m"), format!("p{i}")))
+            .collect();
+        let started = Instant::now();
+        fill_twin_metadata(&mut list, &canonical, &twin_groups_map(&canonical));
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "fill took {:?} for 20k entries beside a 4k twin map",
+            started.elapsed()
+        );
+        assert!(list.iter().all(|m| m.name.is_none()));
     }
 
     #[test]

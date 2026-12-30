@@ -3986,13 +3986,19 @@ impl std::fmt::Debug for InferenceIdentity {
 
 /// Client-facing API key checking.
 ///
-/// `Debug` is manual: `Keys` holds the *resolved* key values, so
-/// it formats as a redacted count, never the keys.
+/// `Debug` is manual: `Keys` holds SHA-256 digests of the
+/// *resolved* key values (wave 159 batch B: the raw values
+/// were compared per key with a fold over the longer
+/// input, so a header-sized presented key multiplied its
+/// length by the key count inside the auth-pair lock
+/// every surface queues behind; digests reduce the
+/// presented value once and compare fixed-width), and
+/// formats as a redacted count, never the keys.
 #[derive(Clone)]
 pub enum Auth {
     /// No keys configured: open service, intended for loopback use.
     Open,
-    Keys(Vec<String>),
+    Keys(Vec<[u8; 32]>),
 }
 
 impl std::fmt::Debug for Auth {
@@ -4008,6 +4014,18 @@ impl std::fmt::Debug for Auth {
 }
 
 impl Auth {
+    /// Digest a resolved key set into the active form.
+    /// Order and duplicates are preserved: the first
+    /// match wins the identity slot.
+    fn from_keys(keys: Vec<String>) -> Self {
+        use sha2::{Digest, Sha256};
+        Auth::Keys(
+            keys.iter()
+                .map(|key| Sha256::digest(key.as_bytes()).into())
+                .collect(),
+        )
+    }
+
     /// Resolve configured keys plus any `api_key_env` names into the active
     /// set. A named-but-missing env var is a startup error rather than a
     /// silent hole in the auth check. Only explicitly configured sources are
@@ -4022,7 +4040,7 @@ impl Auth {
         Ok(if keys.is_empty() {
             Auth::Open
         } else {
-            Auth::Keys(keys)
+            Auth::from_keys(keys)
         })
     }
 
@@ -4040,7 +4058,7 @@ impl Auth {
         Ok(if keys.is_empty() {
             None
         } else {
-            Some(Auth::Keys(keys))
+            Some(Auth::from_keys(keys))
         })
     }
 
@@ -4113,19 +4131,24 @@ impl Auth {
     /// Identify the presenting key: `Some(Some(idx))` for the
     /// first configured key that matches, `Some(None)` in open
     /// mode (authenticated, no key identity), `None` for a
-    /// missing/invalid key. Constant-time discipline: every
-    /// configured key is compared with `ct_eq` and there is no
-    /// early exit on a match — the first match wins (duplicate
-    /// configured keys share one identity/slot), but timing
-    /// does not reveal which position matched.
+    /// missing/invalid key. Constant-time discipline: the
+    /// presented value is digested once (wave 159 batch B:
+    /// its length is attacker-chosen up to the header cap,
+    /// and identify runs under the auth-pair lock), every
+    /// configured digest is compared with `ct_eq`, and
+    /// there is no early exit on a match — the first match
+    /// wins (duplicate configured keys share one
+    /// identity/slot), but timing does not reveal which
+    /// position matched.
     pub fn identify(&self, presented: Option<&str>) -> Option<Option<usize>> {
+        use sha2::{Digest, Sha256};
         let Auth::Keys(keys) = self else {
             return Some(None); // open mode
         };
-        let presented = presented?;
+        let presented: [u8; 32] = Sha256::digest(presented?.as_bytes()).into();
         let mut matched: Option<usize> = None;
         for (idx, key) in keys.iter().enumerate() {
-            if ct_eq(key.as_bytes(), presented.as_bytes()) && matched.is_none() {
+            if ct_eq(key, &presented) && matched.is_none() {
                 matched = Some(idx);
             }
         }
@@ -6981,7 +7004,7 @@ mod tests {
 
     #[test]
     fn debug_never_prints_resolved_auth_keys() {
-        let auth = Auth::Keys(vec!["SENTINEL_RESOLVED_KEY".into()]);
+        let auth = Auth::from_keys(vec!["SENTINEL_RESOLVED_KEY".into()]);
         let dbg = format!("{auth:?}");
         assert!(!dbg.contains("SENTINEL_RESOLVED_KEY"), "{dbg}");
         assert_eq!(format!("{:?}", Auth::Open), "Open");
@@ -7266,7 +7289,7 @@ mod tests {
 
     #[test]
     fn auth_identify_first_match_open_and_invalid() {
-        let auth = Auth::Keys(vec!["sk-a".into(), "sk-b".into(), "sk-a".into()]);
+        let auth = Auth::from_keys(vec!["sk-a".into(), "sk-b".into(), "sk-a".into()]);
         assert_eq!(
             auth.identify(Some("sk-a")),
             Some(Some(0)),
@@ -7279,6 +7302,31 @@ mod tests {
         assert_eq!(Auth::Open.identify(None), Some(None), "open: no identity");
         assert_eq!(Auth::Open.identify(Some("anything")), Some(None));
         assert_eq!(Auth::Open.key_count(), 0);
+    }
+
+    #[test]
+    fn auth_identify_long_presented_key_not_per_key_work_wave159() {
+        // Wave 159 batch B: identify runs under the
+        // auth-pair lock on every surface, and the
+        // constant-time compare folded over the longer
+        // input per configured key, so one
+        // unauthenticated herd member presenting a
+        // header-sized key multiplied its length by
+        // the key count inside the lock every other
+        // auth check (and reload) queues behind. The
+        // presented value must be reduced once, not
+        // re-folded per key.
+        let auth = Auth::from_keys((0..128).map(|i| format!("sk-{i}")).collect());
+        let presented = "x".repeat(1_000_000);
+        let started = Instant::now();
+        assert_eq!(auth.identify(Some(&presented)), None);
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "identify took {:?} for a 1MB presented key over 128 keys",
+            started.elapsed()
+        );
+        // The real keys still identify, first match wins.
+        assert_eq!(auth.identify(Some("sk-127")), Some(Some(127)));
     }
 
     fn per_key_caps(
