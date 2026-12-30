@@ -2001,6 +2001,26 @@ impl SqliteStore {
         self.crud_storage_timeout + self.crud_storage_timeout / 2
     }
 
+    /// Caller deadline for a synchronous `*_by` CRUD
+    /// call (wave 155 batch B): the lock deadline plus
+    /// half the budget *remaining to it at entry* as
+    /// execution grace, the shape the proxy forms took
+    /// in wave 154 and the server's caller bound
+    /// (`remaining + remaining / 2`) already used. The
+    /// plain forms delegate with a fresh CRUD deadline,
+    /// so their grace is unchanged (half the CRUD
+    /// bound); a shared mutation deadline nearly spent
+    /// by its preservation read no longer grants the
+    /// write a fresh fixed half-CRUD busy wait past
+    /// the caller's 503, holding the connection mutex
+    /// and landing unpublished. Computed at entry,
+    /// before the lock wait, so a lock acquired late
+    /// inside the deadline keeps the grace the caller
+    /// is still waiting out.
+    fn crud_caller_deadline(deadline: Instant) -> Instant {
+        deadline + deadline.saturating_duration_since(Instant::now()) / 2
+    }
+
     /// [`Self::prune_expired_usage_at`] as of the wall clock,
     /// through the clock-skew guard (see `PruneClock`): a
     /// forward wall-clock jump clamps to monotonic elapsed time
@@ -4254,12 +4274,13 @@ impl ComboStore for SqliteStore {
     }
 
     fn list_combos_by(&self, deadline: Instant) -> StorageResult<Vec<RuntimeCombo>> {
+        let caller_deadline = Self::crud_caller_deadline(deadline);
         let conn = self.lock_conn_crud_by(deadline, "combos load")?;
         // Execution grace past the lock deadline is half
-        // the CRUD bound (wave 110 caller shape); cap the
+        // the budget remaining at entry (wave 110 caller
+        // shape, wave 155 shared deadline); cap the
         // external-lock busy wait at it (wave 151).
-        let _busy_guard = busy_timeout_until(&conn, deadline + self.crud_storage_timeout / 2)
-            .map_err(StorageError::from)?;
+        let _busy_guard = busy_timeout_until(&conn, caller_deadline).map_err(StorageError::from)?;
         let mut stmt = conn
             .prepare_cached("SELECT payload FROM combos ORDER BY name")
             .map_err(sqlite_err)?;
@@ -4283,12 +4304,13 @@ impl ComboStore for SqliteStore {
     fn upsert_combo_by(&self, combo: &RuntimeCombo, deadline: Instant) -> StorageResult<()> {
         let mut full: Combo = combo.clone().into();
         let now = now_secs();
+        let caller_deadline = Self::crud_caller_deadline(deadline);
         let conn = self.lock_conn_crud_by(deadline, "combo save")?;
         // Execution grace past the lock deadline is half
-        // the CRUD bound (wave 110 caller shape); cap the
+        // the budget remaining at entry (wave 110 caller
+        // shape, wave 155 shared deadline); cap the
         // external-lock busy wait at it (wave 151).
-        let _busy_guard = busy_timeout_until(&conn, deadline + self.crud_storage_timeout / 2)
-            .map_err(StorageError::from)?;
+        let _busy_guard = busy_timeout_until(&conn, caller_deadline).map_err(StorageError::from)?;
         if full.created_at.is_none() {
             // An edit that does not carry created_at preserves the
             // stored one instead of resetting it to now.
@@ -4303,8 +4325,7 @@ impl ComboStore for SqliteStore {
         // as "absent"; re-cap before the write so it
         // cannot stack a second busy wait past the
         // caller deadline (wave 152 batch B).
-        recap_busy_timeout(&conn, Some(deadline + self.crud_storage_timeout / 2))
-            .map_err(StorageError::from)?;
+        recap_busy_timeout(&conn, Some(caller_deadline)).map_err(StorageError::from)?;
         conn.execute(
             "INSERT INTO combos (name, payload) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET payload = ?2",
@@ -4322,12 +4343,13 @@ impl ComboStore for SqliteStore {
     }
 
     fn delete_combo_by(&self, name: &str, deadline: Instant) -> StorageResult<bool> {
+        let caller_deadline = Self::crud_caller_deadline(deadline);
         let conn = self.lock_conn_crud_by(deadline, "combo delete")?;
         // Execution grace past the lock deadline is half
-        // the CRUD bound (wave 110 caller shape); cap the
+        // the budget remaining at entry (wave 110 caller
+        // shape, wave 155 shared deadline); cap the
         // external-lock busy wait at it (wave 151).
-        let _busy_guard = busy_timeout_until(&conn, deadline + self.crud_storage_timeout / 2)
-            .map_err(StorageError::from)?;
+        let _busy_guard = busy_timeout_until(&conn, caller_deadline).map_err(StorageError::from)?;
         let changed = conn
             .execute("DELETE FROM combos WHERE name = ?1", [name])
             .map_err(sqlite_err)?;
@@ -4344,12 +4366,13 @@ impl ProviderStore for SqliteStore {
     }
 
     fn list_providers_by(&self, deadline: Instant) -> StorageResult<Vec<RuntimeProvider>> {
+        let caller_deadline = Self::crud_caller_deadline(deadline);
         let conn = self.lock_conn_crud_by(deadline, "providers load")?;
         // Execution grace past the lock deadline is half
-        // the CRUD bound (wave 110 caller shape); cap the
+        // the budget remaining at entry (wave 110 caller
+        // shape, wave 155 shared deadline); cap the
         // external-lock busy wait at it (wave 151).
-        let _busy_guard = busy_timeout_until(&conn, deadline + self.crud_storage_timeout / 2)
-            .map_err(StorageError::from)?;
+        let _busy_guard = busy_timeout_until(&conn, caller_deadline).map_err(StorageError::from)?;
         list_providers_conn(&conn).map_err(StorageError::from)
     }
 
@@ -4363,12 +4386,13 @@ impl ProviderStore for SqliteStore {
         deadline: Instant,
     ) -> StorageResult<()> {
         let mut full: Provider = provider.clone().into();
+        let caller_deadline = Self::crud_caller_deadline(deadline);
         let conn = self.lock_conn_crud_by(deadline, "provider save")?;
         // Execution grace past the lock deadline is half
-        // the CRUD bound (wave 110 caller shape); cap the
+        // the budget remaining at entry (wave 110 caller
+        // shape, wave 155 shared deadline); cap the
         // external-lock busy wait at it (wave 151).
-        let _busy_guard = busy_timeout_until(&conn, deadline + self.crud_storage_timeout / 2)
-            .map_err(StorageError::from)?;
+        let _busy_guard = busy_timeout_until(&conn, caller_deadline).map_err(StorageError::from)?;
         // Unspecified fields preserve the stored row: an upsert that
         // does not mention `enabled` must not resurrect a disabled
         // provider, and one without a health stamp must not wipe it.
@@ -4384,8 +4408,7 @@ impl ProviderStore for SqliteStore {
         }
         let payload = serde_json::to_string(&full)
             .map_err(|e| StorageError::Sqlite(format!("cannot encode provider: {e}")))?;
-        recap_busy_timeout(&conn, Some(deadline + self.crud_storage_timeout / 2))
-            .map_err(StorageError::from)?;
+        recap_busy_timeout(&conn, Some(caller_deadline)).map_err(StorageError::from)?;
         conn.execute(
             "INSERT INTO providers (id, payload) VALUES (?1, ?2)
              ON CONFLICT(id) DO UPDATE SET payload = ?2",
@@ -4403,12 +4426,13 @@ impl ProviderStore for SqliteStore {
     }
 
     fn delete_provider_by(&self, id: &str, deadline: Instant) -> StorageResult<bool> {
+        let caller_deadline = Self::crud_caller_deadline(deadline);
         let conn = self.lock_conn_crud_by(deadline, "provider delete")?;
         // Execution grace past the lock deadline is half
-        // the CRUD bound (wave 110 caller shape); cap the
+        // the budget remaining at entry (wave 110 caller
+        // shape, wave 155 shared deadline); cap the
         // external-lock busy wait at it (wave 151).
-        let _busy_guard = busy_timeout_until(&conn, deadline + self.crud_storage_timeout / 2)
-            .map_err(StorageError::from)?;
+        let _busy_guard = busy_timeout_until(&conn, caller_deadline).map_err(StorageError::from)?;
         let changed = conn
             .execute("DELETE FROM providers WHERE id = ?1", [id])
             .map_err(sqlite_err)?;
@@ -8052,6 +8076,179 @@ mod tests {
             .get_proven_model_keys_by(Instant::now() + Duration::from_secs(2))
             .await
             .is_ok());
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Wave 155 batch B: wave 154 gave one admin
+    /// mutation one shared deadline (preservation read
+    /// plus write), and the proxy forms cap their
+    /// external busy wait at half the budget *remaining*
+    /// to it. The synchronous provider/combo `*_by`
+    /// forms kept the plain form's grace arithmetic:
+    /// busy wait until `deadline + crud_timeout / 2`,
+    /// a fixed extra 5s in production whatever the
+    /// shared deadline had left. A preservation read
+    /// (or DNS validation) that spent nearly the whole
+    /// budget left the write's caller bound at
+    /// remaining + remaining/2 (the retryable 503 the
+    /// handler answers), while the write itself
+    /// busy-waited an external lock for up to 5s past
+    /// the deadline holding the connection mutex, then
+    /// landed unpublished after the mutation lock had
+    /// moved on. The health/providers gated list had
+    /// the same hold past its cold deadline. Here the
+    /// shared deadline is shrunk to 200ms with the
+    /// production CRUD bound standing, and the external
+    /// lock releases at 600ms: past the caller grace
+    /// (300ms), inside the old fixed grace.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_lock_shared_deadline_busy_grace_wave155() {
+        let (path, dir) = temp_db("wave155-shared-deadline-busy");
+        let store = Arc::new(SqliteStore::open_sync(&path).unwrap());
+        let provider = RuntimeProvider {
+            id: "late".into(),
+            display_name: None,
+            base_url: "https://example.test/v1".into(),
+            format: None,
+            auth_scheme: None,
+            auth_secret: None,
+            api_keys: vec![],
+            key_strategy: None,
+            headers: vec![],
+            models: vec![],
+            passthrough: false,
+            billing: None,
+            data_policy: None,
+            enabled: Some(true),
+            last_health_check: None,
+        };
+        let combo = RuntimeCombo {
+            name: "late-combo".into(),
+            models: vec!["late/m".into()],
+            ..Default::default()
+        };
+        let lock_externally = |path: &str| {
+            let locker = rusqlite::Connection::open(path).unwrap();
+            locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                locker.execute_batch("ROLLBACK").unwrap();
+            })
+        };
+        // Provider upsert by a nearly-spent shared
+        // deadline: errors inside the caller grace and
+        // lands nothing after the external lock clears.
+        let releaser = lock_externally(&path);
+        let write_store = store.clone();
+        let write_provider = provider.clone();
+        let started = std::time::Instant::now();
+        let write = std::thread::spawn(move || {
+            write_store
+                .upsert_provider_by(&write_provider, Instant::now() + Duration::from_millis(200))
+        });
+        let result = write.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "provider write answers inside the shared caller grace: {:?}",
+            started.elapsed()
+        );
+        assert!(result.is_err(), "externally locked provider write errors");
+        releaser.join().unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            store.list_providers().unwrap().is_empty(),
+            "provider write landed no late upsert after its caller gave up"
+        );
+        // Combo upsert, same shape.
+        let releaser = lock_externally(&path);
+        let write_store = store.clone();
+        let write_combo = combo.clone();
+        let started = std::time::Instant::now();
+        let write = std::thread::spawn(move || {
+            write_store.upsert_combo_by(&write_combo, Instant::now() + Duration::from_millis(200))
+        });
+        let result = write.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "combo write answers inside the shared caller grace: {:?}",
+            started.elapsed()
+        );
+        assert!(result.is_err(), "externally locked combo write errors");
+        releaser.join().unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            store.list_combos().unwrap().is_empty(),
+            "combo write landed no late upsert after its caller gave up"
+        );
+        // Deletes by a nearly-spent deadline: seed both
+        // rows, then each delete must error inside the
+        // grace and leave its row standing.
+        store.upsert_provider(&provider).unwrap();
+        store.upsert_combo(&combo).unwrap();
+        for what in ["provider", "combo"] {
+            let releaser = lock_externally(&path);
+            let write_store = store.clone();
+            let started = std::time::Instant::now();
+            let write = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                match what {
+                    "provider" => write_store.delete_provider_by("late", deadline),
+                    _ => write_store.delete_combo_by("late-combo", deadline),
+                }
+            });
+            let result = write.join().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "{what} delete answers inside the shared caller grace: {:?}",
+                started.elapsed()
+            );
+            assert!(result.is_err(), "externally locked {what} delete errors");
+            releaser.join().unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert_eq!(store.list_providers().unwrap().len(), 1, "no late delete");
+        assert_eq!(store.list_combos().unwrap().len(), 1, "no late delete");
+        // Gated list by a cold deadline (health/providers
+        // page): in the supported rollback-journal
+        // fallback (WAL readers never block) an EXCLUSIVE
+        // external lock blocks the read itself; it must
+        // error inside the grace instead of holding the
+        // connection mutex and the one-list permit past
+        // the cold bound.
+        {
+            let conn = store.conn.lock();
+            let mode: String = conn
+                .pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete", "rollback-journal fallback stands");
+        }
+        let locker = rusqlite::Connection::open(&path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            locker.execute_batch("ROLLBACK").unwrap();
+        });
+        let list_store = store.clone();
+        let started = std::time::Instant::now();
+        let list = std::thread::spawn(move || {
+            list_store.list_providers_by(Instant::now() + Duration::from_millis(200))
+        });
+        let result = list.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "gated list answers inside the shared caller grace: {:?}",
+            started.elapsed()
+        );
+        assert!(result.is_err(), "externally locked provider list errors");
+        releaser.join().unwrap();
+        // Recovery: uncontended writes land normally.
+        assert!(store
+            .delete_provider_by("late", Instant::now() + Duration::from_secs(2))
+            .unwrap());
+        assert!(store
+            .delete_combo_by("late-combo", Instant::now() + Duration::from_secs(2))
+            .unwrap());
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
