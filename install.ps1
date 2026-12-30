@@ -226,6 +226,11 @@ if ($env:VIBE_ROUTER_BASE_URL) {
         # port is numeric, so a leading-zero default
         # port (:0443, :080) is the same GitHub asset;
         # normalize its leading zeros before judging.
+        # Wave 159 batch C (install.sh parity): an
+        # empty port (github.com:/) is the scheme
+        # default, the same asset again; strip it
+        # before judging.
+        $BaseAuthority = $BaseAuthority -replace ':$', ''
         if ($BaseAuthority -match '^(.*):0+([0-9]+)$') {
             $BaseAuthority = $Matches[1] + ':' + $Matches[2]
         }

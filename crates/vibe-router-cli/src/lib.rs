@@ -22496,6 +22496,243 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status
     }
 
     #[test]
+    fn first_touch_wave159_proof_price_cost_meets_demo_failovers_installer_empty_port() {
+        // Wave 159 batch C: the cost figure met its
+        // header/body twins and the usage row, but
+        // never the catalog price that produced it.
+        // A priced catalog entry (prompt/completion
+        // micros per million tokens) beside usage
+        // tokens states the cost exactly (combined
+        // numerator, half-up), yet a canned stub
+        // stating cost 999, or 0 on a priced model,
+        // on any surface scored proof 9/9. The demo
+        // twin: the demo config is known exactly, so
+        // each beat's failover count is known exactly
+        // (combo beats fail over once past the 503
+        // primary; direct and round-robin beats never
+        // fail over), yet no beat asserted it. The
+        // installer twin: an empty port
+        // (github.com:/...) is the scheme default to
+        // curl, so that spelling of the explicit
+        // GitHub v0.1.0 base evaded the by-name
+        // refusal and downloaded; a doubled
+        // trailing-dot host evaded install.sh too.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave159");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; wfmt=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; -w) wfmt=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+now=$(date +%s); start=$((now - 60))
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+price='"free":false,"price_micros":{"prompt":1000000,"completion":2000000}'
+[ "$PROOF_STUB_MODE" = free_cost ] && price='"free":true,"price_micros":{"prompt":0,"completion":0}'
+models="{\"object\":\"list\",\"data\":[{\"id\":\"m\",\"object\":\"model\",\"tier\":\"strong\",\"latency_p50_ms\":1,$price},{\"id\":\"stub/m\",\"object\":\"model\",\"tier\":\"strong\",\"latency_p50_ms\":1,$price}]}"
+ccost=7; rcost=7; mcost=7; scost=7; ucost=7
+case "$PROOF_STUB_MODE" in
+  completion_cost) ccost=999; ucost=999 ;;
+  responses_cost) rcost=0 ;;
+  messages_cost) mcost=999 ;;
+  stream_cost) scost=999 ;;
+  usage_cost) ccost=absent; ucost=999 ;;
+  free_cost) ccost=999; ucost=999 ;;
+esac
+cost_block() {
+  case "$1" in
+    absent) printf '' ;;
+    7) printf ',"cost_micros":7,"cost":0.000007' ;;
+    *) printf ',"cost_micros":%s,"cost":0.000%s' "$1" "$1" ;;
+  esac
+}
+completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6$(cost_block $ccost)}}"
+responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$now,\"completed_at\":$now,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6$(cost_block $rcost)}}"
+messages="{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"content\":[{\"type\":\"text\",\"text\":\"OK\"}],\"usage\":{\"input_tokens\":5,\"output_tokens\":1$(cost_block $mcost)}}"
+health_live='{"status":"ok"}'
+health_ready="{\"status\":\"ok\",\"started_at_unix\":$start}"
+usage="{\"rows\":[{\"request_id\":\"req-1\",\"status\":200,\"error_code\":null,\"requested_model\":\"m\",\"served_model\":\"stub/m\",\"operation\":\"chat\",\"provider\":\"stub\",\"prompt_tokens\":5,\"completion_tokens\":1,\"cost_micros\":$ucost}]}"
+stream="data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6$(cost_block $scost)}}
+
+data: [DONE]
+
+"
+rid="req-1"; surface=plain; cost_hdr=""
+case "$url" in
+  */v1/responses) rid="req-2"; surface=responses; cost_hdr=$rcost ;;
+  */v1/messages) rid="req-3"; surface=messages; cost_hdr=$mcost ;;
+  */v1/chat/completions) case "$body" in *stream*) rid="req-4"; surface=stream ;; *) surface=chat; cost_hdr=$ccost ;; esac ;;
+esac
+ctype='application/json'
+[ "$surface" = stream ] && ctype='text/event-stream'
+extra=""
+if [ "$surface" != plain ]; then
+  extra="x-vibe-router-served-model: stub/m\r\nx-vr-served-model: stub/m\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\nx-vibe-router-cache: MISS\r\nx-vr-cache: MISS\r\nx-vibe-router-latency-ms: 1\r\nx-vr-latency-ms: 1\r\n"
+  if [ -n "$cost_hdr" ] && [ "$cost_hdr" != absent ]; then
+    extra="${extra}x-vibe-router-cost-micros: $cost_hdr\r\nx-vr-cost-micros: $cost_hdr\r\n"
+  fi
+fi
+if [ -n "$hdrs" ]; then
+  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: %s\r\nx-request-id: %s\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra\r\n" "$ctype" "$rid" "$rid" > "$hdrs"
+fi
+case "$url" in
+  */health/live) out=$health_live;;
+  */health/ready) out=$health_ready;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+status_out='200'
+case "$wfmt" in *time_total*) status_out='200 0.001';; esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status_out"; else printf '%s\n%s' "$out" "$status_out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest_priced");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest priced cost proof still passes 9/9: {text}"
+        );
+        for (mode, fail) in [
+            ("completion_cost", "FAIL completion"),
+            ("responses_cost", "FAIL responses"),
+            ("messages_cost", "FAIL messages"),
+            ("stream_cost", "FAIL stream"),
+            ("usage_cost", "FAIL usage row"),
+            ("free_cost", "FAIL completion"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(fail),
+                "{mode} must fail with \"{fail}\": {text}"
+            );
+        }
+        // Installer twin: an empty port (and a doubled
+        // trailing-dot host) is the same GitHub v0.1.0
+        // base and refuses by name pre-download.
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_installer = |base: &str| {
+            std::fs::remove_file(&log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        ibin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            (
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                log.exists(),
+            )
+        };
+        for base in [
+            "https://github.com:/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "http://github.com:/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://www.github.com:/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://user@github.com:/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.com.:/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.com../ChukarAI/Vibe_Router/releases/download/v0.1.0",
+        ] {
+            let (text, downloaded) = run_installer(base);
+            assert!(
+                text.contains("v0.1.0 predates the installer assets") && !downloaded,
+                "installer base {base} must refuse v0.1.0 pre-download: {text}"
+            );
+        }
+        // A genuine mirror base still downloads, empty
+        // port spelling included.
+        let (text, downloaded) =
+            run_installer("https://mirror.example:/ChukarAI/Vibe_Router/releases/download/v0.1.0");
+        assert!(
+            downloaded && !text.contains("predates the installer assets"),
+            "mirror base still installs: {text}"
+        );
+        // install.ps1 twin (static: no PowerShell here).
+        let ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            ps1.contains("-replace ':$', ''"),
+            "install.ps1 normalizes an empty port"
+        );
+        // demo.sh twin (static): every beat asserts its
+        // exact failover count.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.matches("assert_failovers 1").count() >= 5
+                && demo.matches("assert_failovers 0").count() >= 3,
+            "demo beats assert exact failover counts"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn docker_fresh_start_entrypoint_creates_open_default_config() {
         // Wave 80 batch C: the documented fresh Docker run
         // exited — the image passed an explicit

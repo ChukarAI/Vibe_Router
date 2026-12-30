@@ -1711,6 +1711,17 @@ header() { grep -i "^x-vibe-router-$1:" "$2" | tr -d '\r' | awk '{print $2}'; }
 assert_cost_zero() {
     [ "$(header cost-micros "$HDRS")" = "0" ] || fail "expected x-vibe-router-cost-micros: 0 (priced-free mock), got '$(header cost-micros "$HDRS")'"
 }
+# Wave 159 batch C: the demo config is known
+# exactly, so each beat's failover count is known
+# exactly - combo beats fail over once past the
+# always-503 primary, direct/round-robin/cache
+# beats never fail over - yet no beat asserted
+# the figure, so a failovers count of 0 on a
+# failover beat (or 999 on a direct beat)
+# completed the demo beside the right provider.
+assert_failovers() { # $1 = exact expected count
+    [ "$(header failovers "$HDRS")" = "$1" ] || fail "expected x-vibe-router-failovers: $1, got '$(header failovers "$HDRS")'"
+}
 content_of() {
     python3 -c '
 import json, os, sys
@@ -1979,6 +1990,7 @@ assert_content "$BODY" "mock-backup" demo
 assert_ctype application/json
 assert_headers_clean chat
 assert_cost_zero
+assert_failovers 1
 
 beat "6. Same combo request again: still MISS, by design"
 BODY="$(completion demo "$HDRS")"
@@ -1994,6 +2006,7 @@ echo "  A fallback-served answer is never cached under the combo name,"
 echo "  so the primary is never replayed past once it recovers (it is"
 echo "  retried after its failure cooldown, not masked by a stale hit)."
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback answer must not be cached"
+assert_failovers 1
 assert_ctype application/json
 assert_headers_clean chat
 
@@ -2004,6 +2017,7 @@ assert_content "$BODY" "mock-backup" mock-backup/demo-model
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected direct serve by mock-backup"
 [ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected served-model mock-backup/demo-model"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "first direct request should MISS"
+assert_failovers 0
 assert_ctype application/json
 assert_headers_clean chat
 assert_cost_zero
@@ -2013,6 +2027,7 @@ echo "  content:  $(printf '%s' "$BODY" | content_of)"
 assert_content "$BODY" "mock-backup" mock-backup/demo-model
 [ "$(header provider "$HDRS")" = "cache" ] || fail "expected cache serve to state provider cache"
 [ "$(header cache "$HDRS")" = "HIT" ] || fail "repeat direct request should HIT the cache"
+assert_failovers 0
 [ "$(header served-model "$HDRS")" = "cache" ] || fail "expected cache serve to state served-model cache"
 assert_ctype application/json
 assert_headers_clean chat
@@ -2339,6 +2354,7 @@ assert_headers_clean stream
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected stream failover to mock-backup"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback stream must not be cached"
 [ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected stream served-model mock-backup/demo-model"
+assert_failovers 1
 
 beat "9. Anthropic surface: POST /v1/messages with the same combo"
 python3 -c 'import time; print(time.time())' > "$DEMO_BEAT_START_FILE"
@@ -2532,6 +2548,7 @@ assert_headers_clean messages
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected messages failover to mock-backup"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback messages answer must not be cached"
 [ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected messages served-model mock-backup/demo-model"
+assert_failovers 1
 assert_cost_zero
 
 beat "10. Round-robin combo \"demo-round-robin\": backup and peer alternate per success (sticky_limit = 1)"
@@ -2545,6 +2562,7 @@ for i in 1 2 3 4; do
     echo "  request $i: provider: $(header provider "$HDRS")   combo-strategy: $(header combo-strategy "$HDRS")   cache: $(header cache "$HDRS")"
     [ "$(header combo-strategy "$HDRS")" = "round_robin" ] || fail "round-robin combo must state x-vibe-router-combo-strategy: round_robin"
     [ "$(header cache "$HDRS")" = "MISS" ] || fail "distinct prompts must not cache-hit during the rotation beat"
+    assert_failovers 0
     assert_content "$BODY" "$(header provider "$HDRS")" demo-round-robin
     assert_ctype application/json
     assert_headers_clean chat
@@ -2654,6 +2672,7 @@ echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected embeddings failover to mock-backup"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback embeddings answer must not be cached"
 [ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected embeddings served-model mock-backup/demo-model"
+assert_failovers 1
 assert_ctype application/json
 assert_headers_clean chat
 assert_cost_zero

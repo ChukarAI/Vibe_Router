@@ -819,6 +819,10 @@ if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
       # leading-zero default port (:0443, :080) is
       # the same GitHub asset and evaded the refusal
       # below; normalize its leading zeros first.
+      # Wave 159 batch C: an empty port (github.com:/)
+      # is the scheme default to curl, the same asset
+      # again; strip it before judging.
+      base_authority="${base_authority%:}"
       case "$base_authority" in
         *:[0-9]*)
           base_port="${base_authority##*:}"
@@ -837,7 +841,9 @@ if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
         https:*:443) base_authority="${base_authority%:443}" ;;
         http:*:80) base_authority="${base_authority%:80}" ;;
       esac
-      base_authority="${base_authority%.}"
+      while case "$base_authority" in *.) true ;; *) false ;; esac; do
+        base_authority="${base_authority%.}"
+      done
       base_resolved=""
       base_rest="$base_path"
       while [ -n "$base_rest" ]; do

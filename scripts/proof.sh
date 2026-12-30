@@ -1950,6 +1950,7 @@ if _total is not None and len(_sides) == 1 \
 # entry the catalog step listed; an absent header
 # or an unlisted catalog stays tolerated.
 CATALOG_IDS="[]"
+CATALOG_PRICES="{}"
 CATALOG_CREATED=""
 served_in_catalog() { # headers in $HDRS
   CATALOG_IDS_VALUE="$CATALOG_IDS" python3 - "$HDRS" <<'PYEOF'
@@ -1969,6 +1970,71 @@ for line in raw.splitlines():
         served = value.strip()
         if served and served != "cache" and served not in ids:
             sys.exit(1)
+PYEOF
+}
+
+# Wave 159 batch C: the cost figure met its
+# header/body twins and the usage row, but never
+# the catalog price that produced it. A priced
+# catalog entry states prompt/completion micros
+# per million tokens, so beside stated usage
+# tokens the cost is exact (combined numerator,
+# half-up, the storage Rates formula), yet a
+# stub stating cost 999, or 0 on a priced model,
+# scored 9/9 on every surface. The served
+# candidate's catalog price judges (the requested
+# model's when no served-model states); a cache
+# HIT states a true 0 whatever the price, stated
+# cache-read/creation tokens price at cache
+# rates the catalog does not state, and an
+# absent price/cost/token figure stays tolerated
+# like every absent figure.
+priced_cost_ok() { # $1 prompt $2 completion $3 body cost $4 header cost $5 cache tokens
+  CATALOG_PRICES_VALUE="$CATALOG_PRICES" PROOF_MODEL_VALUE="$MODEL" python3 - "$HDRS" "$1" "$2" "$3" "$4" "${5:-}" <<'PYEOF'
+import json, os, sys
+try:
+    prices = json.loads(os.environ.get(
+        "CATALOG_PRICES_VALUE") or "{}")
+    raw = open(sys.argv[1], encoding="utf-8",
+               errors="replace").read()
+except Exception:
+    sys.exit(0)
+if not prices:
+    sys.exit(0)
+served = None
+cache = None
+for line in raw.splitlines():
+    name, sep, value = line.partition(":")
+    if not sep:
+        continue
+    name = name.strip().lower()
+    if name == "x-vibe-router-served-model" \
+            and served is None:
+        served = value.strip()
+    if name == "x-vibe-router-cache" and cache is None:
+        cache = value.strip()
+if cache == "HIT":
+    sys.exit(0)
+key = served if served and served != "cache" \
+    else os.environ.get("PROOF_MODEL_VALUE")
+price = prices.get(key)
+if not (isinstance(price, list) and len(price) == 2
+        and all(type(x) is int and x >= 0
+                for x in price)):
+    sys.exit(0)
+prompt, completion = sys.argv[2], sys.argv[3]
+cost = sys.argv[4] if sys.argv[4].isdigit() \
+    else sys.argv[5]
+cache_tokens = sys.argv[6]
+if not (prompt.isdigit() and completion.isdigit()
+        and cost.isdigit()):
+    sys.exit(0)
+if cache_tokens.isdigit() and int(cache_tokens) > 0:
+    sys.exit(0)
+expected = (int(prompt) * price[0]
+            + int(completion) * price[1]
+            + 500000) // 1000000
+sys.exit(0 if int(cost) == expected else 1)
 PYEOF
 }
 
@@ -3543,6 +3609,7 @@ except Exception:
     print("False")
 ')"
   CATALOG_IDS="$(printf '%s' "$BODY" | json_get "json.dumps([m['id'] for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str)]) if isinstance(d,dict) and isinstance(d.get('data'),list) else '[]'")"
+  CATALOG_PRICES="$(printf '%s' "$BODY" | json_get "json.dumps({m['id']: [m['price_micros']['prompt'], m['price_micros']['completion']] for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str) and isinstance(m.get('price_micros'),dict) and type(m['price_micros'].get('prompt')) is int and type(m['price_micros'].get('completion')) is int}) if isinstance(d,dict) and isinstance(d.get('data'),list) else '{}'")"
   CATALOG_CREATED="$(printf '%s' "$BODY" | json_get "next((m['created'] for m in d.get('data',[]) if isinstance(m,dict) and type(m.get('created')) is int), '') if isinstance(d,dict) and isinstance(d.get('data'),list) else ''")"
   BODY_STAMP="$(printf '%s' "$BODY" | json_get "max([m['observed_limit']['observed_at_ms'] // 1000 for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('observed_limit'),dict) and type(m['observed_limit'].get('observed_at_ms')) is int] or ['']) if isinstance(d,dict) and isinstance(d.get('data'),list) else ''")"
   BODY_STAMP_KIND="refresh"
@@ -3674,6 +3741,8 @@ if [ "$STATUS" = 200 ]; then
   if [ -n "$COST_HDR" ] && [ -n "$USAGE_COST" ] && [ "$USAGE_COST" != None ] && [ "$COST_HDR" != "$USAGE_COST" ]; then
     COST_OK=0
   fi
+  COMP_CACHE_TOKENS="$(printf '%s' "$BODY" | json_get "sum(v for v in [d.get('usage',{}).get('cache_read_input_tokens'), d.get('usage',{}).get('cache_creation_input_tokens'), (d.get('usage',{}).get('prompt_tokens_details') or {}).get('cached_tokens') if isinstance(d.get('usage',{}).get('prompt_tokens_details'),dict) else None, (d.get('usage',{}).get('prompt_tokens_details') or {}).get('cache_write_tokens') if isinstance(d.get('usage',{}).get('prompt_tokens_details'),dict) else None] if type(v) is int) if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  priced_cost_ok "$COMP_PROMPT" "$COMP_COMPLETION" "$USAGE_COST" "$COST_HDR" "$COMP_CACHE_TOKENS" || COST_OK=0
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
   if has_text "$CONTENT" && [ -n "$SERVED" ] && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | chat_usage_ok && served_in_catalog && headers_ok application/json chat "$(printf '%s' "$BODY" | wc -c)" && normalized_ok chat; then
@@ -3756,8 +3825,12 @@ if [ "$STATUS" = 200 ]; then
   stamps_meet "$COMP_CREATED" "$RESP_COMPLETED" 3 || RESP_MEET=0
   RESP_COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   RESP_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  RESP_PROMPT="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('input_tokens') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  RESP_COMPLETION="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('output_tokens') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  RESP_CACHE_TOKENS="$(printf '%s' "$BODY" | json_get "sum(v for v in [d.get('usage',{}).get('cache_read_input_tokens'), d.get('usage',{}).get('cache_creation_input_tokens'), (d.get('usage',{}).get('input_tokens_details') or {}).get('cached_tokens') if isinstance(d.get('usage',{}).get('input_tokens_details'),dict) else None, (d.get('usage',{}).get('input_tokens_details') or {}).get('cache_write_tokens') if isinstance(d.get('usage',{}).get('input_tokens_details'),dict) else None] if type(v) is int) if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COST_OK=1
   if [ -n "$RESP_COST_HDR" ] && [ -n "$RESP_COST" ] && [ "$RESP_COST" != None ] && [ "$RESP_COST_HDR" != "$RESP_COST" ]; then COST_OK=0; fi
+  priced_cost_ok "$RESP_PROMPT" "$RESP_COMPLETION" "$RESP_COST" "$RESP_COST_HDR" "$RESP_CACHE_TOKENS" || COST_OK=0
   has_text "$TEXT" && [ "$COST_OK" = 1 ] && [ "$RESP_MEET" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok responses && served_in_catalog && headers_ok application/json responses "$(printf '%s' "$BODY" | wc -c)" && normalized_ok responses && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
@@ -3803,8 +3876,12 @@ if [ "$STATUS" = 200 ]; then
   TEXT="$(printf '%s' "$BODY" | json_get "(lambda vis: ''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and vis(d.get('stop_sequence')) and d.get('_vibe_stated_prompt') is None and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and d['usage'].get('cost_details') is None and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens','cost_micros')) and all(d['usage'].get(k) is None or d['usage'].get(k) > 0 for k in ('input_tokens','output_tokens')) and (d['usage'].get('input_tokens') is None or d['usage'].get('input_tokens') <= 1000000) and (d['usage'].get('output_tokens') is None or d['usage'].get('output_tokens') <= 512) and all(d['usage'].get(k) is None or d['usage'].get(k) <= 1000000 for k in ('cache_read_input_tokens','cache_creation_input_tokens')) and (d['usage'].get('cost_micros') is None or d['usage'].get('cost_micros') <= 1000000000000) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and (d['usage'].get('cache_creation') is None or (isinstance(d['usage'].get('cache_creation'),dict) and all(d['usage']['cache_creation'].get(k) is None or (type(d['usage']['cache_creation'].get(k)) is int and d['usage']['cache_creation'].get(k) >= 0) for k in ('ephemeral_5m_input_tokens','ephemeral_1h_input_tokens')))) and d['usage'].get('service_tier') in (None,'standard','priority') and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1) and not (isinstance(d['usage'].get('cache_creation'),dict) and type(d['usage'].get('cache_creation_input_tokens')) is int and type(d['usage']['cache_creation'].get('ephemeral_5m_input_tokens')) is int and type(d['usage']['cache_creation'].get('ephemeral_1h_input_tokens')) is int and d['usage']['cache_creation'].get('ephemeral_5m_input_tokens') + d['usage']['cache_creation'].get('ephemeral_1h_input_tokens') != d['usage'].get('cache_creation_input_tokens')))) and d.get('type')=='message' and d.get('role')=='assistant' and isinstance(d.get('content'),list) and all(isinstance(b,dict) and b.get('type') in ('text','thinking','redacted_thinking','tool_use','server_tool_use','web_search_tool_result','web_fetch_tool_result','code_execution_tool_result','bash_code_execution_tool_result','text_editor_code_execution_tool_result','tool_search_tool_result','mcp_tool_use','mcp_tool_result','container_upload','compaction') and not b.get('error') and (b.get('type') != 'text' or isinstance(b.get('text'),str)) and (b.get('thinking') is None or isinstance(b.get('thinking'),str)) and (b.get('type') != 'tool_use' or ((b.get('id') is None or (vis(b.get('id')) and b.get('id') != '')) and (b.get('name') is None or (vis(b.get('name')) and b.get('name') != '')) and (b.get('input') is None or isinstance(b.get('input'),dict)))) for b in d.get('content',[])) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() in ('end_turn','stop_sequence','tool_use'))) and (not d.get('stop_sequence') or d.get('stop_reason') == 'stop_sequence') and (d.get('stop_reason') is None or d.get('stop_reason').strip().lower() != 'tool_use' or any(isinstance(b,dict) and b.get('type')=='tool_use' for b in d.get('content',[]))) and (d.get('stop_reason') is None or d.get('stop_reason').strip().lower() != 'stop_sequence' or bool(d.get('stop_sequence'))) else '')(lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
   MSG_COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   MSG_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  MSG_PROMPT="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('input_tokens') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  MSG_COMPLETION="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('output_tokens') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  MSG_CACHE_TOKENS="$(printf '%s' "$BODY" | json_get "sum(v for v in [d.get('usage',{}).get('cache_read_input_tokens'), d.get('usage',{}).get('cache_creation_input_tokens')] if type(v) is int) if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COST_OK=1
   if [ -n "$MSG_COST_HDR" ] && [ -n "$MSG_COST" ] && [ "$MSG_COST" != None ] && [ "$MSG_COST_HDR" != "$MSG_COST" ]; then COST_OK=0; fi
+  priced_cost_ok "$MSG_PROMPT" "$MSG_COMPLETION" "$MSG_COST" "$MSG_COST_HDR" "$MSG_CACHE_TOKENS" || COST_OK=0
   has_text "$TEXT" && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok messages && served_in_catalog && headers_ok application/json messages "$(printf '%s' "$BODY" | wc -c)" && normalized_ok messages && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
@@ -4356,11 +4433,59 @@ BODY_STAMP="$STREAM_CREATED"; BODY_STAMP_KIND="inference"
 STREAM_MEET=1
 stamps_meet "$COMP_CREATED" "$STREAM_CREATED" 4 || STREAM_MEET=0
 stamps_meet "$RESP_CREATED" "$STREAM_CREATED" 3 || STREAM_MEET=0
+STREAM_USAGE="$(python3 - "$STREAM_FILE" <<'PYEOF3'
+import json, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8",
+                errors="replace").read()
+except Exception:
+    print(""); sys.exit(0)
+found = ""
+for line in text.splitlines():
+    line = line.strip()
+    if line.startswith("data:"):
+        try:
+            frame = json.loads(line[5:].strip())
+        except Exception:
+            continue
+        if isinstance(frame, dict) and isinstance(
+                frame.get("usage"), dict):
+            usage = frame["usage"]
+            details = usage.get("prompt_tokens_details")
+            cache_tokens = sum(
+                v for v in [
+                    usage.get("cache_read_input_tokens"),
+                    usage.get(
+                        "cache_creation_input_tokens"),
+                    details.get("cached_tokens")
+                    if isinstance(details, dict)
+                    else None,
+                    details.get("cache_write_tokens")
+                    if isinstance(details, dict)
+                    else None]
+                if type(v) is int)
+            found = "%s %s %s" % (
+                usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+                cache_tokens)
+print(found)
+PYEOF3
+)"
+STREAM_PROMPT="${STREAM_USAGE%% *}"
+STREAM_REST="${STREAM_USAGE#* }"
+STREAM_COMPLETION="${STREAM_REST%% *}"
+STREAM_CACHE_TOKENS="${STREAM_REST##* }"
+STREAM_COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
+case "$STREAM_VERDICT" in
+  ok:*) STREAM_BODY_COST="${STREAM_VERDICT#ok:}" ;;
+  *) STREAM_BODY_COST="" ;;
+esac
+priced_cost_ok "$STREAM_PROMPT" "$STREAM_COMPLETION" "$STREAM_BODY_COST" "$STREAM_COST_HDR" "$STREAM_CACHE_TOKENS" || STREAM_MEET=0
 if [ "$STREAM_CURL" -ne 0 ]; then
   fail "stream curl exit=$STREAM_CURL status=${STREAM_STATUS:-000} verdict=${STREAM_VERDICT:-?} (timeout/transport failure is not a pass)"
 elif [ "$STREAM_STATUS" != 200 ]; then
   fail "stream status=$STREAM_STATUS verdict=${STREAM_VERDICT:-?}"
-elif case "$STREAM_VERDICT" in ok|ok:*) true;; *) false;; esac && [ "$STREAM_MEET" = 1 ] && served_in_catalog && headers_ok text/event-stream stream "$(wc -c < "$STREAM_FILE")" && { STREAM_COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"; [ -z "$STREAM_COST_HDR" ] || [ "$STREAM_VERDICT" = ok ] || [ "$STREAM_COST_HDR" = "${STREAM_VERDICT#ok:}" ]; }; then
+elif case "$STREAM_VERDICT" in ok|ok:*) true;; *) false;; esac && [ "$STREAM_MEET" = 1 ] && served_in_catalog && headers_ok text/event-stream stream "$(wc -c < "$STREAM_FILE")" && { [ -z "$STREAM_COST_HDR" ] || [ "$STREAM_VERDICT" = ok ] || [ "$STREAM_COST_HDR" = "${STREAM_VERDICT#ok:}" ]; }; then
   pass "stream delivered content and terminated cleanly"
 else
   fail "stream verdict=${STREAM_VERDICT:-?} (want content + finish/[DONE], no error frame)"
@@ -4392,7 +4517,7 @@ else
   # the successful completion's row — a row stating
   # status 500 / error_code beside the id PASSed,
   # proving a failure was recorded, not the proof.
-  if [ "$USTATUS" = 200 ] && headers_ok application/json plain "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" COMP_CREATED_VALUE="$COMP_CREATED" COMP_LATENCY_VALUE="$COMP_LATENCY" COMP_ELAPSED_VALUE="$COMP_ELAPSED" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
+  if [ "$USTATUS" = 200 ] && headers_ok application/json plain "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" COMP_CREATED_VALUE="$COMP_CREATED" COMP_LATENCY_VALUE="$COMP_LATENCY" COMP_ELAPSED_VALUE="$COMP_ELAPSED" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_PRICES_VALUE="$CATALOG_PRICES" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
 import json, os, sys, time
 want = os.environ["REQ_ID_VALUE"]
 def strict_object(pairs):
@@ -4804,6 +4929,40 @@ def clean_row(r):
             type(r.get("cost_micros")) is int
             and r.get("cost_micros") > 0):
         return False
+    # Wave 159 batch C: the row cost meets the
+    # catalog price beside its tokens, the
+    # completion twin above (a row stating 999
+    # beside a priced catalog scored 9/9 when the
+    # completion stated no cost to meet). A cached
+    # row states a true 0; stated cache tokens
+    # price at rates the catalog does not state.
+    if r.get("cached") is not True:
+        try:
+            _prices = json.loads(os.environ.get(
+                "CATALOG_PRICES_VALUE") or "{}")
+        except Exception:
+            _prices = {}
+        _key = r.get("served_model") or os.environ.get(
+            "COMP_SERVED_MODEL_VALUE") or os.environ.get(
+            "PROOF_MODEL_VALUE")
+        _price = _prices.get(_key)
+        _cache_tokens = sum(
+            v for v in (
+                r.get("cache_read_input_tokens"),
+                r.get("cache_creation_input_tokens"))
+            if type(v) is int)
+        if (isinstance(_price, list) and len(_price) == 2
+                and all(type(x) is int and x >= 0
+                        for x in _price)
+                and _cache_tokens == 0
+                and type(r.get("prompt_tokens")) is int
+                and type(r.get("completion_tokens")) is int
+                and type(r.get("cost_micros")) is int
+                and r["cost_micros"] != (
+                    r["prompt_tokens"] * _price[0]
+                    + r["completion_tokens"] * _price[1]
+                    + 500000) // 1000000):
+            return False
     if r.get("combo_strategy") not in (None, "round_robin"):
         return False
     if r.get("sticky_limit") is not None and not (
