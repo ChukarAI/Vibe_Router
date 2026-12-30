@@ -5562,4 +5562,74 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn account_associated_key_and_friends_wave155() {
+        // Wave 155 batch A: the brace/newline account
+        // bridges and the reverse governed statement
+        // (`account for this key is suspended`) matched
+        // no default text needle, so a 400 envelope
+        // stopped terminal and a 401/403/429/5xx
+        // envelope booked generic auth/pacing at model
+        // scope, where their bare needle twins book
+        // the provider-scope account verdict and engage
+        // the sibling skip. A dead key governed by an
+        // extended account phrase (`api key associated
+        // with your account is disabled`) booked that
+        // provider verdict instead of failing over past
+        // the one key.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "account {suspended}",
+                "account\nis suspended",
+                "account for this key is suspended",
+                "account associated with this key is suspended",
+                "nothing left in your allowance",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "api key associated with your account is disabled",
+            "key on your account is revoked",
+            "token issued for your account has expired",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_) | Outcome::FailoverNoCooldown { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+            if let Outcome::Fallback(_) = outcome {
+                assert_ne!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "account for this key is not suspended",
+            "upstream error",
+            "service unavailable",
+            "account is flagged",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+    }
 }
