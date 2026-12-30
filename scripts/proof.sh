@@ -658,7 +658,8 @@ ELAPSED_FILE="$(mktemp)"
 DATE_FILE="$(mktemp)"
 STAMP_FILE="$(mktemp)"
 REQIDS_FILE="$(mktemp)"
-trap 'rm -f "$HDRS" "$STATUS_FILE" "$STREAM_FILE" "$ELAPSED_FILE" "$DATE_FILE" "$STAMP_FILE" "$REQIDS_FILE"' EXIT
+RATELIMIT_FILE="$(mktemp)"
+trap 'rm -f "$HDRS" "$STATUS_FILE" "$STREAM_FILE" "$ELAPSED_FILE" "$DATE_FILE" "$STAMP_FILE" "$REQIDS_FILE" "$RATELIMIT_FILE"' EXIT
 STATUS=""
 # Wave 155 batch C: the body stamp of the step being
 # judged (inference created/completed, or a refresh
@@ -834,7 +835,7 @@ req() {
 # family it invents, and a stated status line is the
 # 200 it served.
 headers_ok() { # $1 = expected media type, $2 = surface, $3 = body bytes
-  PROOF_TIMEOUT_VALUE="$TIMEOUT" PROOF_ANCHOR_VALUE="${PROCESS_STARTED:-${HEALTH_STARTED:-${CATALOG_CREATED:-}}}" PROOF_ELAPSED_VALUE="$(cat "$ELAPSED_FILE" 2>/dev/null)" PROOF_BODY_STAMP_VALUE="${BODY_STAMP:-}" PROOF_BODY_STAMP_KIND="${BODY_STAMP_KIND:-}" PROOF_DATE_FILE_VALUE="$DATE_FILE" PROOF_STAMP_FILE_VALUE="$STAMP_FILE" PROOF_REQIDS_FILE_VALUE="$REQIDS_FILE" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
+  PROOF_TIMEOUT_VALUE="$TIMEOUT" PROOF_ANCHOR_VALUE="${PROCESS_STARTED:-${HEALTH_STARTED:-${CATALOG_CREATED:-}}}" PROOF_ELAPSED_VALUE="$(cat "$ELAPSED_FILE" 2>/dev/null)" PROOF_BODY_STAMP_VALUE="${BODY_STAMP:-}" PROOF_BODY_STAMP_KIND="${BODY_STAMP_KIND:-}" PROOF_DATE_FILE_VALUE="$DATE_FILE" PROOF_STAMP_FILE_VALUE="$STAMP_FILE" PROOF_REQIDS_FILE_VALUE="$REQIDS_FILE" PROOF_RATELIMIT_FILE_VALUE="$RATELIMIT_FILE" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
 import calendar, os, re, sys, time, unicodedata
 try:
     raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -1463,6 +1464,17 @@ if reset is not None:
             (year, month, day, hour, minute, second))
     elif not re.fullmatch(r"([1-9]|[1-5][0-9])s|1m0s", reset):
         sys.exit(1)
+# Wave 158 batch C: the reset states exactly when
+# the window is running, which is exactly when
+# remaining is below the limit: an idle or rolled
+# window states full remaining and no reset phase,
+# a running window states its end. Full remaining
+# beside a reset, or partial remaining beside no
+# reset, is a window that cannot exist, yet each
+# scored 9/9.
+if limit is not None and remaining is not None and \
+        (reset is None) != (int(remaining) == int(limit)):
+    sys.exit(1)
 # A cache HIT routed nothing: its cost and failover
 # figures state zero and no affinity outcome rides.
 cache = stated("x-vibe-router-cache") or stated("x-vr-cache")
@@ -1697,6 +1709,76 @@ if _reqid_value is not None and _reqids_file and surface in (
         try:
             with open(_reqids_file, "a") as _fh:
                 _fh.write("%s %s\n" % (surface, _reqid_value))
+        except Exception:
+            pass
+# Wave 158 batch C: the rate-limit trio is one
+# per-key fixed window stated on every inference
+# surface, yet it never met itself across steps:
+# remaining 99 stated four times, a limit jumping
+# 100 to 50 to 1000, remaining rising mid-window,
+# and a reset end jumping 49s forward inside the
+# running window each scored 9/9. The stated
+# window travels between steps: one limit, and
+# while the prior window end is still ahead,
+# remaining is booked down by at least this
+# request (concurrent requests on the key only
+# lower it further) behind the same window end.
+# A rolled window (prior end reached) and an
+# absent trio stay tolerated; a same-surface
+# re-judge states the same figures. The Anthropic
+# reset duration is known only beside its own
+# Date (both serving-clock); without it the end
+# coherence for that pair stays unjudged, like
+# every absent figure.
+_rl_file = os.environ.get("PROOF_RATELIMIT_FILE_VALUE") or ""
+if limit is not None and remaining is not None \
+        and _rl_file and surface in (
+        "chat", "responses", "messages", "stream"):
+    _rl_now = time.time()
+    _rl_dur = None
+    if reset is not None and not anthropic:
+        _rl_dur = 60 if reset == "1m0s" else int(reset[:-1])
+    elif reset is not None and _date_epoch is not None \
+            and _reset_epoch_value is not None:
+        _rl_candidate = _reset_epoch_value - _date_epoch
+        if 0 <= _rl_candidate <= 65:
+            _rl_dur = _rl_candidate
+    _rl_end = _rl_now + _rl_dur if _rl_dur is not None else None
+    _rl_prev = None
+    try:
+        for _line in open(_rl_file):
+            _parts = _line.split()
+            if len(_parts) == 4:
+                _rl_prev = _parts
+    except Exception:
+        _rl_prev = None
+    _rl_rejudge = False
+    if _rl_prev is not None:
+        _p_surface, _p_limit, _p_remaining, _p_end = _rl_prev
+        _p_end = None if _p_end == "-" else float(_p_end)
+        if _p_surface == surface \
+                and int(_p_limit) == int(limit) \
+                and int(_p_remaining) == int(remaining) \
+                and ((_p_end is None and _rl_end is None)
+                     or (_p_end is not None
+                         and _rl_end is not None
+                         and abs(_p_end - _rl_end) <= 5)):
+            _rl_rejudge = True
+        else:
+            if int(_p_limit) != int(limit):
+                sys.exit(1)
+            if _p_end is not None and _rl_now < _p_end - 2:
+                if int(remaining) > int(_p_remaining) - 1:
+                    sys.exit(1)
+                if _rl_end is not None \
+                        and abs(_rl_end - _p_end) > 5:
+                    sys.exit(1)
+    if not _rl_rejudge:
+        try:
+            with open(_rl_file, "a") as _fh:
+                _fh.write("%s %s %s %s\n" % (
+                    surface, limit, remaining,
+                    "-" if _rl_end is None else _rl_end))
         except Exception:
             pass
 # A stated content-length is the body it rides on

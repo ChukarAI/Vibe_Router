@@ -22318,6 +22318,184 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status
     }
 
     #[test]
+    fn first_touch_wave158_proof_ratelimit_meets_demo_never() {
+        // Wave 158 batch C: wave 157 met the identity
+        // figure across requests, but the gateway
+        // rate-limit trio still never met itself. The
+        // trio is one per-key fixed window stated four
+        // times: one limit, remaining booked down by
+        // every proof request while the window runs,
+        // one window end behind every reset, and a
+        // reset stated exactly when remaining is below
+        // the limit (an idle or rolled window states
+        // full remaining and no reset phase). A canned
+        // stub stating remaining 99 on every surface,
+        // a limit jumping 100 to 50 to 1000, full
+        // remaining beside a reset, partial remaining
+        // beside no reset, a reset end jumping 49s
+        // forward inside the running window, or
+        // remaining rising mid-window each scored
+        // proof 9/9. The demo twin: the demo config
+        // is open mode with no per-key cap, so the
+        // gateway stamps no trio there at all, yet a
+        // stated trio completed the demo beats.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave158");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; wfmt=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; -w) wfmt=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+now=$(date +%s); start=$((now - 60))
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$now,\"completed_at\":$now,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health_live='{"status":"ok"}'
+health_ready="{\"status\":\"ok\",\"started_at_unix\":$start}"
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream="data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+"
+rid="req-1"; surface=chat
+case "$url" in
+  */v1/responses) rid="req-2"; surface=responses ;;
+  */v1/messages) rid="req-3"; surface=messages ;;
+  */v1/chat/completions) case "$body" in *stream*) rid="req-4"; surface=stream ;; esac ;;
+  *) surface=plain ;;
+esac
+trio=""
+case "$PROOF_STUB_MODE:$surface" in
+  honest_trio:chat) trio="100 99 30" ;;
+  honest_trio:responses) trio="100 98 29" ;;
+  honest_trio:messages) trio="100 97 28" ;;
+  honest_trio:stream) trio="100 96 27" ;;
+  same_remaining:chat|same_remaining:responses|same_remaining:messages|same_remaining:stream) trio="100 99 30" ;;
+  limit_jump:chat) trio="100 99 30" ;;
+  limit_jump:responses) trio="50 49 29" ;;
+  limit_jump:messages) trio="1000 999 28" ;;
+  limit_jump:stream) trio="100 96 27" ;;
+  reset_full:chat|reset_full:responses|reset_full:messages|reset_full:stream) trio="100 100 30" ;;
+  no_reset_partial:chat|no_reset_partial:responses|no_reset_partial:messages|no_reset_partial:stream) trio="100 99 0" ;;
+  reset_jump:chat) trio="100 99 10" ;;
+  reset_jump:responses) trio="100 98 59" ;;
+  reset_jump:messages) trio="100 97 58" ;;
+  reset_jump:stream) trio="100 96 57" ;;
+  remaining_up:chat) trio="100 90 30" ;;
+  remaining_up:responses) trio="100 99 29" ;;
+  remaining_up:messages) trio="100 98 28" ;;
+  remaining_up:stream) trio="100 97 27" ;;
+esac
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+extra=""
+if [ -n "$trio" ]; then
+  set -- $trio
+  if [ "$surface" = messages ]; then
+    extra="anthropic-ratelimit-requests-limit: $1\r\nanthropic-ratelimit-requests-remaining: $2\r\n"
+    if [ "$3" != 0 ]; then
+      reset_iso=$(python3 -c "import datetime,sys,time; print(datetime.datetime.fromtimestamp(time.time()+int(sys.argv[1]), datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))" "$3")
+      extra="${extra}anthropic-ratelimit-requests-reset: $reset_iso\r\n"
+    fi
+  else
+    extra="x-ratelimit-limit-requests: $1\r\nx-ratelimit-remaining-requests: $2\r\n"
+    [ "$3" != 0 ] && extra="${extra}x-ratelimit-reset-requests: ${3}s\r\n"
+  fi
+fi
+if [ -n "$hdrs" ]; then
+  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: %s\r\nx-request-id: %s\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra\r\n" "$ctype" "$rid" "$rid" > "$hdrs"
+fi
+case "$url" in
+  */health/live) out=$health_live;;
+  */health/ready) out=$health_ready;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+status_out='200'
+case "$wfmt" in *time_total*) status_out='200 0.001';; esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status_out"; else printf '%s\n%s' "$out" "$status_out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest_trio");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest rate-limit window proof still passes 9/9: {text}"
+        );
+        for (mode, fail) in [
+            ("same_remaining", "FAIL responses"),
+            ("limit_jump", "FAIL responses"),
+            ("reset_full", "FAIL completion"),
+            ("no_reset_partial", "FAIL completion"),
+            ("reset_jump", "FAIL responses"),
+            ("remaining_up", "FAIL responses"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(fail),
+                "{mode} must fail with \"{fail}\": {text}"
+            );
+        }
+        // demo.sh twin (static): the demo config is
+        // open mode with no per-key cap, so no
+        // rate-limit trio states on any demo beat.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.contains("demo config states no per-key cap"),
+            "demo beats state no rate-limit trio"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn docker_fresh_start_entrypoint_creates_open_default_config() {
         // Wave 80 batch C: the documented fresh Docker run
         // exited — the image passed an explicit

@@ -443,6 +443,20 @@ known_headers = known_vibe | {
     "anthropic-ratelimit-requests-reset"}
 for name in seen:
     assert name in known_headers, name
+# Wave 158 batch C: the demo config states no per-key cap
+# and runs open mode, so the gateway stamps no
+# rate-limit trio on any demo beat (proof.sh twin:
+# there the trio must meet itself across steps);
+# a stated trio is a binary answering as another
+# configuration and completed the demo beside the
+# demo ids.
+for name in ("x-ratelimit-limit-requests",
+             "x-ratelimit-remaining-requests",
+             "x-ratelimit-reset-requests",
+             "anthropic-ratelimit-requests-limit",
+             "anthropic-ratelimit-requests-remaining",
+             "anthropic-ratelimit-requests-reset"):
+    assert stated(name) is None, name
 for name in ("www-authenticate", "allow",
              "content-disposition", "vary", "tracestate",
              "baggage", "x-vibe-tags", "x-litellm-tags",
