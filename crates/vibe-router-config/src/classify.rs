@@ -56,7 +56,8 @@ use vibe_router_core::{
     is_clear_account_wording, is_content_filter_only_wording, is_context_overflow_only_wording,
     is_context_overflow_wording, is_dead_model_only_wording, is_invalid_model_wording,
     is_non_json_gateway_detail, is_overloaded_wording, is_permission_wording, is_quota_wording,
-    is_rate_limit_wording, needle_at_token_start, parse_stated_wait, transient_upstream_status,
+    is_rate_limit_wording, needle_at_token_start, needle_at_token_start_not_key_governed,
+    needle_contains_not_key_governed, parse_stated_wait, transient_upstream_status,
     with_normalized_code_segments, CooldownScope, ErrorClassifier, Fallback, Outcome, RetryHint,
 };
 
@@ -222,7 +223,7 @@ impl ConfigClassifier {
         if (matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500)
             && (ACCOUNT_BLOCKED_NEEDLES
                 .iter()
-                .any(|needle| needle_at_token_start(lower, needle))
+                .any(|needle| needle_at_token_start_not_key_governed(lower, needle))
                 // Wave 151 batch A: the copula/status
                 // account states book the same verdict
                 // as their bare needle twins. Wave 152
@@ -269,7 +270,7 @@ impl ConfigClassifier {
             404 | 405 | 406 | 407 | 410 | 413 | 414 | 415 | 417 | 421 | 424 | 425 | 426 | 431 | 451
         ) && (ACCOUNT_BLOCKED_NEEDLES
             .iter()
-            .any(|needle| needle_at_token_start(lower, needle))
+            .any(|needle| needle_at_token_start_not_key_governed(lower, needle))
             // Wave 151 batch A: see the account arm above.
             || is_account_state_wording(lower)
             || is_account_billing_wording(lower)
@@ -393,7 +394,7 @@ impl ConfigClassifier {
         if matches!(status, 400 | 409 | 422)
             && (ACCOUNT_BLOCKED_NEEDLES
                 .iter()
-                .any(|needle| needle_at_token_start(lower, needle))
+                .any(|needle| needle_at_token_start_not_key_governed(lower, needle))
                 // Wave 151 batch A: see the account arm above.
                 || is_account_state_wording(lower)
                 || is_account_billing_wording(lower)
@@ -1094,7 +1095,7 @@ fn is_provider_scope_wording(lower: &str) -> bool {
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
         .chain(NEEDLES.iter())
-        .any(|needle| needle_at_token_start(lower, needle))
+        .any(|needle| needle_at_token_start_not_key_governed(lower, needle))
         // Wave 151 batch A: the copula/status account
         // states scope to the provider as their bare
         // twins do, so the sibling skip engages.
@@ -1388,10 +1389,23 @@ impl ErrorClassifier for ConfigClassifier {
         if text_plausible {
             for rule in &self.rules {
                 if let ErrorRuleMatch::Text(needle) = &rule.match_ {
-                    if !lower.is_empty()
-                        && (lower.contains(&needle.to_ascii_lowercase())
-                            || judged.contains(&needle.to_ascii_lowercase()))
-                    {
+                    let needle_lower = needle.to_ascii_lowercase();
+                    // Wave 154 batch A: a default account
+                    // needle matching only inside a
+                    // key-governed phrase (`key for your
+                    // account is disabled`) states the
+                    // key, not the account, so it does not
+                    // book the provider verdict; an
+                    // operator rule still matches as
+                    // stated.
+                    let matched = !lower.is_empty()
+                        && (lower.contains(&needle_lower) || judged.contains(&needle_lower));
+                    let governed_only = matched
+                        && ACCOUNT_BLOCKED_NEEDLES.contains(&needle_lower.as_str())
+                        && self.defaults.iter().any(|d| d == rule)
+                        && !needle_contains_not_key_governed(&lower, &needle_lower)
+                        && !needle_contains_not_key_governed(&judged, &needle_lower);
+                    if matched && !governed_only {
                         return self.verdict(rule, status, prev_level, &judged);
                     }
                 }
@@ -5476,5 +5490,76 @@ mod tests {
             Some(Duration::from_secs(5)),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn account_pipe_suspended_and_friends_wave154() {
+        // Wave 154 batch A: the pipe/markdown/stays/
+        // licence-lapsed/remaining-none account forms
+        // matched no default text needle, so a 400
+        // envelope stopped terminal and a 401/403/429/
+        // 5xx envelope booked generic auth/pacing at
+        // model scope, where their bare needle twins
+        // book the provider-scope account verdict and
+        // engage the sibling skip. A dead key governed
+        // by an account phrase (`key for your account
+        // is disabled`) booked that provider verdict
+        // instead of failing over past the one key.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "account | suspended",
+                "account stays suspended",
+                "account continues to be suspended",
+                "licence has lapsed",
+                "credits remaining: none",
+                "allowance remaining: none",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "api key | disabled",
+            "api key is closed",
+            "key for your account is disabled",
+            "token for account is expired",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_) | Outcome::FailoverNoCooldown { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+            if let Outcome::Fallback(_) = outcome {
+                assert_ne!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "account will stay suspended",
+            "key for account is not suspended",
+            "upstream error",
+            "service unavailable",
+            "account is flagged",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
     }
 }
