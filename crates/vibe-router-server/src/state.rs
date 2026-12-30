@@ -304,14 +304,20 @@ pub struct AppState {
     /// hot-reload takes it too (see
     /// [`AppState::swap_config_serialized`]): a swap is a
     /// mutation of the same registry/auth/flags the admin
-    /// handlers validate against.
+    /// handlers validate against. Admin handlers queue
+    /// on it for at most one admin bound, then answer
+    /// retryable 503 (wave 156 batch B); hot reload
+    /// waits unbounded, as it has no caller to answer.
     pub admin_mutations: tokio::sync::Mutex<()>,
     /// Bound for one admin mutation's storage work
     /// (wave 154 batch B): a field so tests can shrink
     /// it, like the flight caps. Production is
     /// [`STORAGE_READ_TIMEOUT`]; the preservation read
     /// and the write behind it spend this one budget,
-    /// not one each.
+    /// not one each, DNS validation between them spends
+    /// only what remains of it, and the queue wait for
+    /// the mutation lock spends one such bound too
+    /// (wave 156 batch B).
     pub(crate) admin_store_timeout: Duration,
     /// Process start (unix seconds): the stable `created` value
     /// advertised on `GET /v1/models`. It used to be `now` on

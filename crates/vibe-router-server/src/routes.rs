@@ -32,7 +32,7 @@ use crate::assignment::{augment_advertised_models, configured_role_model_names, 
 use crate::guard::{
     self, admin_auth_failure, bearer_token, duplicate_auth_header, duplicate_auth_message,
     is_forbidden_runtime_secret, malformed_authorization, malformed_authorization_message,
-    validate_upstream_url, CSP,
+    validate_upstream_url_by, UpstreamUrlError, CSP,
 };
 use crate::sse;
 use crate::sse::inject_usage_cost;
@@ -17370,6 +17370,62 @@ fn admin_store_deadline(state: &AppState) -> Instant {
     Instant::now() + state.admin_store_timeout
 }
 
+/// Take the admin-mutation lock with a bounded queue
+/// wait (wave 156 batch B): every holder is bounded
+/// (shared deadline plus grace, DNS inside it), but
+/// the queue behind N holders was not - a waiter
+/// hung N bounds with no verdict, the saturation
+/// hang every other wedged surface answers retryable
+/// 503 + Retry-After. The wait spends one admin
+/// bound; past it the mutation answers that verdict
+/// and queues nothing, so a retry after the holder
+/// lands is the mutation that applies. Hot reload
+/// still waits unbounded in
+/// `swap_config_serialized`: it has no caller to
+/// answer, and timed-out waiters dropping out of the
+/// queue are what let it advance.
+async fn acquire_admin_mutation(
+    state: &AppState,
+) -> Result<tokio::sync::MutexGuard<'_, ()>, Box<Response>> {
+    match tokio::time::timeout(state.admin_store_timeout, state.admin_mutations.lock()).await {
+        Ok(guard) => Ok(guard),
+        Err(_) => {
+            let mut resp = admin_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "another admin mutation is still in flight; retry shortly",
+                "server_error",
+                "service_unavailable",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            Err(Box::new(resp))
+        }
+    }
+}
+
+/// Answer one upstream-URL validation verdict (wave
+/// 156 batch B): a permanent verdict on the URL is
+/// the 400 it always was; a resolution that ran out
+/// of budget (gate saturated, wedged resolver, shared
+/// deadline spent) is retryable 503 + Retry-After,
+/// never a terminal claim that the host is bad.
+fn upstream_url_error(e: UpstreamUrlError) -> Response {
+    match e {
+        UpstreamUrlError::Invalid(message) => bad_request(&message),
+        UpstreamUrlError::TimedOut(message) => {
+            let mut resp = admin_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &message,
+                "server_error",
+                "service_unavailable",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            resp
+        }
+    }
+}
+
 /// Refuse a store call whose deadline passed while
 /// its task queued: stores with no lock wait of their
 /// own (in-memory) inherit deadline-ignoring forms,
@@ -18338,7 +18394,10 @@ pub async fn api_provider_create(
 
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
-    let _mutation = state.admin_mutations.lock().await;
+    let _mutation = match acquire_admin_mutation(&state).await {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     // Re-check under the mutation lock: the preservation read,
     // persist, and publish below are one atomic unit against
     // other admin mutations.
@@ -18523,8 +18582,11 @@ pub async fn api_provider_create(
         // caller that forgets the lock.)
         let mut allow_local = state.allow_local_upstreams();
         loop {
-            if let Err(e) = validate_upstream_url(&rp.base_url, allow_local).await {
-                return bad_request(&e);
+            // DNS spends the shared deadline's remaining
+            // budget (wave 156 batch B), not a fresh 3s
+            // stacked behind the preservation read.
+            if let Err(e) = validate_upstream_url_by(&rp.base_url, allow_local, deadline).await {
+                return upstream_url_error(e);
             }
             let now = state.allow_local_upstreams();
             if now == allow_local || now {
@@ -18730,7 +18792,10 @@ pub async fn api_provider_delete(
 ) -> Response {
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
-    let _mutation = state.admin_mutations.lock().await;
+    let _mutation = match acquire_admin_mutation(&state).await {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     let deadline = admin_store_deadline(&state);
     let stored = match store_list_providers_by(&state, deadline).await {
         Ok(stored) => stored,
@@ -18931,7 +18996,10 @@ pub async fn api_combo_create(
     }
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
-    let _mutation = state.admin_mutations.lock().await;
+    let _mutation = match acquire_admin_mutation(&state).await {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     let deadline = admin_store_deadline(&state);
     let registry = state.registry.clone();
     // Members must be concrete provider/model ids: a combo,
@@ -19073,7 +19141,10 @@ pub async fn api_combo_delete(
 ) -> Response {
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
-    let _mutation = state.admin_mutations.lock().await;
+    let _mutation = match acquire_admin_mutation(&state).await {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     let deadline = admin_store_deadline(&state);
     let stored = match store_list_combos_by(&state, deadline).await {
         Ok(stored) => stored,
@@ -20254,7 +20325,10 @@ pub async fn api_rate_create(
     if model.is_empty() {
         return bad_request("model is required");
     }
-    let _mutation = state.admin_mutations.lock().await;
+    let _mutation = match acquire_admin_mutation(&state).await {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     let rates = vibe_router_storage::Rates {
         prompt_micros: input.prompt_micros,
         completion_micros: input.completion_micros,
@@ -20342,7 +20416,10 @@ pub async fn api_rate_delete(
     State(state): State<Arc<AppState>>,
     EnvelopePath(model): EnvelopePath,
 ) -> Response {
-    let _mutation = state.admin_mutations.lock().await;
+    let _mutation = match acquire_admin_mutation(&state).await {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     match state.backend.delete_rate(&model).await {
         Ok(true) => {
             // Bracketed purge like rate creation (wave 50
@@ -21742,7 +21819,10 @@ pub async fn api_alias_create(
     }
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
-    let _mutation = state.admin_mutations.lock().await;
+    let _mutation = match acquire_admin_mutation(&state).await {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     // No shadowing a combo name, no cycles (constructible by
     // update before this check existed, or by two racing
     // creates without the mutation lock).
@@ -21785,7 +21865,10 @@ pub async fn api_alias_delete(
 ) -> Response {
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
-    let _mutation = state.admin_mutations.lock().await;
+    let _mutation = match acquire_admin_mutation(&state).await {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     match state.backend.delete_alias(&alias).await {
         Ok(true) => {
             publish_admin_change(&state, || {
@@ -21878,12 +21961,17 @@ pub async fn api_proxy_create(
     // persist a local proxy the new config forbids (the
     // transport's use-time literal re-check would refuse it,
     // but persisting a dead-on-arrival entry is still wrong).
-    let _mutation = state.admin_mutations.lock().await;
+    let _mutation = match acquire_admin_mutation(&state).await {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     let deadline = admin_store_deadline(&state);
     let mut allow_local = state.allow_local_upstreams();
     loop {
-        if let Err(e) = validate_upstream_url(&url, allow_local).await {
-            return bad_request(&e);
+        // DNS spends the shared deadline's remaining
+        // budget (wave 156 batch B), as provider create.
+        if let Err(e) = validate_upstream_url_by(&url, allow_local, deadline).await {
+            return upstream_url_error(e);
         }
         // A reload can still tighten the flag while validation
         // awaits DNS: re-validate under the stricter setting
@@ -21944,7 +22032,10 @@ pub async fn api_proxy_delete(
 ) -> Response {
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
-    let _mutation = state.admin_mutations.lock().await;
+    let _mutation = match acquire_admin_mutation(&state).await {
+        Ok(guard) => guard,
+        Err(resp) => return *resp,
+    };
     match state.backend.delete_proxy(&id).await {
         Ok(true) => {
             publish_admin_change(&state, || {
@@ -26099,6 +26190,199 @@ mod storage_error_tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "write past the shared deadline is retryable, not a late 201"
         );
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+    }
+
+    /// Wave 156 batch B: the admin-mutation queue itself
+    /// was unbounded. Every holder is bounded (shared
+    /// deadline plus grace, DNS inside it), but a waiter
+    /// queued behind N holders waited N bounds with no
+    /// verdict at all - a saturation hang, not the
+    /// retryable 503 every wedged-store surface answers.
+    /// The queue wait now spends one admin bound and
+    /// answers retryable 503 + Retry-After, queueing
+    /// nothing; once the holder releases, the same
+    /// mutation lands normally.
+    #[tokio::test]
+    async fn admin_mutation_queue_bounded_wave156() {
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture config");
+        let mut state = AppState::build(&cfg, None).await.expect("state builds");
+        state.admin_store_timeout = Duration::from_millis(300);
+        let state = Arc::new(state);
+        // A wedged holder: the queue behind it must
+        // answer inside one bound, not hang.
+        let held = state.admin_mutations.lock().await;
+        let waiter = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let input: ComboInput =
+                    serde_json::from_value(json!({"name": "mine", "models": ["p/m"]})).unwrap();
+                api_combo_create(State(state), AdminJson(input)).await
+            })
+        };
+        let started = std::time::Instant::now();
+        let resp = match tokio::time::timeout(Duration::from_secs(2), waiter).await {
+            Ok(joined) => joined.expect("waiter task"),
+            Err(_) => {
+                drop(held);
+                panic!(
+                    "mutation queued behind a wedged holder hung past 2s \
+                     instead of answering retryable 503"
+                );
+            }
+        };
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "queue wait answers inside one bound: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "queued mutation is retryable, not a hang"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        drop(held);
+        // Nothing queued late: the retry after release
+        // is the create that lands.
+        let input: ComboInput =
+            serde_json::from_value(json!({"name": "mine", "models": ["p/m"]})).unwrap();
+        let resp = api_combo_create(State(state), AdminJson(input)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "retry lands normally");
+    }
+
+    /// Wave 156 batch B: provider create's DNS SSRF
+    /// validation sat between the preservation read and
+    /// the write with a fresh 3s budget of its own, so
+    /// a read landing past the shared deadline stacked
+    /// a second bound behind it holding
+    /// `admin_mutations`, and a resolver timeout (gate
+    /// saturated / wedged resolver) flattened to the
+    /// terminal 400 "could not be resolved". DNS now
+    /// spends only the budget remaining to the shared
+    /// deadline, and its timeout verdict is the
+    /// retryable 503 + Retry-After. The fake store's
+    /// read lands past the shrunk deadline inside its
+    /// caller grace, leaving DNS no budget: no lookup
+    /// starts, nothing persists.
+    #[tokio::test]
+    async fn provider_dns_spends_shared_deadline_wave156() {
+        struct SlowProviderStore;
+        impl UsageStore for SlowProviderStore {
+            fn append(&self, _r: UsageRecord) {}
+            fn recent(&self, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                store_err()
+            }
+            fn recent_by_request_id(&self, _id: &str, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                store_err()
+            }
+            fn recent_by_trace_id(&self, _id: &str, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                store_err()
+            }
+            fn recent_by_tags(&self, _t: &[String], _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                store_err()
+            }
+            fn export_range(
+                &self,
+                _f: Option<i64>,
+                _t: Option<i64>,
+                _l: u32,
+            ) -> StorageResult<Vec<StoredUsage>> {
+                store_err()
+            }
+            fn totals(&self) -> StorageResult<Totals> {
+                store_err()
+            }
+            fn daily_usage(
+                &self,
+                _f: i64,
+                _t: i64,
+            ) -> StorageResult<Vec<vibe_router_storage::DailyUsage>> {
+                store_err()
+            }
+        }
+        impl ProviderStore for SlowProviderStore {
+            fn list_providers(&self) -> StorageResult<Vec<RuntimeProvider>> {
+                store_err()
+            }
+            fn upsert_provider(&self, _p: &RuntimeProvider) -> StorageResult<()> {
+                // Succeeds if reached: pre-fix, a fast DNS
+                // answer landed the create (201) past the
+                // shared deadline; the verdict under test
+                // is DNS spending that deadline, not the
+                // write's own timeout behind it.
+                Ok(())
+            }
+            fn delete_provider(&self, _id: &str) -> StorageResult<bool> {
+                store_err()
+            }
+            fn list_providers_by(
+                &self,
+                _deadline: std::time::Instant,
+            ) -> StorageResult<Vec<RuntimeProvider>> {
+                // Lands past the 300ms deadline, inside
+                // the 450ms caller grace.
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(Vec::new())
+            }
+        }
+        impl ComboStore for SlowProviderStore {
+            fn list_combos(&self) -> StorageResult<Vec<RuntimeCombo>> {
+                store_err()
+            }
+            fn upsert_combo(&self, _c: &RuntimeCombo) -> StorageResult<()> {
+                store_err()
+            }
+            fn delete_combo(&self, _n: &str) -> StorageResult<bool> {
+                store_err()
+            }
+        }
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_discover_proxies = false\n",
+        )
+        .expect("fixture config");
+        let mut state = AppState::build(&cfg, None).await.expect("state builds");
+        state.admin_store_timeout = Duration::from_millis(300);
+        state.store = Arc::new(SlowProviderStore);
+        let state = Arc::new(state);
+        let input: ProviderInput = serde_json::from_value(json!({
+            "id": "newp",
+            "base_url": "https://example.com/v1",
+            "models": [{"id": "m"}],
+        }))
+        .unwrap();
+        let started = std::time::Instant::now();
+        let resp = api_provider_create(State(state), AdminJson(input)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "DNS stacks no fresh bound behind the read: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DNS past the shared deadline is retryable, not a terminal 400"
+        );
+        // (Elapsed bound above is the read's own landing;
+        // the guard unit test pins the zero-budget DNS
+        // verdict itself.)
         assert_eq!(
             resp.headers()
                 .get(header::RETRY_AFTER)

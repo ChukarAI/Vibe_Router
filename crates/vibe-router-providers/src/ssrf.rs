@@ -194,6 +194,15 @@ where
     match tokio::time::timeout_at(deadline, task).await {
         Ok(Ok(Ok(addrs))) if !addrs.is_empty() => Ok(addrs),
         Ok(Ok(Ok(_))) => Err(DnsResolveError::Empty),
+        // A task that skipped its lookup past the
+        // deadline (or a lookup that itself timed out)
+        // is the timeout verdict, not a lookup failure
+        // (wave 156 batch B): with a zero/tiny budget
+        // the task can return before `timeout_at`
+        // fires, and collapsing it to `Lookup` made the
+        // admin guard answer a terminal could-not-
+        // resolve 400 for a budget that simply ran out.
+        Ok(Ok(Err(e))) if e.kind() == std::io::ErrorKind::TimedOut => Err(DnsResolveError::Timeout),
         Ok(_) => Err(DnsResolveError::Lookup),
         Err(_) => Err(DnsResolveError::Timeout),
     }

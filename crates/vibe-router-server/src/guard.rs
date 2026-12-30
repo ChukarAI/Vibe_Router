@@ -599,6 +599,28 @@ pub fn is_forbidden_runtime_secret(s: &str) -> bool {
     vibe_router_core::parse_secret_reference(s).is_some()
 }
 
+/// Why upstream-URL validation refused (wave 156
+/// batch B): a permanent verdict on the URL itself,
+/// or a resolution that ran out of budget (gate
+/// saturated, wedged resolver, or the caller's shared
+/// deadline already spent). The timeout arm used to
+/// flatten into the terminal "could not be resolved"
+/// 400, telling the operator a transient saturation
+/// was a bad host; callers answer it retryable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamUrlError {
+    Invalid(String),
+    TimedOut(String),
+}
+
+impl UpstreamUrlError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Invalid(message) | Self::TimedOut(message) => message,
+        }
+    }
+}
+
 /// Validate a runtime-authored upstream/proxy URL against the SSRF policy.
 ///
 /// Async: after the literal check, the hostname is resolved and every
@@ -608,24 +630,52 @@ pub fn is_forbidden_runtime_secret(s: &str) -> bool {
 /// (the transport re-checks on every request, immediately before connect).
 /// An unresolvable host or a slow resolver fails closed.
 pub async fn validate_upstream_url(raw: &str, allow_local: bool) -> Result<(), String> {
-    let u = url::Url::parse(raw).map_err(|e| format!("invalid URL: {e}"))?;
+    validate_upstream_url_by(
+        raw,
+        allow_local,
+        std::time::Instant::now() + std::time::Duration::from_secs(3),
+    )
+    .await
+    .map_err(UpstreamUrlError::into_message)
+}
+
+/// [`validate_upstream_url`] spending only the budget
+/// remaining to `deadline` (wave 156 batch B): the
+/// admin mutations validate DNS between their
+/// preservation read and their write under one shared
+/// deadline (wave 154), but validation took a fresh
+/// 3s of its own, so a read landing past the deadline
+/// stacked a second bound behind it holding
+/// `admin_mutations` and every mutation queued behind
+/// it. The lookup budget is the lesser of the usual
+/// 3s and the remaining budget; a literal IP still
+/// answers itself with no lookup, whatever remains.
+pub async fn validate_upstream_url_by(
+    raw: &str,
+    allow_local: bool,
+    deadline: std::time::Instant,
+) -> Result<(), UpstreamUrlError> {
+    let invalid = |message: String| UpstreamUrlError::Invalid(message);
+    let u = url::Url::parse(raw).map_err(|e| invalid(format!("invalid URL: {e}")))?;
     match u.scheme() {
         "http" | "https" => {}
         s => {
-            return Err(format!(
+            return Err(invalid(format!(
                 "unsupported scheme `{s}`; only http:// and https:// are allowed"
-            ))
+            )))
         }
     }
     if allow_local {
         return Ok(());
     }
-    let host = u.host_str().ok_or_else(|| "URL has no host".to_string())?;
+    let host = u
+        .host_str()
+        .ok_or_else(|| invalid("URL has no host".to_string()))?;
     if host_is_blocked(host) {
-        return Err(format!(
+        return Err(invalid(format!(
             "host `{host}` is a loopback, link-local, or private address; \
              set server.allow_local_upstreams = true to permit trusted local upstreams"
-        ));
+        )));
     }
     let port = u.port_or_known_default().unwrap_or(443);
     // Gated resolution (wave 108 batch B): bare
@@ -633,13 +683,26 @@ pub async fn validate_upstream_url(raw: &str, allow_local: bool) -> Result<(), S
     // getaddrinfo per serial admin mutation against a
     // wedged resolver, starving storage scans of the
     // same pool — the wave-106 herd class. Same 3s
-    // budget, same fail-closed verdicts.
-    let lookup = vibe_router_providers::resolve_host_bounded_detailed(
-        host,
-        port,
-        std::time::Duration::from_secs(3),
-    )
-    .await;
+    // budget, capped at the caller's remaining budget
+    // (wave 156 batch B), same fail-closed verdicts.
+    let budget = std::time::Duration::from_secs(3)
+        .min(deadline.saturating_duration_since(std::time::Instant::now()));
+    // No budget left and a hostname to resolve: the
+    // timeout verdict without starting a lookup at
+    // all (a literal still answers itself below).
+    if budget.is_zero()
+        && host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_err()
+    {
+        return Err(UpstreamUrlError::TimedOut(format!(
+            "host `{host}` could not be resolved within the remaining \
+             budget; refusing to trust an unverifiable upstream — retry shortly"
+        )));
+    }
+    let lookup = vibe_router_providers::resolve_host_bounded_detailed(host, port, budget).await;
     match lookup {
         Ok(addrs) => {
             // Resolved answers: fake-IP placeholders allowed,
@@ -647,16 +710,22 @@ pub async fn validate_upstream_url(raw: &str, allow_local: bool) -> Result<(), S
             // The literal check above already applied the full
             // table to an IP written in the URL.
             if addrs.into_iter().any(|a| is_blocked_resolved_ip(a.ip())) {
-                return Err(format!(
+                return Err(invalid(format!(
                     "host `{host}` resolves to a loopback, link-local, or private address; \
                      set server.allow_local_upstreams = true to permit trusted local upstreams"
-                ));
+                )));
             }
         }
-        _ => {
-            return Err(format!(
+        Err(vibe_router_providers::DnsResolveError::Timeout) => {
+            return Err(UpstreamUrlError::TimedOut(format!(
+                "host `{host}` could not be resolved within the remaining \
+                 budget; refusing to trust an unverifiable upstream — retry shortly"
+            )));
+        }
+        Err(_) => {
+            return Err(invalid(format!(
                 "host `{host}` could not be resolved; refusing to trust an unverifiable upstream"
-            ));
+            )));
         }
     }
     Ok(())
@@ -939,6 +1008,32 @@ mod tests {
             .await
             .is_err());
         assert!(validate_upstream_url("not a url", false).await.is_err());
+    }
+
+    /// Wave 156 batch B: DNS validation spends only
+    /// the caller's remaining budget, and running out
+    /// of it is the typed timeout verdict (retryable
+    /// at the admin surface), never the terminal
+    /// could-not-resolve verdict. A past deadline
+    /// starts no lookup for a hostname; a public
+    /// literal still answers itself, and a blocked
+    /// literal stays the permanent verdict.
+    #[tokio::test]
+    async fn ssrf_dns_deadline_verdict_wave156() {
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        assert!(matches!(
+            validate_upstream_url_by("https://example.com/v1", false, past).await,
+            Err(UpstreamUrlError::TimedOut(_))
+        ));
+        assert!(
+            validate_upstream_url_by("https://93.184.216.34/v1", false, past)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            validate_upstream_url_by("https://127.0.0.1/v1", false, past).await,
+            Err(UpstreamUrlError::Invalid(_))
+        ));
     }
 
     #[test]
