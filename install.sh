@@ -772,15 +772,76 @@ fi
 # v0.1.0 base is the old release however spelled
 # (scheme/host/path case, www host, trailing slash),
 # whatever version rides beside it; a genuine mirror
-# base still installs.
+# base still installs. Wave 156 batch C: the next
+# spellings evaded it too - a default port, a
+# trailing-dot host, userinfo, percent-encoding, dot
+# segments, and a doubled slash all resolve to the
+# same GitHub asset - so the base is normalized
+# (query/fragment dropped, percent-decoded, userinfo
+# and default port and host root dot stripped, path
+# segments resolved) before it is judged.
 if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
-  base_norm="$(printf '%s' "$VIBE_ROUTER_BASE_URL" | tr '[:upper:]' '[:lower:]')"
-  while :; do
-    case "$base_norm" in
-      */) base_norm="${base_norm%/}" ;;
-      *) break ;;
+  base_norm="$(printf '%s' "$VIBE_ROUTER_BASE_URL" | tr '[:upper:]\\' '[:lower:]/')"
+  base_norm="${base_norm%%[?#]*}"
+  base_decoded=""
+  base_rest="$base_norm"
+  while case "$base_rest" in *%*) true ;; *) false ;; esac; do
+    base_decoded="$base_decoded${base_rest%%\%*}"
+    base_rest="${base_rest#*%}"
+    base_hex="$(printf '%.2s' "$base_rest")"
+    case "$base_hex" in
+      [0-9a-f][0-9a-f])
+        base_decoded="$base_decoded$(printf "\\$(printf '%03o' "0x$base_hex")")"
+        base_rest="${base_rest#??}"
+        ;;
+      *) base_decoded="$base_decoded%" ;;
     esac
   done
+  # A percent-decoded letter (%43 = C) states its
+  # case after the first lowering; lower again.
+  base_norm="$(printf '%s' "$base_decoded$base_rest" | tr '[:upper:]' '[:lower:]')"
+  case "$base_norm" in
+    http://*|https://*)
+      base_scheme="${base_norm%%://*}"
+      base_rest="${base_norm#*://}"
+      case "$base_rest" in
+        */*)
+          base_authority="${base_rest%%/*}"
+          base_path="/${base_rest#*/}"
+          ;;
+        *)
+          base_authority="$base_rest"
+          base_path=""
+          ;;
+      esac
+      base_authority="${base_authority##*@}"
+      case "$base_scheme:$base_authority" in
+        https:*:443) base_authority="${base_authority%:443}" ;;
+        http:*:80) base_authority="${base_authority%:80}" ;;
+      esac
+      base_authority="${base_authority%.}"
+      base_resolved=""
+      base_rest="$base_path"
+      while [ -n "$base_rest" ]; do
+        case "$base_rest" in
+          */*)
+            base_seg="${base_rest%%/*}"
+            base_rest="${base_rest#*/}"
+            ;;
+          *)
+            base_seg="$base_rest"
+            base_rest=""
+            ;;
+        esac
+        case "$base_seg" in
+          ''|.) ;;
+          ..) base_resolved="${base_resolved%/*}" ;;
+          *) base_resolved="$base_resolved/$base_seg" ;;
+        esac
+      done
+      base_norm="$base_scheme://$base_authority$base_resolved"
+      ;;
+  esac
   case "$base_norm" in
     https://github.com/chukarai/vibe_router/releases/download/v0.1.0|\
     http://github.com/chukarai/vibe_router/releases/download/v0.1.0|\

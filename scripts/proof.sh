@@ -656,7 +656,8 @@ STATUS_FILE="$(mktemp)"
 STREAM_FILE="$(mktemp)"
 ELAPSED_FILE="$(mktemp)"
 DATE_FILE="$(mktemp)"
-trap 'rm -f "$HDRS" "$STATUS_FILE" "$STREAM_FILE" "$ELAPSED_FILE" "$DATE_FILE"' EXIT
+STAMP_FILE="$(mktemp)"
+trap 'rm -f "$HDRS" "$STATUS_FILE" "$STREAM_FILE" "$ELAPSED_FILE" "$DATE_FILE" "$STAMP_FILE"' EXIT
 STATUS=""
 # Wave 155 batch C: the body stamp of the step being
 # judged (inference created/completed, or a refresh
@@ -832,7 +833,7 @@ req() {
 # family it invents, and a stated status line is the
 # 200 it served.
 headers_ok() { # $1 = expected media type, $2 = surface, $3 = body bytes
-  PROOF_TIMEOUT_VALUE="$TIMEOUT" PROOF_ANCHOR_VALUE="${PROCESS_STARTED:-${HEALTH_STARTED:-${CATALOG_CREATED:-}}}" PROOF_ELAPSED_VALUE="$(cat "$ELAPSED_FILE" 2>/dev/null)" PROOF_BODY_STAMP_VALUE="${BODY_STAMP:-}" PROOF_BODY_STAMP_KIND="${BODY_STAMP_KIND:-}" PROOF_DATE_FILE_VALUE="$DATE_FILE" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
+  PROOF_TIMEOUT_VALUE="$TIMEOUT" PROOF_ANCHOR_VALUE="${PROCESS_STARTED:-${HEALTH_STARTED:-${CATALOG_CREATED:-}}}" PROOF_ELAPSED_VALUE="$(cat "$ELAPSED_FILE" 2>/dev/null)" PROOF_BODY_STAMP_VALUE="${BODY_STAMP:-}" PROOF_BODY_STAMP_KIND="${BODY_STAMP_KIND:-}" PROOF_DATE_FILE_VALUE="$DATE_FILE" PROOF_STAMP_FILE_VALUE="$STAMP_FILE" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
 import calendar, os, re, sys, time, unicodedata
 try:
     raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -1451,10 +1452,14 @@ if reset is not None:
                 and hour <= 23 and minute <= 59
                 and second <= 59):
             sys.exit(1)
-        epoch = calendar.timegm(
+        # Wave 156 batch C: the reset instant is the
+        # serving clock's, judged below against the
+        # stated Date (or the run's prior stamp), not
+        # this clock alone: a wall-clock reset beside
+        # a coherently skewed Date scored 9/9, and the
+        # honest skewed reset failed the wall bound.
+        _reset_epoch = calendar.timegm(
             (year, month, day, hour, minute, second))
-        if not -300 <= epoch - time.time() <= 65:
-            sys.exit(1)
     elif not re.fullmatch(r"([1-9]|[1-5][0-9])s|1m0s", reset):
         sys.exit(1)
 # A cache HIT routed nothing: its cost and failover
@@ -1603,6 +1608,62 @@ if date_value is not None:
                 _fh.write(str(epoch))
         except Exception:
             pass
+# Wave 156 batch C: a Date first appearing on a
+# surface stating no stamp of its own (messages, the
+# terminal usage lookup) met only later stamps, so a
+# Date six days ahead there beside every stamp
+# already stated scored 9/9. The last stated stamp
+# of the run travels in a file; a stated Date meets
+# it too (an inference stamp inside the bounded run,
+# a refresh stamp never future beside it), and the
+# Anthropic reset above meets the same serving
+# clock. A coherently skewed clock still passes.
+_prior_kind = ""
+_prior_stamp = None
+_stamp_file = os.environ.get("PROOF_STAMP_FILE_VALUE") or ""
+if _stamp_file:
+    try:
+        _parts = open(_stamp_file).read().split()
+        if len(_parts) == 2:
+            _prior_kind = _parts[0]
+            _prior_stamp = float(_parts[1])
+    except Exception:
+        _prior_stamp = None
+_date_epoch = None
+if date_value is not None:
+    try:
+        _date_epoch = calendar.timegm(time.strptime(
+            date_value, "%a, %d %b %Y %H:%M:%S GMT"))
+    except ValueError:
+        _date_epoch = None
+if _date_epoch is not None and _prior_stamp is not None:
+    if _prior_kind == "inference" and abs(
+            _date_epoch - _prior_stamp) > 10 * _timeout_s + 300:
+        sys.exit(1)
+    if _prior_kind == "refresh" and \
+            _prior_stamp - _date_epoch > 300:
+        sys.exit(1)
+_reset_epoch_value = globals().get("_reset_epoch")
+if _reset_epoch_value is not None:
+    _anchor_epoch = _date_epoch
+    if _anchor_epoch is None and _stamp is not None:
+        _anchor_epoch = _stamp
+    if _anchor_epoch is None \
+            and _prior_kind == "inference":
+        _anchor_epoch = _prior_stamp
+    if _anchor_epoch is None:
+        if not -300 <= _reset_epoch_value - time.time() <= 65:
+            sys.exit(1)
+    elif not -300 <= _reset_epoch_value - _anchor_epoch \
+            <= 65 + (0 if _date_epoch is not None
+                     else 2 * _timeout_s + 300):
+        sys.exit(1)
+if _stamp is not None and _stamp_file:
+    try:
+        with open(_stamp_file, "w") as _fh:
+            _fh.write("%s %s" % (_stamp_kind, _stamp))
+    except Exception:
+        pass
 # A stated content-length is the body it rides on
 # (wave 139 batch C): canonical, inside the
 # proof's own download cap, never on the chunked

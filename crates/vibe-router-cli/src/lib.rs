@@ -21872,6 +21872,236 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status
     }
 
     #[test]
+    fn first_touch_wave156_late_date_reset_installer_spellings() {
+        // Wave 156 batch C: wave 155 met a stated Date
+        // with its own response stamp and every later
+        // stamp, but a Date first appearing on a surface
+        // stating no stamp of its own (messages, the
+        // terminal usage lookup) never met the stamps
+        // already stated, so a Date six days ahead there
+        // beside every stamp stating now scored 9/9. The
+        // Anthropic rate-limit reset was judged against
+        // this clock alone: a wall-clock reset beside a
+        // coherently skewed Date/stamps scored 9/9, and
+        // the honest coherently skewed reset failed.
+        // The installer twin: the explicit GitHub v0.1.0
+        // base spelled with a default port, a trailing-
+        // dot host, userinfo, percent-encoding, dot
+        // segments, or a doubled slash evaded the
+        // by-name refusal and downloaded.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave156");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""; wfmt=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; -w) wfmt=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+now=$(date +%s); now=$((now - now % 3600 - 1800))
+future=$((now + 518400)); future_ms=$((future * 1000))
+future_iso=$(python3 -c "import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))" "$future")
+future_date=$(python3 -c "import email.utils,sys; print(email.utils.formatdate(int(sys.argv[1]), usegmt=True))" "$future")
+reset_wall=$(python3 -c "import datetime,time; print(datetime.datetime.fromtimestamp(time.time()+30, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))")
+reset_future=$(python3 -c "import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1])+30, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))" "$future")
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$now,\"completed_at\":$now,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health_live='{"status":"ok"}'
+health_ready="{\"status\":\"ok\",\"started_at_unix\":$now}"
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream_stamp="\"created\":$now,"
+case "$PROOF_STUB_MODE" in
+  date_usage_future) health_ready='{"status":"ok"}' ;;
+  date_messages_future) health_ready='{"status":"ok"}'; stream_stamp="" ;;
+  reset_wall_skew|reset_coherent_skew)
+    health_ready='{"status":"ok"}'
+    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+    completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+    responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$future,\"completed_at\":$future,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+    usage="{\"rows\":[{\"request_id\":\"req-1\",\"ts_ms\":$future_ms,\"status\":200,\"error_code\":null,\"requested_model\":\"m\",\"operation\":\"chat\",\"provider\":\"stub\",\"prompt_tokens\":5,\"completion_tokens\":1}]}"
+    stream_stamp="\"created\":$future," ;;
+esac
+stream="data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",$stream_stamp\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+"
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+extra_hdrs=""
+case "$PROOF_STUB_MODE:$url" in
+  date_usage_future:*/api/usage/recent*) extra_hdrs="date: $future_date\r\n" ;;
+  date_messages_future:*/v1/messages) extra_hdrs="date: $future_date\r\n" ;;
+  reset_wall_skew:*/v1/messages) extra_hdrs="date: $future_date\r\nanthropic-ratelimit-requests-limit: 100\r\nanthropic-ratelimit-requests-remaining: 99\r\nanthropic-ratelimit-requests-reset: $reset_wall\r\n" ;;
+  reset_wall_skew:*) extra_hdrs="date: $future_date\r\n" ;;
+  reset_coherent_skew:*/v1/messages) extra_hdrs="date: $future_date\r\nanthropic-ratelimit-requests-limit: 100\r\nanthropic-ratelimit-requests-remaining: 99\r\nanthropic-ratelimit-requests-reset: $reset_future\r\n" ;;
+  reset_coherent_skew:*) extra_hdrs="date: $future_date\r\n" ;;
+esac
+if [ -n "$hdrs" ]; then
+  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra_hdrs\r\n" "$ctype" > "$hdrs"
+fi
+case "$url" in
+  */health/live) out=$health_live;;
+  */health/ready) out=$health_ready;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+status_out='200'
+case "$wfmt" in *time_total*) status_out='200 0.001';; esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status_out"; else printf '%s\n%s' "$out" "$status_out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        for mode in ["honest", "reset_coherent_skew"] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                ok && text.contains("9 pass, 0 fail"),
+                "{mode} proof still passes 9/9: {text}"
+            );
+        }
+        for (mode, fail) in [
+            ("date_usage_future", "FAIL usage"),
+            ("date_messages_future", "FAIL messages"),
+            ("reset_wall_skew", "FAIL messages"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(fail),
+                "{mode} must fail with \"{fail}\": {text}"
+            );
+        }
+        // Installer twin: every spelling of the explicit
+        // GitHub v0.1.0 base refuses by name pre-download.
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_installer = |base: &str| {
+            std::fs::remove_file(&log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        ibin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            (
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                log.exists(),
+            )
+        };
+        for base in [
+            "https://github.com:443/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "http://github.com:80/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.com./ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://user@github.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.com/ChukarAI/Vibe_Router/releases/download/v0.1%2E0",
+            "https://github.com/%43hukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.com/ChukarAI/Vibe_Router/releases/./download/v0.1.0",
+            "https://github.com/ChukarAI/Vibe_Router/releases/download/./v0.1.0",
+            "https://github.com/ChukarAI/Vibe_Router/releases/download/v0.1.0/.",
+            "https://github.com//ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.com/ChukarAI/Vibe_Router/x/../releases/download/v0.1.0",
+        ] {
+            let (text, downloaded) = run_installer(base);
+            assert!(
+                text.contains("v0.1.0 predates the installer assets") && !downloaded,
+                "installer base {base} must refuse v0.1.0 pre-download: {text}"
+            );
+        }
+        // A genuine mirror base still downloads.
+        let (text, downloaded) =
+            run_installer("https://mirror.example/ChukarAI/Vibe_Router/releases/download/v0.1.0");
+        assert!(
+            downloaded && !text.contains("predates the installer assets"),
+            "mirror base still installs: {text}"
+        );
+        // install.ps1 twin (static: no PowerShell here).
+        let ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            ps1.contains("UnescapeDataString"),
+            "install.ps1 normalizes the explicit GitHub v0.1.0 base"
+        );
+        // demo.sh twin (static): a stated latency meets
+        // the beat's measured elapsed, not only its
+        // timeout bound (proof.sh wave 155 twin).
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.contains("DEMO_BEAT_START_FILE"),
+            "demo latency meets the measured beat elapsed"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn docker_fresh_start_entrypoint_creates_open_default_config() {
         // Wave 80 batch C: the documented fresh Docker run
         // exited — the image passed an explicit

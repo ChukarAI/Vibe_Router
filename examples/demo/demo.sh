@@ -195,6 +195,10 @@ fi
 # lives in a temp dir, so the demo database (relative sqlite_path,
 # resolved against the config directory) lands there too.
 TMP_DIR="$(mktemp -d)"
+# Wave 156 batch C: the beat-start marker a stated
+# latency meets (proof.sh wave 155 twin); exported
+# for assert_headers_clean below.
+export DEMO_BEAT_START_FILE="$TMP_DIR/beat-start"
 CONFIG="$TMP_DIR/vibe-router.toml"
 sed -e "s/:20151\//:__PRIMARY__\//" -e "s/:20152\//:__BACKUP__\//" \
     -e "s/:20153\//:__PEER__\//" \
@@ -327,7 +331,7 @@ assert_ctype() { # $1 = expected media type, headers in $HDRS
 # is the 200 served (proof.sh twin).
 assert_headers_clean() { # $1 = plain|dashboard|chat|messages|stream
     python3 - "$HDRS" "$1" <<'PYEOF' || fail "stated headers are not the router's own ($1 beat)"
-import calendar, re, sys, time
+import calendar, os, re, sys, time
 raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 surface = sys.argv[2]
 seen = {}
@@ -538,6 +542,19 @@ value = stated("x-vibe-router-rtk-saved-bytes")
 assert value is None or canonical_int(value, True)
 latency = stated("x-vibe-router-latency-ms")
 assert latency is None or int(latency) <= 35000, latency
+# Wave 156 batch C: the timeout bound alone let a
+# 30s latency ride an instant beat (proof.sh wave
+# 155 twin); the stated latency meets the beat's
+# measured elapsed (5s slack). No marker (a beat
+# that states no latency) stays tolerated.
+_marker = os.environ.get("DEMO_BEAT_START_FILE") or ""
+if latency is not None and _marker:
+    try:
+        _started = float(open(_marker).read().strip())
+    except Exception:
+        _started = None
+    assert _started is None or int(latency) <= \
+        (time.time() - _started + 5) * 1000, latency
 date_value = stated("date")
 if date_value is not None:
     parsed = time.strptime(
@@ -1632,11 +1649,13 @@ assert_ctype application/json
 assert_headers_clean plain
 
 completion() { # $1 = model, $2 = header dump file
+    python3 -c 'import time; print(time.time())' > "$DEMO_BEAT_START_FILE"
     curl -fsS -m 30 -D "$2" "$BASE/v1/chat/completions" \
         -H 'Content-Type: application/json' \
         -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello\"}]}"
 }
 completion_msg() { # $1 = model, $2 = header dump file, $3 = message text
+    python3 -c 'import time; print(time.time())' > "$DEMO_BEAT_START_FILE"
     curl -fsS -m 30 -D "$2" "$BASE/v1/chat/completions" \
         -H 'Content-Type: application/json' \
         -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"$3\"}]}"
@@ -1958,6 +1977,7 @@ assert_headers_clean chat
 assert_cost_zero
 
 beat "8. Streaming via combo \"demo\": full text, first word included"
+python3 -c 'import time; print(time.time())' > "$DEMO_BEAT_START_FILE"
 curl -fsS -m 30 -N -D "$HDRS" "$BASE/v1/chat/completions" \
     -H 'Content-Type: application/json' \
     -d '{"model":"demo","stream":true,"messages":[{"role":"user","content":"Say hello"}]}' \
@@ -2279,6 +2299,7 @@ assert_headers_clean stream
 [ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected stream served-model mock-backup/demo-model"
 
 beat "9. Anthropic surface: POST /v1/messages with the same combo"
+python3 -c 'import time; print(time.time())' > "$DEMO_BEAT_START_FILE"
 curl -fsS -m 30 -D "$HDRS" "$BASE/v1/messages" \
     -H 'Content-Type: application/json' \
     -H 'anthropic-version: 2023-06-01' \
@@ -2493,6 +2514,7 @@ echo "  Rotation is the stated strategy, not failover: both members are"
 echo "  healthy, each success advances the cursor (sticky_limit = 1)."
 
 beat "11. Side endpoint: POST /v1/embeddings via the same combo (stated capability, priced usage)"
+python3 -c 'import time; print(time.time())' > "$DEMO_BEAT_START_FILE"
 curl -fsS -m 30 -D "$HDRS" "$BASE/v1/embeddings" \
     -H 'Content-Type: application/json' \
     -d '{"model":"demo","input":"hello"}' \

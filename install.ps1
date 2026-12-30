@@ -204,10 +204,46 @@ if ($Version -eq '0.1.0' -and -not $env:VIBE_ROUTER_BASE_URL) {
 # downloaded, the 404 then blaming unpublished assets.
 # The explicit GitHub v0.1.0 base is the old release
 # however spelled (scheme/host/path case, www host,
-# trailing slash), whatever version rides beside it;
+# trailing slash, and the wave-156 spellings below),
+# whatever version rides beside it;
 # a genuine mirror base still installs.
 if ($env:VIBE_ROUTER_BASE_URL) {
-    $BaseNorm = $env:VIBE_ROUTER_BASE_URL.TrimEnd('/').ToLowerInvariant()
+    # Wave 156 batch C (install.sh parity): normalize
+    # before judging - a default port, trailing-dot
+    # host, userinfo, percent-encoding, dot segments,
+    # or a doubled slash resolves to the same asset.
+    $BaseNorm = $env:VIBE_ROUTER_BASE_URL.ToLowerInvariant().Replace('\', '/')
+    $BaseNorm = ($BaseNorm -split '[?#]')[0]
+    try { $BaseNorm = [uri]::UnescapeDataString($BaseNorm).ToLowerInvariant() } catch { }
+    if ($BaseNorm -match '^(https?)://([^/]*)(/.*)?$') {
+        $BaseScheme = $Matches[1]
+        $BaseAuthority = $Matches[2]
+        $BasePath = $Matches[3]
+        if ($BaseAuthority.Contains('@')) {
+            $BaseAuthority = ($BaseAuthority -split '@')[-1]
+        }
+        if ($BaseScheme -eq 'https' -and $BaseAuthority.EndsWith(':443')) {
+            $BaseAuthority = $BaseAuthority.Substring(0, $BaseAuthority.Length - 4)
+        }
+        if ($BaseScheme -eq 'http' -and $BaseAuthority.EndsWith(':80')) {
+            $BaseAuthority = $BaseAuthority.Substring(0, $BaseAuthority.Length - 3)
+        }
+        $BaseAuthority = $BaseAuthority.TrimEnd('.')
+        $BaseSegments = @()
+        foreach ($BaseSeg in ($BasePath -split '/')) {
+            if ($BaseSeg -eq '' -or $BaseSeg -eq '.') { continue }
+            if ($BaseSeg -eq '..') {
+                if ($BaseSegments.Count -gt 1) {
+                    $BaseSegments = @($BaseSegments[0..($BaseSegments.Count - 2)])
+                } elseif ($BaseSegments.Count -eq 1) {
+                    $BaseSegments = @()
+                }
+                continue
+            }
+            $BaseSegments += $BaseSeg
+        }
+        $BaseNorm = $BaseScheme + '://' + $BaseAuthority + '/' + ($BaseSegments -join '/')
+    }
     if ($BaseNorm -in @(
             'https://github.com/chukarai/vibe_router/releases/download/v0.1.0',
             'http://github.com/chukarai/vibe_router/releases/download/v0.1.0',
