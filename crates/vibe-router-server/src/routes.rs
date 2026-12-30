@@ -17344,9 +17344,16 @@ pub async fn api_alerts_test(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// Deadline for one admin store call (wave 110 batch
-/// B): taken before the blocking-pool queue, so queue
-/// time counts against the storage lock wait. Wave
+/// Deadline for one admin mutation's storage work
+/// (wave 110 batch B; one per mutation, wave 154
+/// batch B): taken under the mutation lock before
+/// the blocking-pool queue, so queue time counts
+/// against the storage lock wait, and the
+/// preservation read and the write behind it spend
+/// the same budget instead of one fresh bound each:
+/// a read landing just inside its bound stacked a
+/// wedged write behind it for twice the stated
+/// bound holding `admin_mutations`. Wave
 /// 109 bounded that wait inside the task, but the
 /// deadline was computed when the queued task finally
 /// started and the caller awaited it unbounded — a
@@ -17359,8 +17366,8 @@ pub async fn api_alerts_test(State(state): State<Arc<AppState>>) -> Response {
 /// write already landing still reports its verdict
 /// for publish, while a still-queued task sees the
 /// deadline pass and writes nothing.
-fn admin_store_deadline() -> Instant {
-    Instant::now() + crate::state::STORAGE_READ_TIMEOUT
+fn admin_store_deadline(state: &AppState) -> Instant {
+    Instant::now() + state.admin_store_timeout
 }
 
 /// Refuse a store call whose deadline passed while
@@ -17492,12 +17499,6 @@ where
 /// with plain-insert semantics; routing these through
 /// it would drop the sync store's preserve-on-omit
 /// merge, so the sync calls move threads instead.)
-async fn store_list_providers(
-    state: &AppState,
-) -> Result<Vec<vibe_router_storage::RuntimeProvider>, String> {
-    store_list_providers_by(state, admin_store_deadline()).await
-}
-
 async fn store_list_providers_by(
     state: &AppState,
     deadline: Instant,
@@ -17588,13 +17589,6 @@ async fn store_list_providers_gated(
 /// [`store_list_providers`] for the upsert; the provider
 /// rides back out so publish/echo keep using it without
 /// a clone of its secrets.
-async fn store_upsert_provider(
-    state: &AppState,
-    rp: vibe_router_storage::RuntimeProvider,
-) -> Result<vibe_router_storage::RuntimeProvider, String> {
-    store_upsert_provider_by(state, rp, admin_store_deadline()).await
-}
-
 async fn store_upsert_provider_by(
     state: &AppState,
     rp: vibe_router_storage::RuntimeProvider,
@@ -17618,10 +17612,6 @@ async fn store_upsert_provider_by(
     store_call_bounded("provider save", deadline, task).await
 }
 
-async fn store_delete_provider(state: &AppState, id: &str) -> Result<bool, String> {
-    store_delete_provider_by(state, id, admin_store_deadline()).await
-}
-
 async fn store_delete_provider_by(
     state: &AppState,
     id: &str,
@@ -17638,12 +17628,6 @@ async fn store_delete_provider_by(
     store_call_bounded("provider delete", deadline, task).await
 }
 
-async fn store_list_combos(
-    state: &AppState,
-) -> Result<Vec<vibe_router_storage::RuntimeCombo>, String> {
-    store_list_combos_by(state, admin_store_deadline()).await
-}
-
 async fn store_list_combos_by(
     state: &AppState,
     deadline: Instant,
@@ -17654,13 +17638,6 @@ async fn store_list_combos_by(
         store.list_combos_by(deadline).map_err(|e| e.to_string())
     });
     store_call_bounded("combo list", deadline, task).await
-}
-
-async fn store_upsert_combo(
-    state: &AppState,
-    combo: vibe_router_storage::RuntimeCombo,
-) -> Result<(), String> {
-    store_upsert_combo_by(state, combo, admin_store_deadline()).await
 }
 
 async fn store_upsert_combo_by(
@@ -17676,10 +17653,6 @@ async fn store_upsert_combo_by(
             .map_err(|e| e.to_string())
     });
     store_call_bounded("combo save", deadline, task).await
-}
-
-async fn store_delete_combo(state: &AppState, name: &str) -> Result<bool, String> {
-    store_delete_combo_by(state, name, admin_store_deadline()).await
 }
 
 async fn store_delete_combo_by(
@@ -17749,17 +17722,20 @@ pub async fn api_providers(
             // wave-121 usage-gate verdict on this
             // surface). A real storage failure keeps
             // the persistence envelope.
+            // Permit wait and list share one deadline
+            // (wave 154 batch B): each spent a full
+            // storage bound, so a permit freeing just
+            // inside its wait stacked a wedged list
+            // behind it for twice the stated bound
+            // inside the flight.
+            let deadline = Instant::now() + crate::state::STORAGE_READ_TIMEOUT;
             let permit = compute_state
-                .provider_list_permit_bounded()
+                .provider_list_permit_by(deadline)
                 .await
                 .ok_or(crate::state::AdminPayloadError::ColdComputing)?;
             let stored = tokio::time::timeout(
-                crate::state::STORAGE_READ_TIMEOUT,
-                store_list_providers_gated(
-                    &compute_state,
-                    Some(permit),
-                    Instant::now() + crate::state::STORAGE_READ_TIMEOUT,
-                ),
+                deadline.saturating_duration_since(Instant::now()),
+                store_list_providers_gated(&compute_state, Some(permit), deadline),
             )
             .await
             .map_err(|_| crate::state::AdminPayloadError::ColdComputing)?
@@ -18371,7 +18347,8 @@ pub async fn api_provider_create(
             "provider `{id}` is declared in the config file and cannot be overridden at runtime"
         ));
     }
-    let stored = match store_list_providers(&state).await {
+    let deadline = admin_store_deadline(&state);
+    let stored = match store_list_providers_by(&state, deadline).await {
         Ok(stored) => stored,
         Err(e) => return persistence_error(&e),
     };
@@ -18575,7 +18552,7 @@ pub async fn api_provider_create(
 
     // Persist first; only publish to the live registry once durable, so a
     // storage failure surfaces as a real error instead of a phantom 201.
-    let rp = match store_upsert_provider(&state, rp).await {
+    let rp = match store_upsert_provider_by(&state, rp, deadline).await {
         Ok(rp) => rp,
         Err(e) => return persistence_error(&e),
     };
@@ -18754,7 +18731,8 @@ pub async fn api_provider_delete(
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
     let _mutation = state.admin_mutations.lock().await;
-    let stored = match store_list_providers(&state).await {
+    let deadline = admin_store_deadline(&state);
+    let stored = match store_list_providers_by(&state, deadline).await {
         Ok(stored) => stored,
         Err(e) => return persistence_error(&e),
     };
@@ -18776,7 +18754,7 @@ pub async fn api_provider_delete(
     }
     // Delete durably first: a storage failure must surface, not be
     // swallowed behind a 204 while the row resurrects on restart.
-    match store_delete_provider(&state, &id).await {
+    match store_delete_provider_by(&state, &id, deadline).await {
         Ok(true) => {}
         Ok(false) => return not_found_error(format!("no provider `{id}`")),
         Err(e) => return persistence_error(&e),
@@ -18954,6 +18932,7 @@ pub async fn api_combo_create(
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
     let _mutation = state.admin_mutations.lock().await;
+    let deadline = admin_store_deadline(&state);
     let registry = state.registry.clone();
     // Members must be concrete provider/model ids: a combo,
     // alias, or self reference used to pass via resolve() and
@@ -18979,7 +18958,7 @@ pub async fn api_combo_create(
     // must not silently reset it to fallback. (Auto/catalog
     // combos carry no strategy to preserve; their
     // description is generated text, never preserved.)
-    let stored = match store_list_combos(&state).await {
+    let stored = match store_list_combos_by(&state, deadline).await {
         Ok(stored) => stored.into_iter().find(|c| c.name == name),
         Err(e) => return persistence_error(&e),
     };
@@ -19037,7 +19016,7 @@ pub async fn api_combo_create(
             Err(detail) => return bad_request(&format!("combo `{name}`: {detail}")),
         };
     // Persist the trimmed name first; only publish once durable.
-    if let Err(e) = store_upsert_combo(
+    if let Err(e) = store_upsert_combo_by(
         &state,
         vibe_router_storage::RuntimeCombo {
             name: name.clone(),
@@ -19049,6 +19028,7 @@ pub async fn api_combo_create(
             created_at: None,
             updated_at: None,
         },
+        deadline,
     )
     .await
     {
@@ -19094,7 +19074,8 @@ pub async fn api_combo_delete(
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
     let _mutation = state.admin_mutations.lock().await;
-    let stored = match store_list_combos(&state).await {
+    let deadline = admin_store_deadline(&state);
+    let stored = match store_list_combos_by(&state, deadline).await {
         Ok(stored) => stored,
         Err(e) => return persistence_error(&e),
     };
@@ -19121,7 +19102,7 @@ pub async fn api_combo_delete(
     }
     // Durable delete first, like providers: on storage failure the
     // combo stays live and the error surfaces.
-    match store_delete_combo(&state, &name).await {
+    match store_delete_combo_by(&state, &name, deadline).await {
         Ok(true) => {
             // Routing changed: drop cached answers so a deleted combo
             // stops serving — bracketed purges (wave 40 audit A2).
@@ -20614,8 +20595,19 @@ pub async fn api_health(
             // Cold cache waits only the shared cold bound (wave
             // 93 batch B), degrading measured to unavailable
             // while the flight lands its snapshot.
+            // Aggregates and the provider list below
+            // share one cold deadline (wave 154 batch
+            // B): each spent a full cold bound
+            // sequentially, so aggregates landing just
+            // inside theirs stacked a wedged list
+            // behind them and the flight landed at
+            // twice the cold bound, past the cold-poll
+            // cap the caller already answered from.
+            let cold_deadline = Instant::now() + crate::state::COLD_EVIDENCE_BOUND;
             let (aggregates, measured_available) = match state
-                .model_aggregates_cached_bounded(crate::state::COLD_EVIDENCE_BOUND)
+                .model_aggregates_cached_bounded(
+                    cold_deadline.saturating_duration_since(Instant::now()),
+                )
                 .await
             {
                 Ok(aggregates) => (Some(aggregates), true),
@@ -20641,12 +20633,8 @@ pub async fn api_health(
             // storage-error degradation below), never a queue.
             let stored = match state.try_provider_list_permit() {
                 Some(permit) => match tokio::time::timeout(
-                    crate::state::COLD_EVIDENCE_BOUND,
-                    store_list_providers_gated(
-                        &state,
-                        Some(permit),
-                        Instant::now() + crate::state::COLD_EVIDENCE_BOUND,
-                    ),
+                    cold_deadline.saturating_duration_since(Instant::now()),
+                    store_list_providers_gated(&state, Some(permit), cold_deadline),
                 )
                 .await
                 {
@@ -21891,6 +21879,7 @@ pub async fn api_proxy_create(
     // transport's use-time literal re-check would refuse it,
     // but persisting a dead-on-arrival entry is still wrong).
     let _mutation = state.admin_mutations.lock().await;
+    let deadline = admin_store_deadline(&state);
     let mut allow_local = state.allow_local_upstreams();
     loop {
         if let Err(e) = validate_upstream_url(&url, allow_local).await {
@@ -21907,7 +21896,7 @@ pub async fn api_proxy_create(
         }
         allow_local = now;
     }
-    let existing = match state.backend.get_proxies().await {
+    let existing = match state.backend.get_proxies_by(deadline).await {
         Ok(proxies) => proxies.into_iter().find(|p| p.id == id),
         Err(e) => return persistence_error(&e.to_string()),
     };
@@ -21932,7 +21921,7 @@ pub async fn api_proxy_create(
         Some(prev) if *prev == record => "unchanged",
         Some(_) => "updated",
     };
-    if let Err(e) = state.backend.save_proxy(&record).await {
+    if let Err(e) = state.backend.save_proxy_by(&record, deadline).await {
         return persistence_error(&e.to_string());
     }
     // Routing changed (egress for future answers): purge
@@ -25979,6 +25968,142 @@ mod storage_error_tests {
                 Err(crate::state::StorageReadError::StillComputing(_))
             ),
             "scan past the shared deadline is still-computing: {result:?}"
+        );
+    }
+
+    /// Wave 154 batch B: an admin mutation's
+    /// preservation read and its write each took a
+    /// fresh storage bound, so a read landing just
+    /// inside its bound stacked a wedged write behind
+    /// it for twice the stated bound (20s in
+    /// production, holding `admin_mutations` and every
+    /// mutation queued behind it) - the wave-153
+    /// usage flush+scan shape on the admin surface.
+    /// One deadline taken under the mutation lock now
+    /// covers read and write together; the write past
+    /// it answers the retryable still-computing
+    /// verdict and queues nothing. The fake store
+    /// stands in for the slow read and the wedged
+    /// write at a shrunk bound.
+    #[tokio::test]
+    async fn admin_mutation_shares_one_deadline_wave154() {
+        struct SlowComboStore;
+        impl UsageStore for SlowComboStore {
+            fn append(&self, _r: UsageRecord) {}
+            fn recent(&self, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                store_err()
+            }
+            fn recent_by_request_id(&self, _id: &str, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                store_err()
+            }
+            fn recent_by_trace_id(&self, _id: &str, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                store_err()
+            }
+            fn recent_by_tags(&self, _t: &[String], _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                store_err()
+            }
+            fn export_range(
+                &self,
+                _f: Option<i64>,
+                _t: Option<i64>,
+                _l: u32,
+            ) -> StorageResult<Vec<StoredUsage>> {
+                store_err()
+            }
+            fn totals(&self) -> StorageResult<Totals> {
+                store_err()
+            }
+            fn daily_usage(
+                &self,
+                _f: i64,
+                _t: i64,
+            ) -> StorageResult<Vec<vibe_router_storage::DailyUsage>> {
+                store_err()
+            }
+        }
+        impl ProviderStore for SlowComboStore {
+            fn list_providers(&self) -> StorageResult<Vec<RuntimeProvider>> {
+                store_err()
+            }
+            fn upsert_provider(&self, _p: &RuntimeProvider) -> StorageResult<()> {
+                store_err()
+            }
+            fn delete_provider(&self, _id: &str) -> StorageResult<bool> {
+                store_err()
+            }
+        }
+        impl ComboStore for SlowComboStore {
+            fn list_combos(&self) -> StorageResult<Vec<RuntimeCombo>> {
+                store_err()
+            }
+            fn upsert_combo(&self, _c: &RuntimeCombo) -> StorageResult<()> {
+                store_err()
+            }
+            fn delete_combo(&self, _n: &str) -> StorageResult<bool> {
+                store_err()
+            }
+            fn list_combos_by(
+                &self,
+                _deadline: std::time::Instant,
+            ) -> StorageResult<Vec<RuntimeCombo>> {
+                // The preservation read lands just inside
+                // the bound.
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(Vec::new())
+            }
+            fn upsert_combo_by(
+                &self,
+                _c: &RuntimeCombo,
+                deadline: std::time::Instant,
+            ) -> StorageResult<()> {
+                // The write wedges on the storage lock:
+                // it waits out its deadline, then errors
+                // with nothing queued, exactly as the
+                // bounded lock wait does.
+                let wait = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(Duration::from_millis(400));
+                std::thread::sleep(wait);
+                if std::time::Instant::now() >= deadline {
+                    return Err(StorageError::Backend(
+                        "combo save timed out waiting for the storage lock; \
+                         nothing queued"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture config");
+        let mut state = AppState::build(&cfg, None).await.expect("state builds");
+        state.admin_store_timeout = Duration::from_millis(600);
+        state.store = Arc::new(SlowComboStore);
+        let state = Arc::new(state);
+        let input: ComboInput =
+            serde_json::from_value(json!({"name": "mine", "models": ["p/m"]})).unwrap();
+        let started = std::time::Instant::now();
+        let resp = api_combo_create(State(state), AdminJson(input)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(750),
+            "read + write answer inside one bound, not two stacked: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "write past the shared deadline is retryable, not a late 201"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
         );
     }
 

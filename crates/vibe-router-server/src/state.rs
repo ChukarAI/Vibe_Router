@@ -306,6 +306,13 @@ pub struct AppState {
     /// mutation of the same registry/auth/flags the admin
     /// handlers validate against.
     pub admin_mutations: tokio::sync::Mutex<()>,
+    /// Bound for one admin mutation's storage work
+    /// (wave 154 batch B): a field so tests can shrink
+    /// it, like the flight caps. Production is
+    /// [`STORAGE_READ_TIMEOUT`]; the preservation read
+    /// and the write behind it spend this one budget,
+    /// not one each.
+    pub(crate) admin_store_timeout: Duration,
     /// Process start (unix seconds): the stable `created` value
     /// advertised on `GET /v1/models`. It used to be `now` on
     /// every call, so every model looked newly created on each
@@ -4613,6 +4620,7 @@ impl AppState {
             deferred_records_dropped: AtomicU64::new(0),
             failed_auth: FailedAuthAtomics::default(),
             admin_mutations: tokio::sync::Mutex::new(()),
+            admin_store_timeout: STORAGE_READ_TIMEOUT,
             started_at_unix: now_unix_secs().max(0) as u64,
             draining: AtomicBool::new(false),
             readiness_cache: ReadinessCache::new(),
@@ -6331,11 +6339,21 @@ impl AppState {
     /// tab opened during that poll from sitting on a
     /// stale `already in flight` 500 until reopened. A
     /// wedged holder still fails the wait at the bound.
-    pub(crate) async fn provider_list_permit_bounded(
+    /// The wait is by the caller's deadline (wave 154
+    /// batch B): the
+    /// providers poll waited a full storage bound for
+    /// the permit and then spent a second full bound
+    /// on the list behind it, so a permit freeing
+    /// just inside its wait stacked a wedged list for
+    /// twice the stated bound inside the flight. The
+    /// wait now spends only the budget remaining to
+    /// the deadline the list itself inherits.
+    pub(crate) async fn provider_list_permit_by(
         &self,
+        deadline: Instant,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         tokio::time::timeout(
-            STORAGE_READ_TIMEOUT,
+            deadline.saturating_duration_since(Instant::now()),
             self.provider_list_gate.clone().acquire_owned(),
         )
         .await

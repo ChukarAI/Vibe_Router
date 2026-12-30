@@ -320,6 +320,32 @@ pub trait StorageBackend: Send + Sync {
         self.get_cost_breakdown().await
     }
 
+    /// Deadline forms of the proxy preservation read
+    /// and write (wave 154 batch B): proxy create
+    /// reads the stored record, then saves, and each
+    /// call took a fresh CRUD bound, so a read landing
+    /// just inside its bound stacked a wedged write
+    /// behind it for twice the stated bound holding
+    /// the admin-mutation lock - the wave-153 usage
+    /// flush+scan shape. Both calls now spend the
+    /// one deadline the mutation took under its lock.
+    /// The defaults judge the deadline at entry and
+    /// delegate; SQLite overrides to bound its lock
+    /// wait and external busy wait at the same
+    /// deadline, and its plain forms delegate here at
+    /// the CRUD bound.
+    async fn get_proxies_by(&self, deadline: Instant) -> BackendResult<Vec<ProxyRecord>> {
+        check_scan_deadline(deadline, "proxies load")?;
+        self.get_proxies().await
+    }
+
+    /// [`Self::save_proxy`] by `deadline` (see
+    /// [`Self::get_proxies_by`]).
+    async fn save_proxy_by(&self, proxy: &ProxyRecord, deadline: Instant) -> BackendResult<()> {
+        check_scan_deadline(deadline, "proxy save")?;
+        self.save_proxy(proxy).await
+    }
+
     /// Sync in-memory state to disk (for RAM-first zero-wear portable mode).
     /// Errors if queued usage rows could not be committed, so a
     /// snapshot never silently certifies completeness. The

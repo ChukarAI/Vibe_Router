@@ -4794,11 +4794,21 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn get_proxies(&self) -> BackendResult<Vec<ProxyRecord>> {
+        self.get_proxies_by(Instant::now() + self.crud_storage_timeout)
+            .await
+    }
+
+    async fn get_proxies_by(&self, deadline: Instant) -> BackendResult<Vec<ProxyRecord>> {
         let conn = self.conn.clone();
-        let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        let caller_deadline = lock_deadline + self.crud_storage_timeout / 2;
-        run_blocking_backend_bounded("proxies load", self.crud_caller_timeout(), move || {
-            let conn = lock_conn_bounded(&conn, lock_deadline, "proxies load")?;
+        // One deadline for the mutation's read and
+        // write (wave 154 batch B): the lock wait ends
+        // at it, the external busy wait and the caller
+        // bound get the same half-remaining execution
+        // grace the plain form's fresh bound gave.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let caller_deadline = deadline + remaining / 2;
+        run_blocking_backend_bounded("proxies load", remaining + remaining / 2, move || {
+            let conn = lock_conn_bounded(&conn, deadline, "proxies load")?;
             let _busy_guard = busy_timeout_until(&conn, caller_deadline)?;
             proxies_conn(&conn)
         })
@@ -4806,15 +4816,21 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn save_proxy(&self, proxy: &ProxyRecord) -> BackendResult<()> {
+        self.save_proxy_by(proxy, Instant::now() + self.crud_storage_timeout)
+            .await
+    }
+
+    async fn save_proxy_by(&self, proxy: &ProxyRecord, deadline: Instant) -> BackendResult<()> {
         let payload = serde_json::to_string(proxy)
             .map_err(|e| BackendError::Invalid(format!("encode proxy: {e}")))?;
         let id = proxy.id.clone();
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
-        let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        let caller_deadline = lock_deadline + self.crud_storage_timeout / 2;
-        run_blocking_backend_bounded("proxy save", self.crud_caller_timeout(), move || {
-            let conn = lock_conn_bounded(&conn, lock_deadline, "proxy save")?;
+        // Shared mutation deadline, as `get_proxies_by`.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let caller_deadline = deadline + remaining / 2;
+        run_blocking_backend_bounded("proxy save", remaining + remaining / 2, move || {
+            let conn = lock_conn_bounded(&conn, deadline, "proxy save")?;
             let _busy_guard = busy_timeout_until(&conn, caller_deadline)?;
             conn.execute(
                 "INSERT INTO proxies (id, payload) VALUES (?1, ?2)
