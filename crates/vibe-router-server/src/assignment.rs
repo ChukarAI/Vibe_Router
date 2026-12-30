@@ -483,12 +483,26 @@ fn credential_of(member: &str, state: &AppState, cache: &CredentialCache) -> Cre
     }
     // An absent provider states no credential verdict
     // (resolvable members have one; this is defensive).
-    let verdict = state
-        .registry
-        .provider(provider_id)
-        .map_or(CredentialServability::Servable, |provider| {
-            provider.credential_servability()
-        });
+    // Wave 158 batch B: this fallback judges a provider
+    // the prefetch + missing-provider pass never
+    // enumerated (a catalog landing mid-compute), so it
+    // must not park the synchronous segment on the
+    // pool's 2s cold wait, serially per such provider,
+    // outside the payload credential deadline the
+    // parallel passes share. Known verdicts judge
+    // inline; a cold verdict reads Unavailable for
+    // this payload, exactly the deadline-miss verdict,
+    // while its claimed background refresh lands the
+    // true verdict for the next payload.
+    let verdict =
+        state
+            .registry
+            .provider(provider_id)
+            .map_or(CredentialServability::Servable, |provider| {
+                provider
+                    .credential_servability_known_nonblocking()
+                    .unwrap_or(CredentialServability::Unavailable)
+            });
     cache.borrow_mut().insert(provider_id.to_string(), verdict);
     verdict
 }
@@ -5926,6 +5940,72 @@ mod tests {
         let future = std::time::Instant::now() + CREDENTIAL_JUDGE_DEADLINE;
         let verdicts = prefetch_credentials(&state, vec!["p".to_string()], future);
         assert_eq!(verdicts["p"], CredentialServability::Servable);
+    }
+
+    #[tokio::test]
+    async fn credential_of_cold_verdict_never_parks_sync_segment_wave158() {
+        // Wave 158 batch B: `credential_of` is the
+        // snapshot scan's fallback for a provider the
+        // prefetch + missing-provider pass never
+        // enumerated (a catalog landing mid-compute).
+        // It judged with the parking form, so each such
+        // provider with a cold file-secret verdict
+        // parked the synchronous segment up to the
+        // pool's 2s cold wait, serially per provider,
+        // outside the payload credential deadline the
+        // parallel passes share. The fallback now
+        // judges known verdicts inline and reads a
+        // cold verdict Unavailable for this payload -
+        // exactly the deadline-miss verdict - while
+        // the claimed background refresh lands the
+        // true verdict for the next payload.
+        let state = readiness_state().await;
+        let dir = std::env::temp_dir().join(format!(
+            "vr-assignment-cold-credential-wave158-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let key_path = dir.join("cold.key");
+        std::fs::write(&key_path, "sk-cold-wave158\n").expect("key file");
+        let cfg = vibe_router_config::AppConfig::parse_str(&format!(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"cold\"\nbase_url = \"https://93.184.216.36/v1\"\n\
+             api_keys = [\"file:{}\"]\n\
+             [[providers.models]]\nid = \"m\"\n",
+            key_path.display()
+        ))
+        .expect("fixture");
+        state
+            .registry
+            .set_runtime_provider(vibe_router_providers::build_provider(&cfg.providers[0]));
+        let cache = CredentialCache::default();
+        let started = std::time::Instant::now();
+        let verdict = credential_of("cold/m", &state, &cache);
+        assert_eq!(
+            verdict,
+            CredentialServability::Unavailable,
+            "cold verdict reads unavailable for this payload, never parks for it"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "cold fallback never parks the sync segment: {:?}",
+            started.elapsed()
+        );
+        // The claimed refresh lands the true verdict;
+        // the next payload's fallback judges it inline.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let fresh = CredentialCache::default();
+            if credential_of("cold/m", &state, &fresh) == CredentialServability::Servable {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background refresh lands the true verdict"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
