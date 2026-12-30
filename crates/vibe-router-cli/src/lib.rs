@@ -9525,7 +9525,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/live|*/health/ready) out='{"ok":true}' ;;
@@ -9812,7 +9812,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/live|*/health/ready) out='{"status":"error"}' ;;
@@ -10001,7 +10001,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/live|*/health/ready) out='{health}' ;;
@@ -15700,7 +15700,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/live|*/health/ready) out='{{"status":"ok"}}' ;;
@@ -15838,7 +15838,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/live|*/health/ready) out='{{"status":"ok"}}' ;;
@@ -16099,7 +16099,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ] && [ "$PROOF_STUB_MODE" != "noreqid" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 roles='{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}'
 models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
@@ -16389,7 +16389,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
 models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
@@ -16552,7 +16552,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
 models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
@@ -16752,7 +16752,7 @@ for a in "$@"; do
   url=$a
 done
 if [ -n "$hdrs" ]; then
-  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"
+  printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
 models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
@@ -16968,9 +16968,9 @@ done
 if [ -n "$hdrs" ]; then
   case "$PROOF_STUB_MODE" in
     no_provider_hdr)
-      printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\n' > "$hdrs" ;;
+      printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac ;;
     *)
-      printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs" ;;
+      printf 'x-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n' > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac ;;
   esac
 fi
 assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
@@ -17227,11 +17227,11 @@ esac
 if [ -n "$hdrs" ]; then
   case "$PROOF_STUB_MODE" in
     dup_hdr)
-      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\nx-vibe-router-provider: stub\r\n\r\n' "$ctype" > "$hdrs" ;;
+      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\nx-vibe-router-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac ;;
     invis_hdr)
-      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: \342\200\213\r\nx-vr-provider: \342\200\213\r\n\r\n' "$ctype" > "$hdrs" ;;
+      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: \342\200\213\r\nx-vr-provider: \342\200\213\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac ;;
     *)
-      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs" ;;
+      printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac ;;
   esac
 fi
 case "$url" in
@@ -17445,7 +17445,7 @@ data: [DONE]
     usage='{{"rows":[{{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":999,"completion_tokens":888,"total_tokens":-1,"cost_micros":-5,"cost":"banana","failovers":0,"route":{{"v":1,"combo":"m","served":"zzz/model","chain_len":1,"failovers":0,"attempts":[{{"candidate":"a","provider":"stub","model":"m"}},{{"candidate":"b","provider":"stub","model":"m"}}]}}}}]}}' ;;
 esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health ;;
@@ -17663,7 +17663,7 @@ case "$url" in
   */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra='' ;;
 esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health ;;
@@ -17881,7 +17881,7 @@ case "$url" in
   */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra="$plain_extra" ;;
 esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health ;;
@@ -18215,7 +18215,7 @@ if [ "$PROOF_STUB_MODE" = hdr_cache_rel ]; then
   extra='x-vibe-router-served-model: cache\r\nx-vr-served-model: cache\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\nx-vibe-router-affinity: hit\r\nx-vr-affinity: hit\r\n';; esac
 fi
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: %s\r\nx-request-id: %s\r\nx-vibe-router-provider: %s\r\nx-vr-provider: %s\r\n%b\r\n' "$ctype" "$reqid" "$reqid" "$prov" "$prov" "$extra" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: %s\r\nx-request-id: %s\r\nx-vibe-router-provider: %s\r\nx-vr-provider: %s\r\n%b\r\n' "$ctype" "$reqid" "$reqid" "$prov" "$prov" "$extra" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -18385,7 +18385,7 @@ esac
 assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
 case "$url" in */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra="$plain_extra";; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -18586,7 +18586,7 @@ if [ "$PROOF_STUB_MODE" = ratelimit_bounds ]; then
 fi
 case "$url" in */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra="$plain_extra";; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -18791,7 +18791,7 @@ if [ "$PROOF_STUB_MODE" = ratelimit_bounds ]; then
 fi
 case "$url" in */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra="$plain_extra";; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$ctype" "$extra" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -18957,7 +18957,7 @@ case "$PROOF_STUB_MODE" in
 esac
 case "$url" in */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra="$plain_extra";; esac
 if [ -n "$hdrs" ]; then
-  printf '%s\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$status_line" "$ctype" "$extra" > "$hdrs"
+  printf '%s\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n%b\r\n' "$status_line" "$ctype" "$extra" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -19105,7 +19105,7 @@ case "$PROOF_STUB_MODE" in
   usage_invented) usage='{"credits":999,"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1,"credits":999,"route":{"v":1,"credits":999,"attempts":[{"candidate":"stub/m","provider":"stub","model":"m","index":0,"outcome":"served","credits":999}],"affinity":{"outcome":"miss","source":"prefix","credits":999}}}]}' ;;
 esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -19290,7 +19290,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -19440,7 +19440,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -19623,7 +19623,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -19821,9 +19821,9 @@ ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
   if [ -n "$served" ]; then
-    printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: %s\r\nx-vr-provider: %s\r\nx-vibe-router-served-model: %s\r\nx-vr-served-model: %s\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\n\r\n' "$ctype" "$provider" "$provider" "$served" "$served" > "$hdrs"
+    printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: %s\r\nx-vr-provider: %s\r\nx-vibe-router-served-model: %s\r\nx-vr-served-model: %s\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\n\r\n' "$ctype" "$provider" "$provider" "$served" "$served" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
   else
-    printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: %s\r\nx-vr-provider: %s\r\n\r\n' "$ctype" "$provider" "$provider" > "$hdrs"
+    printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: %s\r\nx-vr-provider: %s\r\n\r\n' "$ctype" "$provider" "$provider" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
   fi
 fi
 case "$url" in
@@ -20022,7 +20022,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -20225,7 +20225,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -20407,7 +20407,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -20583,7 +20583,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -20733,7 +20733,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -20898,7 +20898,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -21064,7 +21064,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -21253,7 +21253,7 @@ esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
 if [ -n "$hdrs" ]; then
-  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n' "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/*) out=$health;;
@@ -21459,7 +21459,7 @@ case "$url" in
     fi ;;
 esac
 if [ -n "$hdrs" ]; then
-  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra_hdrs\r\n" "$ctype" > "$hdrs"
+  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra_hdrs\r\n" "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/live) out=$health_live;;
@@ -21669,7 +21669,7 @@ case "$PROOF_STUB_MODE:$url" in
   *) extra_hdrs="" ;;
 esac
 if [ -n "$hdrs" ]; then
-  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra_hdrs\r\n" "$ctype" > "$hdrs"
+  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra_hdrs\r\n" "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/live) out=$health_live;;
@@ -21945,7 +21945,7 @@ case "$PROOF_STUB_MODE:$url" in
   reset_coherent_skew:*) extra_hdrs="date: $future_date\r\n" ;;
 esac
 if [ -n "$hdrs" ]; then
-  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra_hdrs\r\n" "$ctype" > "$hdrs"
+  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra_hdrs\r\n" "$ctype" > "$hdrs"; case "$url" in */v1/responses) sed -i 's/req-1/req-2/g' "$hdrs";; */v1/messages) sed -i 's/req-1/req-3/g' "$hdrs";; */v1/chat/completions) case "$body" in *stream*) sed -i 's/req-1/req-4/g' "$hdrs";; esac;; esac
 fi
 case "$url" in
   */health/live) out=$health_live;;
@@ -22097,6 +22097,222 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status
         assert!(
             demo.contains("DEMO_BEAT_START_FILE"),
             "demo latency meets the measured beat elapsed"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn first_touch_wave157_request_id_replay_installer_port_zeros() {
+        // Wave 157 batch C: every stated figure met
+        // every other, but the identity figure never
+        // met itself across requests. The router mints
+        // a fresh x-vibe-request-id per inference
+        // request (two identical requests mint two
+        // ids), yet a canned stub stating one id on
+        // the completion, responses, messages, and
+        // stream answers scored proof 9/9, and the
+        // same replay completed the demo beats. A
+        // stated inference request-id now travels
+        // between steps and must be new on each
+        // inference surface; the pair tolerated on
+        // plain/health surfaces for older stubs stays
+        // unrecorded. The installer twin: the explicit
+        // GitHub v0.1.0 base spelled with a leading-zero
+        // default port (:0443, :080) evaded the by-name
+        // refusal and downloaded, because only the
+        // canonical :443/:80 spelling was stripped;
+        // the port is numeric, so both installers
+        // normalize its leading zeros before judging.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave157");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""; wfmt=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; -w) wfmt=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+now=$(date +%s); now=$((now - now % 3600 - 1800))
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$now,\"completed_at\":$now,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health_live='{"status":"ok"}'
+health_ready="{\"status\":\"ok\",\"started_at_unix\":$now}"
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream="data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+"
+rid="req-1"
+case "$PROOF_STUB_MODE" in
+  honest)
+    case "$url" in
+      */v1/responses) rid="req-2" ;;
+      */v1/messages) rid="req-3" ;;
+      */v1/chat/completions) case "$body" in *stream*) rid="req-4" ;; esac ;;
+    esac ;;
+  same_id_stream)
+    case "$url" in
+      */v1/responses) rid="req-2" ;;
+      */v1/messages) rid="req-3" ;;
+    esac ;;
+esac
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+if [ -n "$hdrs" ]; then
+  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: %s\r\nx-request-id: %s\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n\r\n" "$ctype" "$rid" "$rid" > "$hdrs"
+fi
+case "$url" in
+  */health/live) out=$health_live;;
+  */health/ready) out=$health_ready;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+status_out='200'
+case "$wfmt" in *time_total*) status_out='200 0.001';; esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status_out"; else printf '%s\n%s' "$out" "$status_out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest distinct-id proof still passes 9/9: {text}"
+        );
+        for (mode, fail) in [
+            ("same_id_all", "FAIL responses"),
+            ("same_id_stream", "FAIL stream"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(fail),
+                "{mode} must fail with \"{fail}\": {text}"
+            );
+        }
+        // Installer twin: a leading-zero default port
+        // is the same GitHub v0.1.0 base and refuses
+        // by name pre-download.
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_installer = |base: &str| {
+            std::fs::remove_file(&log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        ibin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            (
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                log.exists(),
+            )
+        };
+        for base in [
+            "https://github.com:0443/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.com:000443/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "http://github.com:080/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://www.github.com:0443/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://user@github.com:0443/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.com.:0443/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+        ] {
+            let (text, downloaded) = run_installer(base);
+            assert!(
+                text.contains("v0.1.0 predates the installer assets") && !downloaded,
+                "installer base {base} must refuse v0.1.0 pre-download: {text}"
+            );
+        }
+        // A genuine mirror base still downloads,
+        // leading-zero port spelling included.
+        let (text, downloaded) = run_installer(
+            "https://mirror.example:0443/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+        );
+        assert!(
+            downloaded && !text.contains("predates the installer assets"),
+            "mirror base still installs: {text}"
+        );
+        // install.ps1 twin (static: no PowerShell here).
+        let ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            ps1.contains("0+([0-9]+)"),
+            "install.ps1 normalizes a leading-zero default port"
+        );
+        // demo.sh twin (static): a stated inference
+        // request-id must be new on each beat.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.contains("DEMO_REQIDS_FILE"),
+            "demo request-ids are distinct per beat"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

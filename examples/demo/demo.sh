@@ -199,6 +199,12 @@ TMP_DIR="$(mktemp -d)"
 # latency meets (proof.sh wave 155 twin); exported
 # for assert_headers_clean below.
 export DEMO_BEAT_START_FILE="$TMP_DIR/beat-start"
+# Wave 157 batch C: the inference request-ids stated
+# so far, exported for assert_headers_clean below;
+# the router mints a fresh id per request, so a
+# replayed id across beats is a canned answer
+# (proof.sh twin).
+export DEMO_REQIDS_FILE="$TMP_DIR/beat-request-ids"
 CONFIG="$TMP_DIR/vibe-router.toml"
 sed -e "s/:20151\//:__PRIMARY__\//" -e "s/:20152\//:__BACKUP__\//" \
     -e "s/:20153\//:__PEER__\//" \
@@ -681,6 +687,28 @@ for kinds_name, matches_name, action_name in (
     if action == "warn" and matches is not None \
             and int(matches) == 0:
         assert "unscannable_text" in kinds, kinds_value
+# Wave 157 batch C: the router mints a fresh
+# x-vibe-request-id per inference request, so the
+# same id stated on two inference beats is a canned
+# replay completing the demo (proof.sh twin). The
+# pair tolerated on plain/dashboard beats stays
+# unrecorded; an absent id stays tolerated.
+_reqid_value = stated("x-vibe-request-id")
+_reqids_file = os.environ.get("DEMO_REQIDS_FILE") or ""
+if _reqid_value is not None and _reqids_file and surface in (
+        "chat", "messages", "stream"):
+    _seen_ids = set()
+    try:
+        _seen_ids = set(
+            open(_reqids_file).read().split())
+    except Exception:
+        _seen_ids = set()
+    assert _reqid_value not in _seen_ids, _reqid_value
+    try:
+        with open(_reqids_file, "a") as _fh:
+            _fh.write(_reqid_value + "\n")
+    except Exception:
+        pass
 dropped = stated("x-vibe-dropped-fields")
 if dropped is not None:
     names = dropped.split(",")

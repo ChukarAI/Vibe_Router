@@ -657,7 +657,8 @@ STREAM_FILE="$(mktemp)"
 ELAPSED_FILE="$(mktemp)"
 DATE_FILE="$(mktemp)"
 STAMP_FILE="$(mktemp)"
-trap 'rm -f "$HDRS" "$STATUS_FILE" "$STREAM_FILE" "$ELAPSED_FILE" "$DATE_FILE" "$STAMP_FILE"' EXIT
+REQIDS_FILE="$(mktemp)"
+trap 'rm -f "$HDRS" "$STATUS_FILE" "$STREAM_FILE" "$ELAPSED_FILE" "$DATE_FILE" "$STAMP_FILE" "$REQIDS_FILE"' EXIT
 STATUS=""
 # Wave 155 batch C: the body stamp of the step being
 # judged (inference created/completed, or a refresh
@@ -833,7 +834,7 @@ req() {
 # family it invents, and a stated status line is the
 # 200 it served.
 headers_ok() { # $1 = expected media type, $2 = surface, $3 = body bytes
-  PROOF_TIMEOUT_VALUE="$TIMEOUT" PROOF_ANCHOR_VALUE="${PROCESS_STARTED:-${HEALTH_STARTED:-${CATALOG_CREATED:-}}}" PROOF_ELAPSED_VALUE="$(cat "$ELAPSED_FILE" 2>/dev/null)" PROOF_BODY_STAMP_VALUE="${BODY_STAMP:-}" PROOF_BODY_STAMP_KIND="${BODY_STAMP_KIND:-}" PROOF_DATE_FILE_VALUE="$DATE_FILE" PROOF_STAMP_FILE_VALUE="$STAMP_FILE" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
+  PROOF_TIMEOUT_VALUE="$TIMEOUT" PROOF_ANCHOR_VALUE="${PROCESS_STARTED:-${HEALTH_STARTED:-${CATALOG_CREATED:-}}}" PROOF_ELAPSED_VALUE="$(cat "$ELAPSED_FILE" 2>/dev/null)" PROOF_BODY_STAMP_VALUE="${BODY_STAMP:-}" PROOF_BODY_STAMP_KIND="${BODY_STAMP_KIND:-}" PROOF_DATE_FILE_VALUE="$DATE_FILE" PROOF_STAMP_FILE_VALUE="$STAMP_FILE" PROOF_REQIDS_FILE_VALUE="$REQIDS_FILE" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
 import calendar, os, re, sys, time, unicodedata
 try:
     raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -1664,6 +1665,40 @@ if _stamp is not None and _stamp_file:
             _fh.write("%s %s" % (_stamp_kind, _stamp))
     except Exception:
         pass
+# Wave 157 batch C: every stated figure met every
+# other, but the identity figure never met itself
+# across requests. The router mints a fresh
+# x-vibe-request-id per inference request (two
+# identical requests mint two ids), yet a canned
+# stub stating one id on the completion, responses,
+# messages, and stream answers scored 9/9. A stated
+# inference request-id travels between steps and
+# must be new on each inference surface (a re-judge
+# of the same surface states the same id); the pair
+# tolerated on plain/health surfaces for older
+# stubs stays unrecorded, and an absent id stays
+# tolerated like every absent figure.
+_reqid_value = stated("x-vibe-request-id")
+_reqids_file = os.environ.get("PROOF_REQIDS_FILE_VALUE") or ""
+if _reqid_value is not None and _reqids_file and surface in (
+        "chat", "responses", "messages", "stream"):
+    _seen_ids = {}
+    try:
+        for _line in open(_reqids_file):
+            _parts = _line.split(None, 1)
+            if len(_parts) == 2:
+                _seen_ids[_parts[1].strip()] = _parts[0]
+    except Exception:
+        _seen_ids = {}
+    if _reqid_value in _seen_ids \
+            and _seen_ids[_reqid_value] != surface:
+        sys.exit(1)
+    if _reqid_value not in _seen_ids:
+        try:
+            with open(_reqids_file, "a") as _fh:
+                _fh.write("%s %s\n" % (surface, _reqid_value))
+        except Exception:
+            pass
 # A stated content-length is the body it rides on
 # (wave 139 batch C): canonical, inside the
 # proof's own download cap, never on the chunked

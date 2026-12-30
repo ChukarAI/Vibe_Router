@@ -222,6 +222,13 @@ if ($env:VIBE_ROUTER_BASE_URL) {
         if ($BaseAuthority.Contains('@')) {
             $BaseAuthority = ($BaseAuthority -split '@')[-1]
         }
+        # Wave 157 batch C (install.sh parity): the
+        # port is numeric, so a leading-zero default
+        # port (:0443, :080) is the same GitHub asset;
+        # normalize its leading zeros before judging.
+        if ($BaseAuthority -match '^(.*):0+([0-9]+)$') {
+            $BaseAuthority = $Matches[1] + ':' + $Matches[2]
+        }
         if ($BaseScheme -eq 'https' -and $BaseAuthority.EndsWith(':443')) {
             $BaseAuthority = $BaseAuthority.Substring(0, $BaseAuthority.Length - 4)
         }

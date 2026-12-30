@@ -815,6 +815,24 @@ if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
           ;;
       esac
       base_authority="${base_authority##*@}"
+      # Wave 157 batch C: the port is numeric, so a
+      # leading-zero default port (:0443, :080) is
+      # the same GitHub asset and evaded the refusal
+      # below; normalize its leading zeros first.
+      case "$base_authority" in
+        *:[0-9]*)
+          base_port="${base_authority##*:}"
+          case "$base_port" in
+            *[!0-9]*) ;;
+            *)
+              while case "$base_port" in 0?*) true ;; *) false ;; esac; do
+                base_port="${base_port#0}"
+              done
+              base_authority="${base_authority%:*}:$base_port"
+              ;;
+          esac
+          ;;
+      esac
       case "$base_scheme:$base_authority" in
         https:*:443) base_authority="${base_authority%:443}" ;;
         http:*:80) base_authority="${base_authority%:80}" ;;
