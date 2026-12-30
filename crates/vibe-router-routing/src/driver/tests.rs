@@ -2009,6 +2009,155 @@ async fn quota_dead_hit_allowance_chain_wave157() {
 }
 
 #[tokio::test]
+async fn clear_account_bound_key_sibling_skipped_bound_by_serves_wave158() {
+    // Wave 158 batch A: the account-bound statement
+    // (`account bound to this key is suspended` on a
+    // 400 envelope) booked the auth verdict, so the
+    // sibling re-burned the stated-dead account; it
+    // engages the sibling skip as its bare twin does.
+    // A dead key bound to its account (`key bound to
+    // your account is revoked`) booked the
+    // clear-account verdict, so the sibling on another
+    // key was skipped instead of serving.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("account bound to this key is suspended"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) = explained(&r, chain_body()).await;
+    let routed = routed.expect("distinct provider serves");
+    assert_eq!(routed.candidate.model, "b/z");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "sibling not contacted"
+    );
+    assert!(
+        outcomes(&explain).contains(&"blocked_cooldown"),
+        "sibling explained blocked_cooldown: {:?}",
+        outcomes(&explain)
+    );
+    // Bound-to dead-key control: sibling contacted
+    // and serves.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("key bound to your account is revoked"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, _explain) = explained(&r, chain_body()).await;
+    let routed = routed.expect("sibling serves past the bound-to dead key");
+    assert_eq!(routed.candidate.model, "a/y");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn quota_dead_no_token_allowance_left_chain_wave158() {
+    // Wave 158 batch A: the daily-free head states no
+    // token allowance left with an hours-long wait on
+    // a 400 envelope; the form stated no verdict, so
+    // the chain stopped terminal on the head instead
+    // of booking the quota-dead verdict, skipping the
+    // sibling sharing the dead allowance, and ending
+    // fast with a bounded Retry-After while the paid
+    // member stays uncontacted over budget.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(true)));
+    metadata.insert("a/y".to_string(), (None, None, Some(true)));
+    metadata.insert("b/z".to_string(), (None, None, Some(false)));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("no token allowance left, retry in 9 hours"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_metadata(metadata)
+            .with_pool_less_providers(vec!["a".to_string()]),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    )
+    .with_budget_gate(Arc::new(FixedBudget(true)));
+    let start = std::time::Instant::now();
+    let err = r.route(chain_body()).await.expect_err("terminal error");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "fast terminal, no stated-wait sleep: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "only the quota-dead head contacted; sibling and paid never"
+    );
+    assert_eq!(err.status(), 429, "{}", err.message());
+    let retry_after = err.retry_after_secs().expect("bounded retry-after");
+    assert!(
+        (1..=86_400).contains(&retry_after),
+        "retry-after bounded: {retry_after}"
+    );
+}
+
+#[tokio::test]
 async fn clear_account_behind_key_sibling_skipped_issued_by_serves_wave156() {
     // Wave 156 batch A: the account-behind statement
     // (`account behind this key is suspended` on a
