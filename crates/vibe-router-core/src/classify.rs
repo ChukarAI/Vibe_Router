@@ -2151,6 +2151,13 @@ pub fn needle_at_token_start(lower: &str, needle: &str) -> bool {
 /// skip and burn a sibling on another, healthy key.
 fn governed_occurrence(lower: &str, start: usize, governors: &[&str], subjects: &[&str]) -> bool {
     let before = lower[..start].trim_end_matches([' ', '\t']);
+    // Wave 156 batch A: the governed noun may carry
+    // its `api` adjective (`account of the api key is
+    // suspended` beside `account of this key`): the
+    // adjective is part of the governed noun, not a
+    // word between it and its governor, so the key
+    // container occurrence states the account.
+    let before = before.strip_suffix(" api").unwrap_or(before);
     // An optional determiner between the governor and
     // the governed noun (`associated with your
     // account`, `for this key`).
@@ -2197,6 +2204,12 @@ fn key_governed_occurrence(lower: &str, start: usize) -> bool {
             "belonging to",
             "issued for",
             "issued to",
+            // Wave 156 batch A: the issued-by/from
+            // governors beside their issued-for twin
+            // (`key issued by your account is revoked`
+            // booked the clear-account skip).
+            "issued by",
+            "issued from",
             "created for",
             "registered to",
             "assigned to",
@@ -2235,6 +2248,12 @@ fn account_governed_occurrence(lower: &str, start: usize) -> bool {
             "connected to",
             "belonging to",
             "owning",
+            // Wave 156 batch A: the behind governor
+            // beside its for/of twins (`account behind
+            // this key is suspended` booked the auth
+            // verdict, retiring one key while siblings
+            // re-burned the stated-dead account).
+            "behind",
             "for",
             "of",
         ],
@@ -2259,6 +2278,61 @@ fn account_governed_occurrence(lower: &str, start: usize) -> bool {
     )
 }
 
+/// Wave 156 batch A: a negated or lifted account
+/// statement (`not an account suspension`, `no
+/// account suspension`, `account suspension lifted`,
+/// `your account suspension has been lifted`) states
+/// a healthy account, not the verdict its bare needle
+/// twin books; judged as the needle it booked the
+/// clear-account sibling skip and cooled a healthy
+/// provider. The negation sits within two words
+/// before the occurrence in the same clause; the
+/// lifted/ended tail follows it directly.
+fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
+    let before = &lower[..start];
+    let clause = before
+        .rsplit(['.', ';', ':', '\n'])
+        .next()
+        .unwrap_or(before);
+    let words: Vec<&str> = clause
+        .split(|c: char| !(c.is_ascii_lowercase() || c == '\''))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let negated = words.iter().rev().take(2).any(|word| {
+        matches!(
+            *word,
+            "not" | "no" | "never" | "isn't" | "aren't" | "wasn't" | "weren't"
+        )
+    });
+    if negated {
+        return true;
+    }
+    let tail = &lower[end..];
+    [
+        " lifted",
+        " ended",
+        " reversed",
+        " removed",
+        " cleared",
+        " has been lifted",
+        " have been lifted",
+        " is lifted",
+        " was lifted",
+        " has ended",
+        " have ended",
+        " is over",
+    ]
+    .iter()
+    .any(|suffix| {
+        tail.strip_prefix(suffix).is_some_and(|after| {
+            after
+                .bytes()
+                .next()
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+        })
+    })
+}
+
 /// [`needle_at_token_start`] with key-governed
 /// occurrences dropped (wave 154 batch A).
 pub fn needle_at_token_start_not_key_governed(lower: &str, needle: &str) -> bool {
@@ -2268,6 +2342,7 @@ pub fn needle_at_token_start_not_key_governed(lower: &str, needle: &str) -> bool
         let start = from + pos;
         if (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
             && !key_governed_occurrence(lower, start)
+            && !negated_or_lifted_occurrence(lower, start, start + needle.len())
         {
             return true;
         }
@@ -2286,7 +2361,9 @@ pub fn needle_contains_not_key_governed(lower: &str, needle: &str) -> bool {
     let mut from = 0;
     while let Some(pos) = lower[from..].find(needle) {
         let start = from + pos;
-        if !key_governed_occurrence(lower, start) {
+        if !key_governed_occurrence(lower, start)
+            && !negated_or_lifted_occurrence(lower, start, start + needle.len())
+        {
             return true;
         }
         from = start + 1;
@@ -6359,8 +6436,39 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
         "limit",
         "credits",
         "capacity",
+        // Wave 156 batch A: the invoice/client/service
+        // typed containers beside their account twins
+        // were dropped by both readers (`invoice_status:
+        // overdue`, `client_status: suspended`,
+        // `service_status: suspended` beside a generic
+        // message stated no verdict, where their prose
+        // and code twins book the clear-account 402).
+        "invoice",
+        "client",
+        "service",
     ];
-    fn bounded_state(raw: &str) -> Option<String> {
+    // Wave 156 batch A: a typed field spelling in
+    // camelCase or hyphenated form states the same
+    // container as its underscored twin (`apiKey`,
+    // `rate-limit`, `accountSuspended`); normalise to
+    // the snake form the code twin states.
+    fn snake(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len() + 4);
+        for (i, c) in raw.chars().enumerate() {
+            if c == '-' {
+                out.push('_');
+            } else if c.is_ascii_uppercase() {
+                if i > 0 {
+                    out.push('_');
+                }
+                out.push(c.to_ascii_lowercase());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+    fn bounded_state(container: &str, raw: &str) -> Option<String> {
         let mut token = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         // Wave 153 batch A: an adverb-prefixed typed
         // state value (`account_status:
@@ -6481,8 +6589,65 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
             "drained",
             "ran_out",
             "run_out",
+            // Wave 156 batch A: the noun states beside
+            // their adjective twins (`account_status:
+            // suspension` beside `account suspension`,
+            // `key_status: revocation` beside `key
+            // revocation`) and the compound states
+            // beside their prose twins (`credits_status:
+            // out_of_credits`, `billing_status:
+            // insufficient_funds`, `quota_status:
+            // maxed_out`) were dropped by both readers.
+            "suspension",
+            "termination",
+            "revocation",
+            "expiration",
+            "cancellation",
+            "cancelation",
+            "deactivation",
+            "closure",
+            "ban",
+            "block",
+            "freeze",
+            "lock",
+            "lockout",
+            "expiry",
+            "lapse",
+            "delinquency",
+            "shutdown",
+            "disablement",
+            "inactivation",
+            "blacklist",
+            "out_of_credits",
+            "no_credits",
+            "insufficient_funds",
+            "payment_failed",
+            "maxed_out",
         ];
         if !VERDICT_STATES.contains(&token.as_str()) {
+            return None;
+        }
+        // Wave 156 batch A: a low/limited state is a
+        // verdict only on the containers whose prose
+        // twin books it (`balance low`, `credits low`,
+        // `rate_limit_status: limited`, `account
+        // limited`); on a quota/allowance/plan/usage/
+        // capacity container the prose states nothing
+        // (`quota low`, `plan limited`), yet the
+        // synthesised token booked the 429/529
+        // in-stream by vocabulary substring, cooling a
+        // healthy account on one surface alone. A
+        // zero/none usage state and an empty plan/token
+        // state likewise state nothing; the pinned
+        // `usage_empty` code verdict stands.
+        let benign = match token.as_str() {
+            "low" | "too_low" => !matches!(container, "balance" | "credit" | "credits"),
+            "limited" => !matches!(container, "rate_limit" | "account"),
+            "zero" | "none" => container == "usage",
+            "empty" => matches!(container, "plan" | "token"),
+            _ => false,
+        };
+        if benign {
             return None;
         }
         Some(token)
@@ -6500,31 +6665,34 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
         // container the code twin states.
         for suffix in ["_status", "Status", "_state", "State", "-status", "-state"] {
             if let Some(container) = key.strip_suffix(suffix) {
-                let container = container.replace('-', "_");
-                // `apiKeyStatus` states the `api_key`
-                // container in camelCase.
-                let container = if container == "apiKey" {
-                    "api_key".to_string()
-                } else {
-                    container
-                };
+                // `apiKeyStatus` / `rateLimitStatus`
+                // state their containers in camelCase.
+                let container = snake(container);
                 if CONTAINERS.contains(&container.as_str()) {
-                    if let Some(state) = field_value.as_str().and_then(bounded_state) {
+                    if let Some(state) = field_value
+                        .as_str()
+                        .and_then(|raw| bounded_state(&container, raw))
+                    {
                         tokens.push(format!("{container}_{state}"));
                     }
                 }
                 break;
             }
         }
-        // `account: {status: ...}` stated nested.
-        if CONTAINERS.contains(&key.as_str()) {
+        // `account: {status: ...}` stated nested, and
+        // (wave 156 batch A) the camelCase/hyphenated
+        // container spellings beside it (`apiKey:
+        // {status: revoked}`, `rateLimit: {exceeded:
+        // true}` were dropped by both readers).
+        let container = snake(key);
+        if CONTAINERS.contains(&container.as_str()) {
             for field in ["status", "state"] {
                 if let Some(state) = field_value
                     .get(field)
                     .and_then(serde_json::Value::as_str)
-                    .and_then(bounded_state)
+                    .and_then(|raw| bounded_state(&container, raw))
                 {
-                    tokens.push(format!("{key}_{state}"));
+                    tokens.push(format!("{container}_{state}"));
                 }
             }
             // Wave 153 batch A: the nested boolean state
@@ -6535,8 +6703,8 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
             if let Some(nested) = field_value.as_object() {
                 for (field, nested_value) in nested {
                     if nested_value.as_bool() == Some(true) {
-                        if let Some(state) = bounded_state(field) {
-                            tokens.push(format!("{key}_{state}"));
+                        if let Some(state) = bounded_state(&container, field) {
+                            tokens.push(format!("{container}_{state}"));
                         }
                     }
                 }
@@ -6555,7 +6723,12 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
         // twin was dropped by both readers; a false
         // boolean states nothing.
         if field_value.as_bool() == Some(true) {
-            let normalised = key.replace('-', "_");
+            // Wave 156 batch A: the camelCase flat
+            // boolean (`accountSuspended: true`,
+            // `quotaExhausted: true`) beside its
+            // underscored twin was dropped by both
+            // readers.
+            let normalised = snake(key);
             if let Some(token) = match normalised.as_str() {
                 "rate_limited" | "is_rate_limited" => Some("rate_limited"),
                 "throttled" | "is_throttled" => Some("throttled"),
@@ -6564,11 +6737,25 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
             } {
                 tokens.push(token.to_string());
             }
-            if let Some((container, state)) = normalised.split_once('_') {
-                if CONTAINERS.contains(&container) {
-                    if let Some(state) = bounded_state(state) {
-                        tokens.push(format!("{container}_{state}"));
-                    }
+            // Wave 156 batch A: the longest container
+            // prefix, not the first segment: a multiword
+            // container (`api_key_disabled: true`,
+            // `rate_limit_exceeded: true`) split at its
+            // first underscore stated no container and
+            // was dropped by both readers beside its
+            // status-field twin.
+            let flat = CONTAINERS
+                .iter()
+                .filter_map(|container| {
+                    normalised
+                        .strip_prefix(container)
+                        .and_then(|rest| rest.strip_prefix('_'))
+                        .map(|state| (*container, state))
+                })
+                .max_by_key(|(container, _)| container.len());
+            if let Some((container, state)) = flat {
+                if let Some(state) = bounded_state(container, state) {
+                    tokens.push(format!("{container}_{state}"));
                 }
             }
         }
@@ -11899,6 +12086,17 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "trial is expired",
     "balance is low",
     "balance_low",
+    // Wave 156 batch A: the credits-low/zero code
+    // forms beside their balance twins
+    // (`credits_low` synthesised from
+    // `credits_status: low` booked nothing on
+    // either surface beside `credits low` and
+    // `balance_low`).
+    "credits_low",
+    "credit_low",
+    "credits_zero",
+    "credits_none",
+    "credit_zero",
     "low_balance",
     "credits are low",
     "funds are low",
@@ -20336,6 +20534,15 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "out-of-quota",
     "out.of.quota",
     "outofquota",
+    // Wave 156 batch A: the quota/allowance zero/none
+    // code forms beside their remaining-zero twins
+    // (typed `quota_status: zero` booked 429
+    // in-stream by vocabulary substring and nothing
+    // pre-stream).
+    "quota_zero",
+    "quota_none",
+    "allowance_zero",
+    "allowance_none",
     "free limit reached",
     "free_limit_reached",
     "free-limit-reached",
@@ -23496,8 +23703,56 @@ fn state_at(rest: &str, states: &[&str]) -> bool {
 /// is in a state of suspension`), which states the
 /// adjective verdict and so stands after a copula too.
 fn state_phrase_at(rest: &str, states: &[&str], noun_states: &[&str], noun_allowed: bool) -> bool {
-    if state_at(rest, states) || (noun_allowed && state_at(rest, noun_states)) {
-        return true;
+    // Wave 156 batch A: a lifted/ended state
+    // (`account suspension lifted`, `account
+    // suspension has been lifted`) states a healthy
+    // account beside its bare noun twin; the tail
+    // follows the state directly, never across a
+    // comma or sentence break.
+    let trimmed = rest.trim_start_matches(['"', '\'', '*', '_', '[', '(', '{', '<']);
+    fn matched_len(trimmed: &str, list: &[&str]) -> Option<usize> {
+        list.iter()
+            .filter_map(|state| {
+                trimmed.strip_prefix(state).and_then(|after| {
+                    after
+                        .bytes()
+                        .next()
+                        .is_none_or(|b| !b.is_ascii_alphanumeric())
+                        .then_some(state.len())
+                })
+            })
+            .max()
+    }
+    let matched_len = matched_len(trimmed, states).max(if noun_allowed {
+        matched_len(trimmed, noun_states)
+    } else {
+        None
+    });
+    if let Some(len) = matched_len {
+        let tail = &trimmed[len..];
+        let lifted = [
+            " lifted",
+            " ended",
+            " reversed",
+            " removed",
+            " cleared",
+            " has been lifted",
+            " have been lifted",
+            " is lifted",
+            " was lifted",
+            " has ended",
+            " have ended",
+        ]
+        .iter()
+        .any(|suffix| {
+            tail.strip_prefix(suffix).is_some_and(|after| {
+                after
+                    .bytes()
+                    .next()
+                    .is_none_or(|b| !b.is_ascii_alphanumeric())
+            })
+        });
+        return !lifted;
     }
     let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
     if let Some(tail) = rest.strip_prefix("state of ") {
@@ -23888,6 +24143,15 @@ fn bridge_state_match_mode(
             // crosses its account phrase and an account
             // container crosses its credential phrase
             // (`account for this key is suspended`).
+            // Wave 156 batch A: the issued-by/from,
+            // behind, and belongs-to relative governors
+            // beside them (`key issued by your account
+            // is revoked`, `account behind this key is
+            // suspended`, `account to which this key
+            // belongs is suspended`); a state stated
+            // before the governed noun still states
+            // nothing, so the future `account to be
+            // suspended` stays unjudged.
             _ if key_governed
                 && matches!(
                     word,
@@ -23910,6 +24174,12 @@ fn bridge_state_match_mode(
                         | "registered"
                         | "assigned"
                         | "owning"
+                        | "by"
+                        | "from"
+                        | "behind"
+                        | "which"
+                        | "belongs"
+                        | "to"
                 ) =>
             {
                 saw_governor = true;
@@ -24025,6 +24295,15 @@ fn container_state_wording_mode(
                 continue;
             }
             if governed == Governed::Key && account_governed_occurrence(lower, start) {
+                continue;
+            }
+            // Wave 156 batch A: a negated container
+            // statement (`not an account suspension`,
+            // `no account suspension`) states a
+            // healthy account beside its bare twin;
+            // the negation sits within two words
+            // before the container in the same clause.
+            if negated_or_lifted_occurrence(lower, start, start) {
                 continue;
             }
             if bridge_state_match_mode(
@@ -24529,6 +24808,10 @@ fn exhausted_classes(text: &str) -> (bool, bool, bool) {
         "gone",
         "consumed",
         "used up",
+        // Wave 156 batch A: the maxed-out predicate
+        // beside its used-up twin (`quota maxed out`
+        // stated no verdict).
+        "maxed out",
         "fully used",
         "completely used",
         "entirely used",
@@ -24607,6 +24890,23 @@ fn exhausted_classes(text: &str) -> (bool, bool, bool) {
         "hit the usage cap",
         "nothing left in your quota",
         "nothing left in the quota",
+        // Wave 156 batch A: the tokens-remaining and
+        // month-scoped quota forms beside their
+        // credits/quota twins (`no tokens remaining`,
+        // `quota for this month is used up` stated no
+        // verdict, so siblings re-burned).
+        "no tokens remaining",
+        "zero tokens remaining",
+        "no token remaining",
+        "tokens remaining: 0",
+        "tokens remaining: none",
+        "tokens exhausted",
+        "tokens depleted",
+        "tokens used up",
+        "quota for this month is used up",
+        "quota for this month is exhausted",
+        "quota for the month is used up",
+        "quota for the month is exhausted",
     ];
     const ALLOWANCE_NEEDLES_152: &[&str] = &[
         "zero allowance remaining",
@@ -24636,6 +24936,12 @@ fn exhausted_classes(text: &str) -> (bool, bool, bool) {
         // allowance evidence engages the sibling skip.
         "nothing left in your allowance",
         "nothing left in the allowance",
+        // Wave 156 batch A: the month-scoped
+        // allowance form beside its quota twin.
+        "allowance for this month is exhausted",
+        "allowance for this month is used up",
+        "allowance for the month is exhausted",
+        "allowance for the month is used up",
     ];
     const CREDIT_NEEDLES_152: &[&str] = &[
         "used up all credits",
@@ -24704,6 +25010,14 @@ fn exhausted_classes(text: &str) -> (bool, bool, bool) {
         "reached",
         "hit",
         "cap",
+        // Wave 156 batch A: the verb-first forms'
+        // gate words (`exceeding your allowance`,
+        // `quota maxed out`, `tokens exhausted`).
+        "maxed",
+        "exceeding",
+        "exceeds",
+        "exceeded",
+        "tokens",
         "balance is",
         "balance:",
         "top up",
@@ -24747,10 +25061,135 @@ fn exhausted_classes(text: &str) -> (bool, bool, bool) {
         }
         false
     }
+    // Wave 156 batch A: the verb-first forms with an
+    // adjective or `all of` interposed (`you have
+    // exhausted your monthly quota`, `you used up
+    // your allowance`, `used up all your credits`,
+    // `all of your credits are used`) stated no
+    // verdict beside their needle twins (`exhausted
+    // your quota`, `allowance used up`), so a 400
+    // envelope stopped terminal and siblings
+    // re-burned the dead allowance. Judged
+    // compositionally: a completeness verb, an
+    // optional all/of/possessive chain, an optional
+    // period adjective, then the container; a
+    // negated verb states nothing.
+    fn verb_first_classes(lower: &str) -> (bool, bool, bool) {
+        let words: Vec<&str> = lower
+            .split(|c: char| !(c.is_ascii_lowercase() || c == '\''))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let (mut quota, mut allowance, mut credit) = (false, false, false);
+        let mut mark = |container: &str| match container {
+            "quota" => quota = true,
+            "allowance" | "allocation" => allowance = true,
+            _ => credit = true,
+        };
+        let is_container = |word: &str| {
+            matches!(
+                word,
+                "quota"
+                    | "allowance"
+                    | "allocation"
+                    | "credits"
+                    | "credit"
+                    | "balance"
+                    | "funds"
+                    | "budget"
+                    | "wallet"
+            )
+        };
+        for i in 0..words.len() {
+            let negated = (i >= 1
+                && matches!(
+                    words[i - 1],
+                    "not" | "never" | "haven't" | "hasn't" | "didn't" | "don't"
+                ))
+                || (i >= 2 && matches!(words[i - 2], "not" | "never"));
+            if negated {
+                continue;
+            }
+            // `all (of) (your) <container> (are|is)
+            // used (up)`.
+            if words[i] == "all" {
+                let mut j = i + 1;
+                for _ in 0..3 {
+                    if j < words.len()
+                        && matches!(words[j], "of" | "your" | "the" | "this" | "that")
+                    {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if j < words.len() && is_container(words[j]) {
+                    let container = words[j];
+                    let mut k = j + 1;
+                    if k < words.len() && matches!(words[k], "are" | "is" | "were" | "was") {
+                        k += 1;
+                    }
+                    if k < words.len() && words[k] == "used" {
+                        mark(container);
+                    }
+                }
+                continue;
+            }
+            let verb_len = if matches!(
+                words[i],
+                "exhausted"
+                    | "depleted"
+                    | "exceeded"
+                    | "exceeding"
+                    | "exceeds"
+                    | "consumed"
+                    | "spent"
+            ) {
+                1
+            } else if i + 1 < words.len()
+                && ((words[i] == "used" && matches!(words[i + 1], "up" | "all"))
+                    || (words[i] == "maxed" && words[i + 1] == "out"))
+            {
+                2
+            } else {
+                continue;
+            };
+            let mut j = i + verb_len;
+            for _ in 0..3 {
+                if j < words.len()
+                    && matches!(
+                        words[j],
+                        "all" | "of" | "your" | "the" | "this" | "that" | "available"
+                    )
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..2 {
+                if j < words.len()
+                    && matches!(
+                        words[j],
+                        "monthly" | "daily" | "weekly" | "hourly" | "free" | "current" | "total"
+                    )
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j < words.len() && is_container(words[j]) {
+                mark(words[j]);
+            }
+        }
+        (quota, allowance, credit)
+    }
+    let (verb_quota, verb_allowance, verb_credit) = verb_first_classes(&lower);
     // A negated predicate (`quota is not exhausted`)
     // states nothing; a bare `quota used: 500` info
     // statement is not the completeness predicate.
-    let quota = container_state_wording(&lower, QUOTA_CONTAINERS, PREDICATES, &[])
+    let quota = verb_quota
+        || container_state_wording(&lower, QUOTA_CONTAINERS, PREDICATES, &[])
         || QUOTA_NEEDLES_152
             .iter()
             .any(|needle| needle_at_token_start(&lower, needle))
@@ -24799,11 +25238,13 @@ fn exhausted_classes(text: &str) -> (bool, bool, bool) {
             ],
         )
         || needle_not_preceded(&lower, "hit the cap", &["usage "]);
-    let allowance = container_state_wording(&lower, ALLOWANCE_CONTAINERS, PREDICATES, &[])
+    let allowance = verb_allowance
+        || container_state_wording(&lower, ALLOWANCE_CONTAINERS, PREDICATES, &[])
         || ALLOWANCE_NEEDLES_152
             .iter()
             .any(|needle| needle_at_token_start(&lower, needle));
-    let credit = container_state_wording(&lower, CREDIT_CONTAINERS, PREDICATES, &[])
+    let credit = verb_credit
+        || container_state_wording(&lower, CREDIT_CONTAINERS, PREDICATES, &[])
         || CREDIT_NEEDLES_152
             .iter()
             .any(|needle| needle_at_token_start(&lower, needle));
@@ -24891,6 +25332,16 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "rate limit error",
         "exceeded the rate limit",
         "exceeded rate limit",
+        // Wave 156 batch A: the exceeding/exceeds
+        // rate-limit forms beside their exceeded twin
+        // (`exceeding the rate limit` stated no pacing
+        // verdict, so no key paced or rotated).
+        "exceeding the rate limit",
+        "exceeding your rate limit",
+        "exceeds the rate limit",
+        "exceeds your rate limit",
+        "rate limit is being exceeded",
+        "rate limit being exceeded",
         "hit the rate limit",
         "rate limited",
         "rate-limited",
@@ -26644,6 +27095,17 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "slots unavailable",
         "capacity exhausted",
         "capacity is exhausted",
+        // Wave 156 batch A: the capacity-depleted/
+        // empty forms beside their exhausted twin
+        // (typed `capacity_status: depleted` booked
+        // 529 in-stream by vocabulary substring and
+        // nothing pre-stream).
+        "capacity depleted",
+        "capacity is depleted",
+        "capacity_depleted",
+        "capacity empty",
+        "capacity is empty",
+        "capacity_empty",
         "no compute available",
         "no inference capacity",
         "cluster full",
@@ -37646,6 +38108,17 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "trial is expired",
         "balance is low",
         "balance_low",
+        // Wave 156 batch A: the credits-low/zero code
+        // forms beside their balance twins
+        // (`credits_low` synthesised from
+        // `credits_status: low` booked nothing on
+        // either surface beside `credits low` and
+        // `balance_low`).
+        "credits_low",
+        "credit_low",
+        "credits_zero",
+        "credits_none",
+        "credit_zero",
         "low_balance",
         "credits are low",
         "funds are low",
@@ -59749,6 +60222,319 @@ mod in_stream_error_status_tests {
             "password authentication failed",
         ] {
             assert_eq!(scrub_upstream_error_message(prose), prose);
+        }
+    }
+
+    #[test]
+    fn account_behind_key_and_friends_wave156() {
+        // Wave 156 batch A: the next hostile layer past
+        // wave 155. A dead key issued by/from its
+        // account (`key issued by your account is
+        // revoked`) booked the clear-account 402 beside
+        // its issued-for twin, burning a sibling on a
+        // healthy key; the account behind/belonging-to
+        // statement (`account behind this key is
+        // suspended`, `account to which this key
+        // belongs is suspended`) booked the auth 401
+        // or nothing, retiring one key while siblings
+        // re-burned the dead account. Verb-first quota
+        // forms with an adjective interposed (`you have
+        // exhausted your monthly quota`, `you used up
+        // your allowance`, `exceeding the rate limit`,
+        // `no tokens remaining`) stated no verdict. A
+        // negated or lifted account suspension (`not
+        // an account suspension`, `account suspension
+        // lifted`) booked the clear-account verdict on
+        // a healthy account. Typed multiword/camelCase
+        // containers (`api_key_disabled: true`,
+        // `accountSuspended: true`, `rateLimitStatus:
+        // exceeded`, `apiKey: {status: revoked}`),
+        // invoice/client/service containers, and
+        // noun/compound states (`account_status:
+        // suspension`, `credits_status:
+        // out_of_credits`) were dropped by both
+        // readers, while a low/limited typed state on
+        // a quota/plan/capacity container booked the
+        // verdict in-stream alone beside its prose
+        // twin stating nothing. Each shape proven
+        // failing pre-fix by differential probe;
+        // insufficient credit(s) stays ambiguous and
+        // the settled generic prose stays unjudged.
+        for (message, want) in [
+            ("key issued by your account is revoked", 401),
+            ("api key issued by your organization has been revoked", 401),
+            ("token issued by the account is disabled", 401),
+            ("credential issued by your account is invalid", 401),
+            ("key issued from your account is revoked", 401),
+            ("token issued by your workspace is expired", 401),
+            ("the account behind this key is suspended", 402),
+            ("account behind this api key has been closed", 402),
+            ("account behind your key is suspended", 402),
+            ("workspace behind this key is suspended", 402),
+            ("organization behind this key is suspended", 402),
+            ("account to which this key belongs is suspended", 402),
+            ("the account this key belongs to is suspended", 402),
+            ("account that this key belongs to is suspended", 402),
+            ("your account, to which this key belongs, is suspended", 402),
+            ("account of the api key is suspended", 402),
+            ("you have exhausted your monthly quota", 429),
+            ("exhausted your monthly quota", 429),
+            ("exhausted your free quota", 429),
+            ("you exceeded your monthly allowance", 429),
+            ("exceeding your allowance", 429),
+            ("exceeding your monthly quota", 429),
+            ("quota for this month is used up", 429),
+            ("allowance for this month is exhausted", 429),
+            ("you used up your allowance", 429),
+            ("used up all your credits", 402),
+            ("you used up all your credits", 402),
+            ("you have used all of your credits", 402),
+            ("all credits used", 402),
+            ("all allowance used", 429),
+            ("all of your credits are used", 402),
+            ("all your allowance is used", 429),
+            ("exceeding the rate limit", 429),
+            ("you are exceeding the rate limit", 429),
+            ("exceeds the rate limit", 429),
+            ("rate limit is being exceeded", 429),
+            ("no tokens remaining", 429),
+            ("zero tokens remaining", 429),
+            ("tokens remaining: 0", 429),
+            ("tokens exhausted", 429),
+            ("quota maxed out", 429),
+            ("maxed out your quota", 429),
+            ("you maxed out your allowance", 429),
+            ("capacity depleted", 529),
+            ("capacity empty", 529),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                want,
+                "{message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+        }
+        for message in [
+            "account behind this key is suspended",
+            "account to which this key belongs is suspended",
+            "account of the api key is suspended",
+            "allowance for this month is exhausted",
+            "you used up your allowance",
+            "used up all your credits",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        for message in [
+            "key issued by your account is revoked",
+            "credential issued by your account is invalid",
+            "insufficient credits",
+            "insufficient credit",
+        ] {
+            assert!(
+                !super::is_clear_account_wording(message),
+                "not clear {message}"
+            );
+        }
+        // A negated or lifted suspension states
+        // nothing and engages no sibling skip.
+        for message in [
+            "not an account suspension",
+            "no account suspension",
+            "account suspension lifted",
+            "account suspension ended",
+            "your account suspension has been lifted",
+            "not an account suspension: your key was revoked",
+        ] {
+            assert!(
+                !super::is_clear_account_wording(message),
+                "neg clear {message}"
+            );
+        }
+        for message in [
+            "not an account suspension",
+            "no account suspension",
+            "account suspension lifted",
+            "account suspension ended",
+            "your account suspension has been lifted",
+            "account to be suspended",
+            "upstream error",
+            "service unavailable",
+            "model deprecated",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                400,
+                "neg {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                502,
+                "neg in-stream {message}"
+            );
+        }
+        // Typed forms dropped by both readers state
+        // their verdict on both surfaces.
+        for (body, want) in [
+            (
+                json!({"error": {"message": "request failed", "api_key_disabled": true}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "api_key_revoked": true}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "rate_limit_exceeded": true}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "accountSuspended": true}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "quotaExhausted": true}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "keyDisabled": true}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "apiKeyDisabled": true}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "rateLimitExceeded": true}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "rateLimitStatus": "exceeded"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "apiKey": {"status": "revoked"}}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "api-key": {"status": "revoked"}}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "rateLimit": {"exceeded": true}}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "invoice_status": "overdue"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "invoice": {"status": "unpaid"}}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "client_status": "suspended"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "service_status": "suspended"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "account_status": "suspension"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "account_status": "termination"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "key_status": "revocation"}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "subscription_status": "cancellation"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "credits_status": "out_of_credits"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "credits_status": "no_credits"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "billing_status": "insufficient_funds"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "quota_status": "maxed_out"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "credits_status": "low"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "quota_status": "zero"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "allowance_status": "zero"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "credits_status": "zero"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "capacity_status": "depleted"}}),
+                529,
+            ),
+            (
+                json!({"error": {"message": "request failed", "capacity_status": "empty"}}),
+                529,
+            ),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, want, "{body}");
+        }
+        // A low/limited state on a container whose
+        // prose twin states nothing, and a benign
+        // usage/plan/token state, state nothing on
+        // either surface and engage no sibling skip.
+        for body in [
+            json!({"error": {"message": "request failed", "quota_status": "low"}}),
+            json!({"error": {"message": "request failed", "allowance_status": "low"}}),
+            json!({"error": {"message": "request failed", "plan_status": "limited"}}),
+            json!({"error": {"message": "request failed", "usage_status": "limited"}}),
+            json!({"error": {"message": "request failed", "capacity_status": "low"}}),
+            json!({"error": {"message": "request failed", "usage_status": "zero"}}),
+            json!({"error": {"message": "request failed", "usage_status": "none"}}),
+            json!({"error": {"message": "request failed", "plan_status": "empty"}}),
+            json!({"error": {"message": "request failed", "token_status": "empty"}}),
+            json!({"error": {"message": "request failed", "api_key_disabled": false}}),
+            json!({"error": {"message": "request failed", "accountSuspended": false}}),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                400,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, 502, "{body}");
+            assert!(!super::is_clear_account_wording(&detail), "{detail}");
         }
     }
 }

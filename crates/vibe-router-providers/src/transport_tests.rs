@@ -7703,6 +7703,59 @@ async fn count_tokens_marks_tried_key_on_brace_account_wave155() {
     );
 }
 
+/// Wave 156 batch A: count_tokens parity on the
+/// belongs-to statement: a native count meeting
+/// `account to which this key belongs is suspended`
+/// on a 400 envelope stated no verdict, so the tried
+/// key stayed unmarked and the next count re-burned
+/// the stated-dead account; it marks the tried key
+/// exactly as a generating attempt does, contacts one
+/// key, and the next count selects a healthy key.
+#[tokio::test]
+async fn count_tokens_marks_tried_key_on_belongs_account_wave156() {
+    let mut mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            400,
+            r#"{"error":{"message":"account to which this key belongs is suspended"}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, r#"{"input_tokens":7}"#.into()),
+    ])
+    .await;
+    let mut p = pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]);
+    p.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    let registry = registry_for(p);
+    let upstream = HttpUpstream::new(registry.clone());
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.operation = vibe_router_core::UpstreamOperation::CountTokens;
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 400, .. }),
+        "first contacted verdict stands, no rotation: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(1).await, 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(mock.request_count(), 1, "count contacted one key");
+    let pool = &registry.provider("mock").unwrap().key_pool;
+    assert_eq!(
+        pool.healthy_keys(),
+        2,
+        "tried key marked exactly as a generating attempt marks it"
+    );
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.operation = vibe_router_core::UpstreamOperation::CountTokens;
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "second count serves: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(2).await, 2);
+    let second = mock.request_text(1).await.to_ascii_lowercase();
+    assert!(
+        second.contains("k2"),
+        "second count skips the marked key: {second}"
+    );
+}
+
 /// Wave 99 batch A: rotation past a dead key re-sent
 /// the same credential when a second pool slot resolved
 /// to it (`env:A`/`env:B` holding one value): the auth
