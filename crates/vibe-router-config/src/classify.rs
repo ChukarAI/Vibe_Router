@@ -5703,4 +5703,75 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn owned_by_key_and_friends_wave157() {
+        // Wave 157 batch A: the account-that-owns/holds
+        // statement and the hit-allowance / spending-
+        // limit forms matched no default text needle,
+        // so a 400 envelope stopped terminal and a
+        // 401/403/429/5xx envelope booked generic
+        // auth/pacing at model scope, where their bare
+        // twins book the provider-scope account verdict
+        // and engage the sibling skip. A dead key
+        // owned/under its account booked that provider
+        // verdict instead of failing over past the one
+        // key, and a negated quota statement booked a
+        // verdict on a healthy account.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "account that owns this key is suspended",
+                "account holding this api key is suspended",
+                "account that issued this key is suspended",
+                "you hit your allowance",
+                "you exceeded your spending limit",
+                "out of budget",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "key owned by your account is revoked",
+            "key under your account is revoked",
+            "key that belongs to your account is revoked",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_) | Outcome::FailoverNoCooldown { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+            if let Outcome::Fallback(_) = outcome {
+                assert_ne!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "you have not exceeded your quota",
+            "not rate limited",
+            "account_suspended: false",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+    }
 }
