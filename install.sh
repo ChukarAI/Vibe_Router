@@ -765,6 +765,31 @@ if [ "$version" = "0.1.0" ] && [ -z "${VIBE_ROUTER_BASE_URL:-}" ]; then
   fail "release v0.1.0 predates the installer assets (the first release with them is 1.0.0) and cannot be installed by this script from GitHub; nothing was downloaded or installed. Build from source or use the Docker image instead (see README Install)"
 fi
 
+# Wave 155 batch C: spelling that same default GitHub
+# v0.1.0 download base explicitly in VIBE_ROUTER_BASE_URL
+# evaded the refusal above and downloaded, the 404 then
+# blaming unpublished assets. The explicit GitHub
+# v0.1.0 base is the old release however spelled
+# (scheme/host/path case, www host, trailing slash),
+# whatever version rides beside it; a genuine mirror
+# base still installs.
+if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
+  base_norm="$(printf '%s' "$VIBE_ROUTER_BASE_URL" | tr '[:upper:]' '[:lower:]')"
+  while :; do
+    case "$base_norm" in
+      */) base_norm="${base_norm%/}" ;;
+      *) break ;;
+    esac
+  done
+  case "$base_norm" in
+    https://github.com/chukarai/vibe_router/releases/download/v0.1.0|\
+    http://github.com/chukarai/vibe_router/releases/download/v0.1.0|\
+    https://www.github.com/chukarai/vibe_router/releases/download/v0.1.0|\
+    http://www.github.com/chukarai/vibe_router/releases/download/v0.1.0)
+      fail "release v0.1.0 predates the installer assets (the first release with them is 1.0.0) and cannot be installed by this script from GitHub; nothing was downloaded or installed. Build from source or use the Docker image instead (see README Install)" ;;
+  esac
+fi
+
 base_url="${VIBE_ROUTER_BASE_URL:-https://github.com/${REPO}/releases/download/v${version}}"
 # A mirror base URL pasted with a trailing slash (the
 # natural spelling) doubled the separator in every

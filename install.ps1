@@ -198,6 +198,25 @@ if ($Version -eq '0.1.0' -and -not $env:VIBE_ROUTER_BASE_URL) {
     throw "install: release v0.1.0 predates the installer assets (the first release with them is 1.0.0) and cannot be installed by this script from GitHub; nothing was downloaded or installed. Build from source instead (see README Install)"
 }
 
+# Wave 155 batch C (install.sh parity): spelling that
+# same default GitHub v0.1.0 download base explicitly
+# in VIBE_ROUTER_BASE_URL evaded the refusal above and
+# downloaded, the 404 then blaming unpublished assets.
+# The explicit GitHub v0.1.0 base is the old release
+# however spelled (scheme/host/path case, www host,
+# trailing slash), whatever version rides beside it;
+# a genuine mirror base still installs.
+if ($env:VIBE_ROUTER_BASE_URL) {
+    $BaseNorm = $env:VIBE_ROUTER_BASE_URL.TrimEnd('/').ToLowerInvariant()
+    if ($BaseNorm -in @(
+            'https://github.com/chukarai/vibe_router/releases/download/v0.1.0',
+            'http://github.com/chukarai/vibe_router/releases/download/v0.1.0',
+            'https://www.github.com/chukarai/vibe_router/releases/download/v0.1.0',
+            'http://www.github.com/chukarai/vibe_router/releases/download/v0.1.0')) {
+        throw "install: release v0.1.0 predates the installer assets (the first release with them is 1.0.0) and cannot be installed by this script from GitHub; nothing was downloaded or installed. Build from source instead (see README Install)"
+    }
+}
+
 $BaseUrl = if ($env:VIBE_ROUTER_BASE_URL) { $env:VIBE_ROUTER_BASE_URL }
            else { "https://github.com/$Repo/releases/download/v$Version" }
 # A mirror base URL pasted with a trailing slash doubled

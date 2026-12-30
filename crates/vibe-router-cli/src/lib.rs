@@ -21050,7 +21050,16 @@ data: [DONE]
   no_start_future)
     health='{"status":"ok"}'
     completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
-    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}" ;;
+    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+    # Wave 155 batch C: the absent-start arm states a
+    # coherently skewed serving clock (every stamp
+    # future), not one future stamp beside now stamps.
+    responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$future,\"completed_at\":$future,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+    stream="data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+" ;;
 esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
@@ -21230,7 +21239,16 @@ data: [DONE]
   no_start_future)
     models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
     completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
-    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}" ;;
+    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+    # Wave 155 batch C: the absent-start arm states a
+    # coherently skewed serving clock (every stamp
+    # future), not one future stamp beside now stamps.
+    responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$future,\"completed_at\":$future,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+    stream="data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+" ;;
 esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
@@ -21421,7 +21439,16 @@ case "$PROOF_STUB_MODE" in
   no_start_future)
     health_ready='{"status":"ok"}'
     completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
-    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}" ;;
+    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+    # Wave 155 batch C: the absent-start arm states a
+    # coherently skewed serving clock (every stamp
+    # future), not one future stamp beside now stamps.
+    responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$future,\"completed_at\":$future,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+    stream="data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+" ;;
 esac
 ctype='application/json'
 case "$body" in *stream*) ctype='text/event-stream';; esac
@@ -21518,6 +21545,299 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else p
             "demo judges Date at 300s"
         );
         assert!(!demo.contains("604800"), "demo keeps no week ceiling");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn first_touch_wave155_proof_run_figures_meet() {
+        // Wave 155 batch C: wave 154 anchored stated
+        // timestamps on a stated start and met the
+        // figures of one request, but the figures of
+        // one proof run still never met each other. A
+        // stream/responses/completion created at an old
+        // process start (or six days ahead with no start
+        // stated) beside the other surfaces stating now,
+        // a Date six days ahead beside a created stating
+        // now (or on the health probe beside every later
+        // stamp stating now), a 60s latency header (or
+        // usage-row latency) beside an instant measured
+        // request, an uptime of six days beside a catalog
+        // created stating now (the implied start anchored
+        // nothing), a readiness last-success/last-error
+        // age of six days beside a process started now
+        // (health evidence is in-process; persisted
+        // success states a null age) each scored proof
+        // 9/9. The
+        // installer twin: spelling the default GitHub
+        // v0.1.0 download base explicitly in
+        // VIBE_ROUTER_BASE_URL evaded the by-name refusal
+        // and downloaded (404 blaming unpublished
+        // assets). A coherently skewed serving clock
+        // (every stamp and Date six days ahead, no start
+        // stated) stays 9/9: the meets are skew-invariant
+        // and the week bound still covers the offset.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave155");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""; wfmt=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; -w) wfmt=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+now=$(date +%s)
+now=$((now - now % 3600 - 1800))
+future=$((now + 518400))
+past=$((now - 518400))
+now_ms=$((now * 1000))
+future_ms=$((future * 1000))
+future_iso=$(python3 -c "import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))" "$future")
+future_date=$(python3 -c "import email.utils,sys; print(email.utils.formatdate(int(sys.argv[1]), usegmt=True))" "$future")
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$now,\"completed_at\":$now,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health_live='{"status":"ok"}'
+health_ready="{\"status\":\"ok\",\"started_at_unix\":$now}"
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream_created=$now
+extra_hdrs=""
+old_start() {
+  health_live="{\"status\":\"ok\",\"started_at_unix\":$past}"
+  health_ready=$health_live
+  models="{\"object\":\"list\",\"data\":[{\"id\":\"m\",\"object\":\"model\",\"created\":$past,\"tier\":\"strong\",\"latency_p50_ms\":1}]}"
+}
+case "$PROOF_STUB_MODE" in
+  stream_old) old_start; stream_created=$past ;;
+  responses_old)
+    old_start
+    responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$past,\"completed_at\":$past,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}" ;;
+  completion_old)
+    old_start
+    completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$past,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}" ;;
+  completion_future_no_start)
+    health_ready='{"status":"ok"}'
+    completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}" ;;
+  date_future_completion_no_start)
+    health_ready='{"status":"ok"}'
+    extra_hdrs="date: $future_date\r\n" ;;
+  date_health_future_no_start)
+    health_ready='{"status":"ok"}'
+    case "$url" in */health/live) extra_hdrs="date: $future_date\r\n";; esac ;;
+  latency_header_big|responses_latency_big)
+    extra_hdrs='x-vibe-router-cache: MISS\r\nx-vr-cache: MISS\r\nx-vibe-router-latency-ms: 60000\r\nx-vr-latency-ms: 60000\r\n' ;;
+  usage_latency_big)
+    usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1,"latency_ms":60000}]}' ;;
+  uptime_implied_catalog)
+    health_live='{"status":"ok","uptime_secs":518400}'
+    health_ready='{"status":"ok","uptime_secs":518400}'
+    models="{\"object\":\"list\",\"data\":[{\"id\":\"m\",\"object\":\"model\",\"created\":$now,\"tier\":\"strong\",\"latency_p50_ms\":1}]}" ;;
+  last_success_age)
+    role='{"model":"m","status":"ready","readiness":{"basis":"observed_success","last_success_age_secs":518400}}'
+    assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}" ;;
+  last_error_age)
+    role='{"model":"m","status":"ready","readiness":{"basis":"observed_success","last_error_status":500,"last_error_age_secs":518400}}'
+    assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}" ;;
+  coherent_skew)
+    health_ready='{"status":"ok"}'
+    assign="{\"refreshed_at\":\"$future_iso\",\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+    completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$future,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+    responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$future,\"completed_at\":$future,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6,\"cost_micros\":0,\"cost\":0}}"
+    usage="{\"rows\":[{\"request_id\":\"req-1\",\"ts_ms\":$future_ms,\"status\":200,\"error_code\":null,\"requested_model\":\"m\",\"operation\":\"chat\",\"provider\":\"stub\",\"prompt_tokens\":5,\"completion_tokens\":1}]}"
+    stream_created=$future
+    extra_hdrs="date: $future_date\r\n" ;;
+esac
+stream="data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":$stream_created,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+"
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+# Latency/Date extras ride only the surface they name.
+case "$PROOF_STUB_MODE:$url" in
+  latency_header_big:*/v1/chat/completions) ;;
+  responses_latency_big:*/v1/responses) ;;
+  date_future_completion_no_start:*/v1/chat/completions) ;;
+  date_health_future_no_start:*/health/live) ;;
+  coherent_skew:*) ;;
+  *) extra_hdrs="" ;;
+esac
+if [ -n "$hdrs" ]; then
+  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: req-1\r\nx-request-id: req-1\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra_hdrs\r\n" "$ctype" > "$hdrs"
+fi
+case "$url" in
+  */health/live) out=$health_live;;
+  */health/ready) out=$health_ready;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+# Honour the write-out the proof asks for: an elapsed
+# figure only when the format names time_total, so the
+# pre-fix proof (status alone) sees its old contract.
+status_out='200'
+case "$wfmt" in *time_total*) status_out='200 0.001';; esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status_out"; else printf '%s\n%s' "$out" "$status_out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        let (ok, text) = run_proof("coherent_skew");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "coherently skewed clock keeps the week bound: {text}"
+        );
+        for (mode, fail) in [
+            ("stream_old", "FAIL stream"),
+            ("responses_old", "FAIL responses"),
+            ("completion_old", "FAIL responses"),
+            ("completion_future_no_start", "FAIL responses"),
+            ("date_future_completion_no_start", "FAIL completion"),
+            ("date_health_future_no_start", "FAIL completion"),
+            ("latency_header_big", "FAIL completion"),
+            ("responses_latency_big", "FAIL responses"),
+            ("usage_latency_big", "FAIL usage"),
+            ("uptime_implied_catalog", "FAIL catalog"),
+            ("last_success_age", "FAIL assignment"),
+            ("last_error_age", "FAIL assignment"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(fail),
+                "{mode} must fail with \"{fail}\": {text}"
+            );
+        }
+        // Installer twin: the explicit GitHub v0.1.0
+        // download base is the old release however it is
+        // spelled; refused by name with zero curl calls.
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (version, base) in [
+            (
+                "0.1.0",
+                "https://github.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            ),
+            (
+                "0.1.0",
+                "https://github.com/ChukarAI/Vibe_Router/releases/download/v0.1.0/",
+            ),
+            (
+                "0.1.0",
+                "HTTPS://GITHUB.COM/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            ),
+            (
+                "0.1.0",
+                "http://www.github.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            ),
+            (
+                "1.0.0",
+                "https://github.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            ),
+        ] {
+            std::fs::remove_file(&log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        ibin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("VIBE_ROUTER_VERSION", version)
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !out.status.success()
+                    && text.contains("v0.1.0 predates the installer assets")
+                    && !log.exists(),
+                "installer {version} base {base} must refuse v0.1.0 pre-download: {text}"
+            );
+        }
+        // install.ps1 twin (static: no PowerShell here).
+        let ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            ps1.contains("releases/download/v0.1.0"),
+            "install.ps1 judges the explicit GitHub v0.1.0 base"
+        );
+        // demo.sh twins (static): same-machine start
+        // floors/ceilings stamps and Date at 300s, and
+        // its latency bound sits inside the beat timeout.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.contains("DEMO_PROCESS_STARTED")
+                && demo.contains("abs(epoch - time.time()) <= 300")
+                && demo.contains("int(latency) <= 35000"),
+            "demo keeps its same-machine stamp/Date/latency bounds"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

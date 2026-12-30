@@ -654,8 +654,26 @@ curl_config_for_key "$ADMIN_KEY" >/dev/null
 HDRS="$(mktemp)"
 STATUS_FILE="$(mktemp)"
 STREAM_FILE="$(mktemp)"
-trap 'rm -f "$HDRS" "$STATUS_FILE" "$STREAM_FILE"' EXIT
+ELAPSED_FILE="$(mktemp)"
+DATE_FILE="$(mktemp)"
+trap 'rm -f "$HDRS" "$STATUS_FILE" "$STREAM_FILE" "$ELAPSED_FILE" "$DATE_FILE"' EXIT
 STATUS=""
+# Wave 155 batch C: the body stamp of the step being
+# judged (inference created/completed, or a refresh
+# figure) and its kind travel into headers_ok, where
+# the Date header and the first stated Date of the
+# run meet it; reset per step below.
+BODY_STAMP=""
+BODY_STAMP_KIND=""
+# Two stamps of one proof run meet inside the bounded
+# requests between them (wave 155 batch C): either
+# absent stays tolerated, the slack covers a stated
+# stamp rounding to whole seconds.
+stamps_meet() { # $1 $2 stamps, $3 request bound count
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  awk -v a="$1" -v b="$2" -v t="$TIMEOUT" -v n="$3" \
+      'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d <= n * t + 300) }'
+}
 req() {
   local method="$1" path="$2" body="${3:-}"
   # Bounded body too (wave 126 batch C): only the stream
@@ -663,14 +681,24 @@ req() {
   # on the port could stream an unbounded models or
   # completion body into memory until the timeout. The
   # cap is far above any honest catalog/completion here.
-  local args=(-sS -m "$TIMEOUT" --max-filesize 16777216 -X "$method" -D "$HDRS" -w $'\n%{http_code}'
+  # Wave 155 batch C: the measured elapsed rides the
+  # write-out beside the status, so a stated latency
+  # figure meets the request that actually happened.
+  local args=(-sS -m "$TIMEOUT" --max-filesize 16777216 -X "$method" -D "$HDRS" -w $'\n%{http_code} %{time_total}'
     -K - -H 'Content-Type: application/json')
   [ -n "$body" ] && args+=(-d "$body")
-  local out
+  local out last
   out="$(curl_config_for_key "$API_KEY" | curl "${args[@]}" "$BASE$path" 2>/dev/null)" || out=$'\n000'
   # Runs in a command-substitution subshell: the status must
-  # travel back through a file, not a variable.
-  printf '%s' "${out##*$'\n'}" > "$STATUS_FILE"
+  # travel back through a file, not a variable. An older
+  # stub stating the status alone leaves elapsed empty
+  # (tolerated, like every absent figure).
+  last="${out##*$'\n'}"
+  printf '%s' "${last%% *}" > "$STATUS_FILE"
+  case "$last" in
+    *' '*) printf '%s' "${last#* }" > "$ELAPSED_FILE" ;;
+    *) printf '' > "$ELAPSED_FILE" ;;
+  esac
   printf '%s' "${out%$'\n'*}"
 }
 
@@ -804,7 +832,7 @@ req() {
 # family it invents, and a stated status line is the
 # 200 it served.
 headers_ok() { # $1 = expected media type, $2 = surface, $3 = body bytes
-  PROOF_TIMEOUT_VALUE="$TIMEOUT" PROOF_ANCHOR_VALUE="${PROCESS_STARTED:-${HEALTH_STARTED:-${CATALOG_CREATED:-}}}" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
+  PROOF_TIMEOUT_VALUE="$TIMEOUT" PROOF_ANCHOR_VALUE="${PROCESS_STARTED:-${HEALTH_STARTED:-${CATALOG_CREATED:-}}}" PROOF_ELAPSED_VALUE="$(cat "$ELAPSED_FILE" 2>/dev/null)" PROOF_BODY_STAMP_VALUE="${BODY_STAMP:-}" PROOF_BODY_STAMP_KIND="${BODY_STAMP_KIND:-}" PROOF_DATE_FILE_VALUE="$DATE_FILE" python3 - "$HDRS" "$1" "$2" "${3:-}" <<'PYEOF'
 import calendar, os, re, sys, time, unicodedata
 try:
     raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -1190,6 +1218,24 @@ for name in ("x-vibe-router-latency-ms", "x-vr-latency-ms"):
     value = stated(name)
     if value is not None and int(value) > timeout_ms + 5000:
         sys.exit(1)
+# Wave 155 batch C: the timeout bound alone let a 60s
+# latency header ride an instant answer (inside the
+# 120s default timeout) and score 9/9; the stated
+# latency is this request's, so it meets the measured
+# elapsed (5s slack for clock granularity). An absent
+# elapsed (older stub) stays tolerated.
+_elapsed = os.environ.get("PROOF_ELAPSED_VALUE") or ""
+try:
+    _elapsed_ms = float(_elapsed) * 1000
+except ValueError:
+    _elapsed_ms = None
+if _elapsed_ms is not None:
+    for name in ("x-vibe-router-latency-ms",
+                 "x-vr-latency-ms"):
+        value = stated(name)
+        if value is not None and \
+                int(value) > _elapsed_ms + 5000:
+            sys.exit(1)
 # The remaining header figures state counts of a
 # bounded proof request (wave 138 batch C): a
 # failover count past any chain, a cost past a
@@ -1492,6 +1538,39 @@ if healed is not None and (cache == "HIT"
 # ceilinged, yet a Date six days ahead beside
 # that start scored 9/9 inside the week bound.
 date_value = stated("date")
+# Wave 155 batch C: the week bound absent a stated
+# start let a Date six days ahead ride a body stamp
+# stating now (and a health-probe Date six days ahead
+# ride every later stamp stating now) and score 9/9.
+# The serving clock meets the stamps of its own run
+# whatever its offset from this clock: a Date meets
+# its response's inference stamp inside the bounded
+# request, never precedes a refresh stamp by more
+# than slack (a refresh may honestly be stale, never
+# future), and every later stamp meets the first
+# stated Date inside the whole bounded run. A
+# coherently skewed clock still passes: every figure
+# carries the same offset.
+_stamp_raw = os.environ.get("PROOF_BODY_STAMP_VALUE") or ""
+_stamp = float(_stamp_raw) if _stamp_raw.replace(
+    ".", "", 1).isdigit() else None
+_stamp_kind = os.environ.get("PROOF_BODY_STAMP_KIND") or ""
+_timeout_s = timeout_ms / 1000
+_first_date = None
+_date_file = os.environ.get("PROOF_DATE_FILE_VALUE") or ""
+if _date_file:
+    try:
+        _raw_first = open(_date_file).read().strip()
+        _first_date = float(_raw_first) if _raw_first else None
+    except Exception:
+        _first_date = None
+if _stamp is not None and _first_date is not None:
+    if _stamp_kind == "inference" and abs(
+            _stamp - _first_date) > 10 * _timeout_s + 300:
+        sys.exit(1)
+    if _stamp_kind == "refresh" and \
+            _stamp - _first_date > 300:
+        sys.exit(1)
 if date_value is not None:
     try:
         parsed = time.strptime(
@@ -1508,6 +1587,22 @@ if date_value is not None:
                           "Fri", "Sat", "Sun")[
             time.gmtime(epoch).tm_wday]:
         sys.exit(1)
+    if _stamp is not None:
+        if _stamp_kind == "inference" and abs(
+                epoch - _stamp) > _timeout_s + 300:
+            sys.exit(1)
+        if _stamp_kind == "refresh" and \
+                _stamp - epoch > 300:
+            sys.exit(1)
+    if _first_date is not None and abs(
+            epoch - _first_date) > 10 * _timeout_s + 300:
+        sys.exit(1)
+    if _first_date is None and _date_file:
+        try:
+            with open(_date_file, "w") as _fh:
+                _fh.write(str(epoch))
+        except Exception:
+            pass
 # A stated content-length is the body it rides on
 # (wave 139 batch C): canonical, inside the
 # proof's own download cap, never on the chunked
@@ -2148,7 +2243,12 @@ HEALTH_IDENTITY="$(printf '%s' "$BODY" | json_get "json.dumps({k: d[k] for k in 
 # the catalog created figure are the one process
 # start stated twice; capture it for the catalog
 # step, where the two surfaces finally meet.
-HEALTH_STARTED="$(printf '%s' "$BODY" | json_get "d.get('started_at_unix') if isinstance(d,dict) and type(d.get('started_at_unix')) in (int,float) else (calendar.timegm((int(d['started_at'][:4]),int(d['started_at'][5:7]),int(d['started_at'][8:10]),int(d['started_at'][11:13]),int(d['started_at'][14:16]),int(d['started_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('started_at'),str) and len(d.get('started_at'))==20 and (d['started_at'][:4]+d['started_at'][5:7]+d['started_at'][8:10]+d['started_at'][11:13]+d['started_at'][14:16]+d['started_at'][17:19]).isdigit() else '')")"
+# Wave 155 batch C: a stated uptime states the start
+# too (now minus uptime), yet anchored nothing, so an
+# uptime of six days beside a catalog created stating
+# now scored 9/9; the implied start anchors like the
+# stated one. Absent both keeps the week bound.
+HEALTH_STARTED="$(printf '%s' "$BODY" | json_get "d.get('started_at_unix') if isinstance(d,dict) and type(d.get('started_at_unix')) in (int,float) else (calendar.timegm((int(d['started_at'][:4]),int(d['started_at'][5:7]),int(d['started_at'][8:10]),int(d['started_at'][11:13]),int(d['started_at'][14:16]),int(d['started_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('started_at'),str) and len(d.get('started_at'))==20 and (d['started_at'][:4]+d['started_at'][5:7]+d['started_at'][8:10]+d['started_at'][11:13]+d['started_at'][14:16]+d['started_at'][17:19]).isdigit() else (time.time() - (d.get('uptime_secs') if type(d.get('uptime_secs')) in (int,float) else d.get('uptime')) if isinstance(d,dict) and (type(d.get('uptime_secs')) in (int,float) or type(d.get('uptime')) in (int,float)) else ''))")"
 HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and type(d.get('degraded')) in (bool,type(None)) and d.get('degraded') is not True and type(d.get('draining')) in (bool,type(None)) and d.get('draining') is not True and (d.get('up') is None or d.get('up') is True) and (d.get('available') is None or d.get('available') is True) and type(d.get('down')) in (bool,type(None)) and d.get('down') is not True and (d.get('state') is None or (isinstance(d.get('state'),str) and d.get('state').strip().lower() in ('ok','ready','healthy','up','alive'))) and (d.get('status_code') is None or d.get('status_code') == 200) and (lambda v: v is None or (isinstance(v,str) and (lambda core,pre,build: len(core)==3 and all(p.isdigit() and str(int(p))==p and int(p)<=9999 for p in core) and (pre is None or (pre and all(part and all(ch.isalnum() and ch.isascii() or ch=='-' for ch in part) and (not part.isdigit() or str(int(part))==part) for part in pre.split('.')))) and (build is None or (build and all(part and all(ch.isalnum() and ch.isascii() or ch=='-' for ch in part) for part in build.split('.')))))(v.split('+')[0].split('-')[0].split('.'), v.split('+')[0].split('-',1)[1] if '-' in v.split('+')[0] else None, v.split('+',1)[1] if '+' in v else None)))(d.get('version')) and (d.get('uptime_secs') is None or (type(d.get('uptime_secs')) in (int,float) and 0 <= d.get('uptime_secs') <= 3155760000)) and (d.get('uptime') is None or (type(d.get('uptime')) in (int,float) and 0 <= d.get('uptime') <= 3155760000)) and (d.get('ready_count') is None or (type(d.get('ready_count')) is int and 0 <= d.get('ready_count') <= 1000000)) and (lambda st,up: st is None or (type(st) in (int,float) and 946684800 <= st <= time.time()+300 and (type(up) not in (int,float) or abs(time.time()-st-up) <= 300)))(d.get('started_at_unix'), d.get('uptime_secs')) and (lambda s: s is None or (isinstance(s,str) and len(s)==20 and s[4]=='-' and s[7]=='-' and s[10]=='T' and s[13]==':' and s[16]==':' and s[19]=='Z' and (s[:4]+s[5:7]+s[8:10]+s[11:13]+s[14:16]+s[17:19]).isdigit() and 1<=int(s[5:7])<=12 and 1<=int(s[8:10])<=31 and int(s[11:13])<=23 and int(s[14:16])<=59 and int(s[17:19])<=60 and 946684800 <= calendar.timegm((int(s[:4]),int(s[5:7]),int(s[8:10]),int(s[11:13]),int(s[14:16]),int(s[17:19]))) <= time.time()+300))(d.get('started_at')) and (d.get('build') is None or (isinstance(d.get('build'),str) and d.get('build').strip())) and (d.get('commit') is None or (isinstance(d.get('commit'),str) and d.get('commit').strip())) and (d.get('checks') is None or (isinstance(d.get('checks'),dict) and all(v is True or (isinstance(v,str) and v.strip().lower() in ('ok','ready','healthy','up','pass','passing')) or (isinstance(v,dict) and (v.get('status') is None or (isinstance(v.get('status'),str) and v.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (v.get('healthy') is None or v.get('healthy') is True) and (v.get('ok') is None or v.get('ok') is True) and type(v.get('down')) in (bool,type(None)) and v.get('down') is not True and not v.get('error')) for v in d.get('checks').values()))) and d.get('error_code') is None and d.get('code') in (None,200) and (d.get('dependencies') is None or (isinstance(d.get('dependencies'),list) and all(isinstance(x,dict) and (x.get('status') is None or (isinstance(x.get('status'),str) and x.get('status').strip().lower() in ('ok','ready','healthy','up','pass','passing'))) and (x.get('healthy') is None or x.get('healthy') is True) and (x.get('ok') is None or x.get('ok') is True) and type(x.get('down')) in (bool,type(None)) and x.get('down') is not True and not x.get('error') for x in d.get('dependencies')))) and (lambda sa,su,up,ups: (lambda epoch: (up is None or ups is None or type(up) not in (int,float) or type(ups) not in (int,float) or abs(up-ups) <= 2) and (epoch is None or su is None or type(su) not in (int,float) or abs(epoch-su) <= 2) and (epoch is None or all(type(u) not in (int,float) or abs(time.time()-epoch-u) <= 300 for u in (up,ups))) and (su is None or type(su) not in (int,float) or type(up) not in (int,float) or abs(time.time()-su-up) <= 300))(calendar.timegm((int(sa[:4]),int(sa[5:7]),int(sa[8:10]),int(sa[11:13]),int(sa[14:16]),int(sa[17:19]))) if isinstance(sa,str) and len(sa)==20 and (sa[:4]+sa[5:7]+sa[8:10]+sa[11:13]+sa[14:16]+sa[17:19]).isdigit() else None))(d.get('started_at'),d.get('started_at_unix'),d.get('uptime'),d.get('uptime_secs'))")"
 if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && printf '%s' "$BODY" | health_keys_ok && headers_ok application/json health "$(printf '%s' "$BODY" | wc -c)"; then
   pass "health/live 200"
@@ -2231,7 +2331,7 @@ print(all(ready.get(k) is None or ready.get(k) == v
 # anchors every later surface, like either
 # surface stating it in waves 151-153.
 if [ -z "${HEALTH_STARTED:-}" ]; then
-  HEALTH_STARTED="$(printf '%s' "$BODY" | json_get "d.get('started_at_unix') if isinstance(d,dict) and type(d.get('started_at_unix')) in (int,float) else (calendar.timegm((int(d['started_at'][:4]),int(d['started_at'][5:7]),int(d['started_at'][8:10]),int(d['started_at'][11:13]),int(d['started_at'][14:16]),int(d['started_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('started_at'),str) and len(d.get('started_at'))==20 and (d['started_at'][:4]+d['started_at'][5:7]+d['started_at'][8:10]+d['started_at'][11:13]+d['started_at'][14:16]+d['started_at'][17:19]).isdigit() else '')")"
+  HEALTH_STARTED="$(printf '%s' "$BODY" | json_get "d.get('started_at_unix') if isinstance(d,dict) and type(d.get('started_at_unix')) in (int,float) else (calendar.timegm((int(d['started_at'][:4]),int(d['started_at'][5:7]),int(d['started_at'][8:10]),int(d['started_at'][11:13]),int(d['started_at'][14:16]),int(d['started_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('started_at'),str) and len(d.get('started_at'))==20 and (d['started_at'][:4]+d['started_at'][5:7]+d['started_at'][8:10]+d['started_at'][11:13]+d['started_at'][14:16]+d['started_at'][17:19]).isdigit() else (time.time() - (d.get('uptime_secs') if type(d.get('uptime_secs')) in (int,float) else d.get('uptime')) if isinstance(d,dict) and (type(d.get('uptime_secs')) in (int,float) or type(d.get('uptime')) in (int,float)) else ''))")"
 fi
 if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && [ "$HEALTH_SAME" = True ] && printf '%s' "$BODY" | health_keys_ok && headers_ok application/json health "$(printf '%s' "$BODY" | wc -c)"; then
   pass "health/ready 200"
@@ -2343,6 +2443,20 @@ else
           'BEGIN { exit !(r <= n + 300) }'; then
     READY=False
   fi
+  # Wave 155 batch C: readiness ages are in-process
+  # health evidence (persisted success states a null
+  # age), so a last-success/last-error age past the
+  # process age the stated/implied start states is a
+  # figure no ready role here can carry, yet a six-day
+  # age beside a process started now scored 9/9.
+  if [ -n "${HEALTH_STARTED:-}" ]; then
+    ASSIGN_MAX_AGE="$(printf '%s' "$BODY" | json_get "max([v['readiness'].get(k) for v in d.get('roles',{}).values() if isinstance(v,dict) and isinstance(v.get('readiness'),dict) for k in ('last_success_age_secs','last_error_age_secs') if type(v['readiness'].get(k)) is int] or ['']) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else ''")"
+    if [ -n "$ASSIGN_MAX_AGE" ] && ! awk -v a="$ASSIGN_MAX_AGE" -v h="$HEALTH_STARTED" -v n="$(date +%s)" \
+        'BEGIN { exit !(a <= n - h + 300) }'; then
+      READY=False
+    fi
+  fi
+  BODY_STAMP="$ASSIGN_REFRESHED"; BODY_STAMP_KIND="refresh"
   [ "$READY" = True ] && [ "$ASSIGN_KEYS" = True ] && headers_ok application/json plain "$(printf '%s' "$BODY" | wc -c)" && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
 
@@ -2664,6 +2778,21 @@ try:
             if stated.replace(".", "", 1).isdigit():
                 assert abs(float(stated) - created) <= slack, \
                     (env_key, stated, created)
+        # Wave 155 batch C (assignment twin): readiness
+        # ages past the process age the catalog created
+        # figure states, health stating no start.
+        for _role in assign_roles.values():
+            if not isinstance(_role, dict):
+                continue
+            _readiness = _role.get("readiness")
+            if not isinstance(_readiness, dict):
+                continue
+            for _key in ("last_success_age_secs",
+                         "last_error_age_secs"):
+                _age = _readiness.get(_key)
+                if type(_age) is int:
+                    assert _age <= time.time() - created + 300, \
+                        (_key, _age, created)
         refreshed = os.environ.get(
             "ASSIGN_REFRESHED_VALUE") or ""
         if refreshed.isdigit():
@@ -3237,6 +3366,8 @@ except Exception:
 ')"
   CATALOG_IDS="$(printf '%s' "$BODY" | json_get "json.dumps([m['id'] for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str)]) if isinstance(d,dict) and isinstance(d.get('data'),list) else '[]'")"
   CATALOG_CREATED="$(printf '%s' "$BODY" | json_get "next((m['created'] for m in d.get('data',[]) if isinstance(m,dict) and type(m.get('created')) is int), '') if isinstance(d,dict) and isinstance(d.get('data'),list) else ''")"
+  BODY_STAMP="$(printf '%s' "$BODY" | json_get "max([m['observed_limit']['observed_at_ms'] // 1000 for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('observed_limit'),dict) and type(m['observed_limit'].get('observed_at_ms')) is int] or ['']) if isinstance(d,dict) and isinstance(d.get('data'),list) else ''")"
+  BODY_STAMP_KIND="refresh"
   [ "$CATALOG_OK" = True ] && [ "$CATALOG_REL" = True ] && headers_ok application/json plain "$(printf '%s' "$BODY" | wc -c)" && pass "catalog non-empty" || fail "catalog empty or malformed"
 fi
 
@@ -3288,6 +3419,7 @@ COMP_PROMPT=""
 COMP_COMPLETION=""
 COMP_CREATED=""
 COMP_LATENCY=""
+COMP_ELAPSED=""
 BODY="$(req POST /v1/chat/completions "$(json_body chat)")"; STATUS="$(cat "$STATUS_FILE")"
 COMPLETION_STATUS="$STATUS"
 REQ_ID="$(grep -i '^x-vibe-request-id:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
@@ -3358,6 +3490,8 @@ if [ "$STATUS" = 200 ]; then
   COMP_COMPLETION="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('completion_tokens') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COMP_CREATED="$(printf '%s' "$BODY" | json_get "d.get('created') if isinstance(d,dict) and type(d.get('created')) is int else ''")"
   COMP_LATENCY="$(grep -i '^x-vibe-router-latency-ms:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
+  COMP_ELAPSED="$(cat "$ELAPSED_FILE" 2>/dev/null)"
+  BODY_STAMP="$COMP_CREATED"; BODY_STAMP_KIND="inference"
   COST_OK=1
   if [ -n "$COST_HDR" ] && [ -n "$USAGE_COST" ] && [ "$USAGE_COST" != None ] && [ "$COST_HDR" != "$USAGE_COST" ]; then
     COST_OK=0
@@ -3378,6 +3512,7 @@ else
   fail "completion status=$STATUS code=$(sanitize_display "${CODE:-?}") (upstream quota/auth is not a router pass)"
 fi
 
+RESP_CREATED=""; RESP_COMPLETED=""
 # 5. Responses surface (Codex path).
 BODY="$(req POST /v1/responses "$(json_body responses)")"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" = 200 ]; then
@@ -3428,17 +3563,31 @@ if [ "$STATUS" = 200 ]; then
   # the body's usage.cost_micros was judged only on
   # the completion surface; responses/messages
   # stated the same figure twice unchecked.
+  RESP_CREATED="$(printf '%s' "$BODY" | json_get "d.get('created_at') if isinstance(d,dict) and type(d.get('created_at')) is int else ''")"
+  RESP_COMPLETED="$(printf '%s' "$BODY" | json_get "d.get('completed_at') if isinstance(d,dict) and type(d.get('completed_at')) is int else ''")"
+  BODY_STAMP="${RESP_COMPLETED:-$RESP_CREATED}"; BODY_STAMP_KIND="inference"
+  # Wave 155 batch C: the inference stamps of one
+  # proof run never met, so a responses surface
+  # created/completed at an old process start (or a
+  # completion six days ahead with no start stated)
+  # beside the other surface stating now scored 9/9;
+  # the stamps meet inside the bounded requests
+  # between them, whatever the serving clock offset.
+  RESP_MEET=1
+  stamps_meet "$COMP_CREATED" "$RESP_CREATED" 2 || RESP_MEET=0
+  stamps_meet "$COMP_CREATED" "$RESP_COMPLETED" 3 || RESP_MEET=0
   RESP_COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   RESP_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COST_OK=1
   if [ -n "$RESP_COST_HDR" ] && [ -n "$RESP_COST" ] && [ "$RESP_COST" != None ] && [ "$RESP_COST_HDR" != "$RESP_COST" ]; then COST_OK=0; fi
-  has_text "$TEXT" && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok responses && served_in_catalog && headers_ok application/json responses "$(printf '%s' "$BODY" | wc -c)" && normalized_ok responses && pass "responses 200 with text" || fail "responses 200 but empty text"
+  has_text "$TEXT" && [ "$COST_OK" = 1 ] && [ "$RESP_MEET" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok responses && served_in_catalog && headers_ok application/json responses "$(printf '%s' "$BODY" | wc -c)" && normalized_ok responses && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
   fail "responses status=$STATUS code=$(sanitize_display "${CODE:-?}")"
 fi
 
 # 6. Anthropic surface (Claude Code path).
+BODY_STAMP=""; BODY_STAMP_KIND=""
 BODY="$(req POST /v1/messages "$(json_body messages)")"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" = 200 ]; then
   # type:error (or any non-message type) beside
@@ -3491,10 +3640,15 @@ fi
 # HTTP 200, curl success (a timeout is a FAIL, never a
 # partial pass), at least one content delta, a finish
 # reason or [DONE], and no error frame anywhere.
-STREAM_STATUS="$(curl_config_for_key "$API_KEY" | curl -sS -m "$TIMEOUT" --max-filesize 4194304 -N -K - -D "$HDRS" -H 'Content-Type: application/json' \
-  -d "$(json_body stream)" -o "$STREAM_FILE" -w '%{http_code}' \
+STREAM_OUT="$(curl_config_for_key "$API_KEY" | curl -sS -m "$TIMEOUT" --max-filesize 4194304 -N -K - -D "$HDRS" -H 'Content-Type: application/json' \
+  -d "$(json_body stream)" -o "$STREAM_FILE" -w '%{http_code} %{time_total}' \
   "$BASE/v1/chat/completions" 2>/dev/null)"
 STREAM_CURL=$?
+STREAM_STATUS="${STREAM_OUT%% *}"
+case "$STREAM_OUT" in
+  *' '*) printf '%s' "${STREAM_OUT#* }" > "$ELAPSED_FILE" ;;
+  *) printf '' > "$ELAPSED_FILE" ;;
+esac
 STREAM_VERDICT="$(PROOF_MODEL_VALUE="$MODEL" PROCESS_STARTED_VALUE="$PROCESS_STARTED" python3 - "$STREAM_FILE" <<'PYEOF2'
 import json, os, sys, time
 try:
@@ -3995,16 +4149,46 @@ else:
     print("empty")
 PYEOF2
 )"
+# Wave 155 batch C (responses twin): a stream created
+# at an old process start beside the completion and
+# responses stating now scored 9/9; its stamp meets
+# theirs inside the bounded requests between them.
+STREAM_CREATED="$(python3 - "$STREAM_FILE" <<'PYEOF3'
+import json, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8",
+                errors="replace").read()
+except Exception:
+    print(""); sys.exit(0)
+for line in text.splitlines():
+    line = line.strip()
+    if line.startswith("data:"):
+        payload = line[5:].strip()
+        try:
+            frame = json.loads(payload)
+        except Exception:
+            continue
+        if isinstance(frame, dict) and \
+                type(frame.get("created")) is int:
+            print(frame["created"]); sys.exit(0)
+print("")
+PYEOF3
+)"
+BODY_STAMP="$STREAM_CREATED"; BODY_STAMP_KIND="inference"
+STREAM_MEET=1
+stamps_meet "$COMP_CREATED" "$STREAM_CREATED" 4 || STREAM_MEET=0
+stamps_meet "$RESP_CREATED" "$STREAM_CREATED" 3 || STREAM_MEET=0
 if [ "$STREAM_CURL" -ne 0 ]; then
   fail "stream curl exit=$STREAM_CURL status=${STREAM_STATUS:-000} verdict=${STREAM_VERDICT:-?} (timeout/transport failure is not a pass)"
 elif [ "$STREAM_STATUS" != 200 ]; then
   fail "stream status=$STREAM_STATUS verdict=${STREAM_VERDICT:-?}"
-elif case "$STREAM_VERDICT" in ok|ok:*) true;; *) false;; esac && served_in_catalog && headers_ok text/event-stream stream "$(wc -c < "$STREAM_FILE")" && { STREAM_COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"; [ -z "$STREAM_COST_HDR" ] || [ "$STREAM_VERDICT" = ok ] || [ "$STREAM_COST_HDR" = "${STREAM_VERDICT#ok:}" ]; }; then
+elif case "$STREAM_VERDICT" in ok|ok:*) true;; *) false;; esac && [ "$STREAM_MEET" = 1 ] && served_in_catalog && headers_ok text/event-stream stream "$(wc -c < "$STREAM_FILE")" && { STREAM_COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"; [ -z "$STREAM_COST_HDR" ] || [ "$STREAM_VERDICT" = ok ] || [ "$STREAM_COST_HDR" = "${STREAM_VERDICT#ok:}" ]; }; then
   pass "stream delivered content and terminated cleanly"
 else
   fail "stream verdict=${STREAM_VERDICT:-?} (want content + finish/[DONE], no error frame)"
 fi
 
+BODY_STAMP=""; BODY_STAMP_KIND=""
 # 8. Usage row recorded for the completion request-id.
 if [ -z "$REQ_ID" ] && [ "$COMPLETION_STATUS" = 200 ]; then
   # Wave 127 batch C: a 200 completion with no
@@ -4030,7 +4214,7 @@ else
   # the successful completion's row — a row stating
   # status 500 / error_code beside the id PASSed,
   # proving a failure was recorded, not the proof.
-  if [ "$USTATUS" = 200 ] && headers_ok application/json plain "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" COMP_CREATED_VALUE="$COMP_CREATED" COMP_LATENCY_VALUE="$COMP_LATENCY" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
+  if [ "$USTATUS" = 200 ] && headers_ok application/json plain "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" COMP_CREATED_VALUE="$COMP_CREATED" COMP_LATENCY_VALUE="$COMP_LATENCY" COMP_ELAPSED_VALUE="$COMP_ELAPSED" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
 import json, os, sys, time
 want = os.environ["REQ_ID_VALUE"]
 def strict_object(pairs):
@@ -4583,6 +4767,21 @@ def clean_row(r):
             and type(r.get("latency_ms")) is int \
             and abs(int(_comp_latency)
                     - r["latency_ms"]) > 5000:
+        return False
+    # Wave 155 batch C: a usage-row latency of 60s
+    # beside an instant measured completion (no
+    # latency header to meet) scored 9/9; the row
+    # latency meets the measured elapsed like the
+    # header figure does.
+    _comp_elapsed = os.environ.get(
+        "COMP_ELAPSED_VALUE") or ""
+    try:
+        _comp_elapsed_ms = float(_comp_elapsed) * 1000
+    except ValueError:
+        _comp_elapsed_ms = None
+    if _comp_elapsed_ms is not None \
+            and type(r.get("latency_ms")) is int \
+            and r["latency_ms"] > _comp_elapsed_ms + 5000:
         return False
     catalog_created = os.environ.get(
         "CATALOG_CREATED_VALUE") or ""
