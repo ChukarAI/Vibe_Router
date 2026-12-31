@@ -333,13 +333,30 @@ function ConvertTo-IdnaNormalized([string]$Value) {
             @(0x2468, '9'), @(0x24EA, '0'), @(0x2C7C, 'j'),
             @(0x2C7D, 'V'), @(0xA7F2, 'C'), @(0xA7F3, 'F'),
             @(0xA7F4, 'Q'), @(0xFE52, '.'), @(0xFE63, '-'),
-            @(0x02E3, 'x'), @(0x02B8, 'y'), @(0x1DBB, 'z'))) {
+            @(0x02E3, 'x'), @(0x02B8, 'y'), @(0x1DBB, 'z'),
+            # Wave 165 batch C (install.sh parity):
+            # the structural NFKC spellings -
+            # fullwidth/small/vertical colon, at
+            # sign, percent, question, hash,
+            # backslash, solidus, low line and its
+            # presentation forms - and the
+            # multi-character spellings (roman
+            # VI/vi, digit-full-stop, square kA/ps).
+            @(0xFF0F, '/'), @(0xFF3C, '/'), @(0xFE68, '/'),
+            @(0xFF1A, ':'), @(0xFE55, ':'), @(0xFE13, ':'),
+            @(0xFF20, '@'), @(0xFE6B, '@'), @(0xFF05, '%'),
+            @(0xFE6A, '%'), @(0xFF1F, '?'), @(0xFE56, '?'),
+            @(0xFE16, '?'), @(0xFF03, '#'), @(0xFE5F, '#'),
+            @(0xFF3F, '_'), @(0xFE33, '_'), @(0xFE34, '_'),
+            @(0xFE4D, '_'), @(0xFE4E, '_'), @(0xFE4F, '_'),
+            @(0x2165, 'VI'), @(0x2175, 'vi'), @(0x2488, '1.'),
+            @(0x3384, 'kA'), @(0x33B0, 'ps'))) {
         $Normalized = $Normalized.Replace([string][char]$Pair[0], [string]$Pair[1])
     }
     # Astral wave-164 rows: modifier small q and the
     # circled italic letters by code point, segmented
     # digits as a contiguous run.
-    foreach ($Pair in @(@(0x107A5, 'q'), @(0x1F12B, 'C'), @(0x1F12C, 'R'))) {
+    foreach ($Pair in @(@(0x107A5, 'q'), @(0x1F12B, 'C'), @(0x1F12C, 'R'), @(0x1F100, '0.'))) {
         $Normalized = $Normalized.Replace([char]::ConvertFromUtf32($Pair[0]), [string]$Pair[1])
     }
     $Normalized = [regex]::Replace($Normalized, '\uD83E[\uDFF0-\uDFF9]', {
@@ -347,7 +364,8 @@ function ConvertTo-IdnaNormalized([string]$Value) {
     })
     $Normalized = [regex]::Replace($Normalized, '[\uFE00-\uFE0F]|\uDB40[\uDD00-\uDDEF]', '')
     foreach ($Ignored in @([char]0x00AD, [char]0x200B, [char]0x2060, [char]0xFE0F, [char]0x034F,
-            [char]0x180B, [char]0x180C, [char]0x180D, [char]0x180F, [char]0x2064, [char]0xFEFF)) {
+            [char]0x180B, [char]0x180C, [char]0x180D, [char]0x180F, [char]0x2064, [char]0xFEFF,
+            [char]0x200C, [char]0x200D)) {
         $Normalized = $Normalized.Replace([string]$Ignored, "")
     }
     return $Normalized
@@ -368,6 +386,11 @@ if ($env:VIBE_ROUTER_BASE_URL) {
     # host, userinfo, percent-encoding, dot segments,
     # or a doubled slash resolves to the same asset.
     $BaseNorm = $env:VIBE_ROUTER_BASE_URL.ToLowerInvariant().Replace('\', '/')
+    # Wave 165 batch C (install.sh parity):
+    # normalize before the query/fragment split
+    # and percent-decode too, so a fullwidth
+    # question/hash/percent states what it spells.
+    $BaseNorm = (ConvertTo-IdnaNormalized $BaseNorm).ToLowerInvariant()
     $BaseNorm = ($BaseNorm -split '[?#]')[0]
     try { $BaseNorm = [uri]::UnescapeDataString($BaseNorm).ToLowerInvariant() } catch { }
     # Wave 160/161 batch C (install.sh parity): IDNA

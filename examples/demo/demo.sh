@@ -2411,7 +2411,12 @@ for event_type, payload in events:
                 "stop", "tool_calls", "function_call")), frame
         delta = choice.get("delta", {})
         assert isinstance(delta, dict), frame
-        assert delta.get("role") in (None, "assistant"), frame
+        # Wave 165 batch C (proof.sh twin): a stream
+        # delta role stated null beside clean
+        # content completed the demo; a later delta
+        # states no role at all, never a null one.
+        assert "role" not in delta \
+            or delta.get("role") == "assistant", frame
         assert not delta.get("error") and not delta.get("refusal"), frame
         assert delta.get("tool_calls") is None \
             or isinstance(delta.get("tool_calls"), list), frame

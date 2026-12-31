@@ -4656,7 +4656,12 @@ def dispatch():
             # is an echoed prompt, not a completion
             # stream (wave 125 batch C, the completion
             # twin). Later deltas state no role.
-            if delta.get("role") is not None and delta.get("role") != "assistant":
+            # Wave 165 batch C: the delta role stated
+            # null beside clean content scored 9/9
+            # (the wave-162 index/delta stated-null
+            # twin); a later delta states no role at
+            # all, never a null one.
+            if "role" in delta and delta.get("role") != "assistant":
                 error = True
             # Wave 131 batch C: a numeric delta content
             # beside a clean frame was silently ignored

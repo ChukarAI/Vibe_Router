@@ -126,7 +126,17 @@ fail() { echo "install: $*" >&2; exit 1; }
 # double-struck italic, circled italic), and the
 # small/one-dot full stops and small hyphen -
 # evaded it the same way again, in the host, the
-# port, and the version path alike.
+# port, and the version path alike. Wave 165
+# batch C: the structural NFKC spellings wave 164
+# missed - fullwidth/small/vertical colon, at
+# sign, percent, question, hash, backslash,
+# solidus, and low line with its presentation
+# forms - the multi-character spellings (roman
+# VI/vi, digit-full-stop, square kA/ps), and the
+# nameprep-ignored ZWNJ/ZWJ evaded it again (a
+# download attempt, or a malformed-authority
+# death); mirror bases in the same spellings
+# died instead of installing.
 idna_normalize() {
   # Supplementary variation selectors U+E0100-E01EF
   # are the UTF-8 bytes F3 A0 84-87 80-BF; strip
@@ -307,6 +317,13 @@ idna_normalize() {
       -e 's/ꟴ/Q/g; s/﹒/./g; s/﹣/-/g; s/𐞥/q/g; s/🄫/C/g; s/🄬/R/g' \
       -e 's/🯰/0/g; s/🯱/1/g; s/🯲/2/g; s/🯳/3/g; s/🯴/4/g; s/🯵/5/g' \
       -e 's/🯶/6/g; s/🯷/7/g; s/🯸/8/g; s/🯹/9/g' \
+      -e 's|／|/|g; s|＼|/|g; s|﹨|/|g' \
+      -e 's/：/:/g; s/﹕/:/g; s/︓/:/g; s/＠/@/g; s/﹫/@/g' \
+      -e 's/％/%/g; s/﹪/%/g; s/？/?/g; s/﹖/?/g; s/︖/?/g' \
+      -e 's/＃/#/g; s/﹟/#/g; s/＿/_/g; s/︳/_/g; s/︴/_/g' \
+      -e 's/﹍/_/g; s/﹎/_/g; s/﹏/_/g; s/Ⅵ/VI/g; s/ⅵ/vi/g' \
+      -e 's/⒈/1./g; s/🄀/0./g; s/㎄/kA/g; s/㎰/ps/g' \
+      -e 's/‌//g; s/‍//g' \
       -e 's/᠋//g; s/᠌//g; s/᠍//g; s/᠏//g; s/⁤//g; s/﻿//g' \
       -e 's/︀//g; s/︁//g; s/︂//g; s/︃//g; s/︄//g; s/︅//g' \
       -e 's/︆//g; s/︇//g; s/︈//g; s/︉//g; s/︊//g; s/︋//g' \
@@ -1014,6 +1031,13 @@ fi
 # segments resolved) before it is judged.
 if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
   base_norm="$(printf '%s' "$VIBE_ROUTER_BASE_URL" | tr '[:upper:]\\' '[:lower:]/')"
+  # Wave 165 batch C: normalize before the
+  # query/fragment strip and percent-decode too,
+  # so a fullwidth question/hash states the query
+  # it spells and a fullwidth percent states the
+  # encoding it spells (the post-decode pass
+  # below still judges percent-encoded letters).
+  base_norm="$(idna_normalize "$base_norm" | tr '[:upper:]' '[:lower:]')"
   base_norm="${base_norm%%[?#]*}"
   base_decoded=""
   base_rest="$base_norm"
