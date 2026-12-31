@@ -959,6 +959,29 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
     }
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
+    // Wave 165 batch A: a camelCase field spelling
+    // stated in message text (`waitSeconds: 45`,
+    // `cooldownMs: 45000`, `waitMinutes: 2`) stated
+    // no window beside its body-field twin, where
+    // the body reader floors the cooldown; normalise
+    // to the snake form the body field states, as
+    // the typed-status reader does.
+    let field_normalised = {
+        let mut out = String::with_capacity(text.len() + 4);
+        for (i, c) in text.chars().enumerate() {
+            if c == '-' {
+                out.push('_');
+            } else if c.is_ascii_uppercase() {
+                if i > 0 {
+                    out.push('_');
+                }
+                out.push(c.to_ascii_lowercase());
+            } else {
+                out.push(c.to_ascii_lowercase());
+            }
+        }
+        out
+    };
     let mut best: Option<Duration> = None;
     // Wave 126 batch A: a millisecond stated-wait
     // field spelled in message text
@@ -1000,15 +1023,26 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "next_retry_ms",
         "reset_ms",
         "throttle_delay_ms",
+        // Wave 165 batch A: the sleep/pause/hold
+        // millisecond fields beside wait_ms
+        // (`sleep_ms: 45000` stated no window).
+        "sleep_ms",
+        "pause_ms",
+        "hold_ms",
     ] {
+        let field_bytes = field_normalised.as_bytes();
         let mut from = 0;
-        while let Some(pos) = lower[from..].find(field) {
+        while let Some(pos) = field_normalised[from..].find(field) {
             let start = from + pos;
             from = start + 1;
-            if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            if start > 0
+                && (field_bytes[start - 1].is_ascii_alphanumeric()
+                    || field_bytes[start - 1] == b'_')
+            {
                 continue;
             }
-            let rest = lower[start + field.len()..].trim_start_matches([' ', '\t', ':', '=']);
+            let rest =
+                field_normalised[start + field.len()..].trim_start_matches([' ', '\t', ':', '=']);
             let digits: String = rest
                 .chars()
                 .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
@@ -1035,27 +1069,55 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
     // number counts only ending the clause, as the
     // verb forms judge it.
     {
-        let field_text = lower.replace('-', "_");
+        let field_text = &field_normalised;
         let field_bytes = field_text.as_bytes();
-        for stem in [
-            "retry_after",
-            "retry_in",
-            "try_again_in",
-            "wait_time",
-            "wait_seconds",
-            "cooldown_seconds",
-            "cooldown",
-            "reset_in",
-            "resets_in",
-            "available_in",
-            "available_after",
-            "backoff_seconds",
-            "backoff",
-            "delay_seconds",
-            "delay",
-            "throttle_seconds",
-            "pause",
-            "hold",
+        // Wave 165 batch A: the wait-for/sleep/
+        // pause-seconds/throttle/reset-in-seconds
+        // stems beside wait_seconds, and the minutes/
+        // hours unit stems beside their body-field
+        // twins (`wait_minutes: 2` stated no window;
+        // a bare number after a unit stem counts in
+        // that unit, a stated unit still decides).
+        for (stem, bare_multiplier) in [
+            ("retry_after", 1.0),
+            ("retry_in", 1.0),
+            ("retry_in_seconds", 1.0),
+            ("try_again_in", 1.0),
+            ("wait_time", 1.0),
+            ("wait_seconds", 1.0),
+            ("wait_for_seconds", 1.0),
+            ("wait_for", 1.0),
+            ("cooldown_seconds", 1.0),
+            ("cooldown", 1.0),
+            ("reset_in", 1.0),
+            ("reset_in_seconds", 1.0),
+            ("resets_in", 1.0),
+            ("resets_after", 1.0),
+            ("available_in", 1.0),
+            ("available_after", 1.0),
+            ("backoff_seconds", 1.0),
+            ("backoff", 1.0),
+            ("delay_seconds", 1.0),
+            ("delay", 1.0),
+            ("throttle_seconds", 1.0),
+            ("throttle", 1.0),
+            ("pause_seconds", 1.0),
+            ("pause", 1.0),
+            ("sleep_seconds", 1.0),
+            ("sleep", 1.0),
+            ("hold", 1.0),
+            ("wait_minutes", 60.0),
+            ("cooldown_minutes", 60.0),
+            ("retry_after_minutes", 60.0),
+            ("delay_minutes", 60.0),
+            ("backoff_minutes", 60.0),
+            ("pause_minutes", 60.0),
+            ("throttle_minutes", 60.0),
+            ("reset_in_minutes", 60.0),
+            ("sleep_minutes", 60.0),
+            ("wait_hours", 3_600.0),
+            ("cooldown_hours", 3_600.0),
+            ("retry_after_hours", 3_600.0),
         ] {
             let mut from = 0;
             while let Some(pos) = field_text[from..].find(stem) {
@@ -1094,7 +1156,9 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
                     if clause_end {
                         if let Ok(value) = rest[..digits].parse::<f64>() {
                             if value.is_finite() && value > 0.0 {
-                                let wait = Duration::from_secs_f64(value.min(7.0 * 86_400.0));
+                                let wait = Duration::from_secs_f64(
+                                    (value * bare_multiplier).min(7.0 * 86_400.0),
+                                );
                                 best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
                             }
                         }
@@ -1720,6 +1784,21 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "breaches our usage policies",
         "content violates our policies",
         "content violates our policy",
+        // Wave 165 batch A: against-our-content-
+        // policies and the reversed prohibited forms
+        // beside violates-our-usage-policy /
+        // prohibited-content stated no content
+        // verdict, so a pacing envelope cooled/
+        // rotated healthy keys.
+        "against our content policy",
+        "against our content policies",
+        "against the content policy",
+        "content is prohibited",
+        "content prohibited",
+        "content_prohibited",
+        "prompt is prohibited",
+        "prompt prohibited",
+        "this content is prohibited",
         "blocked by guardrail",
         "guardrail intervention",
         "prompt was blocked",
@@ -3027,6 +3106,11 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
         && !lower.contains("other")
         && !lower.contains("different")
         && !lower.contains("else")
+        // Wave 165 batch A: the separate/unrelated/
+        // third-party markers beside another/other.
+        && !lower.contains("separate")
+        && !lower.contains("unrelated")
+        && !lower.contains("third")
     {
         return false;
     }
@@ -3070,6 +3154,39 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
         "persons",
         "client",
         "clients",
+        // Wave 165 batch A: developer/owner/admin/
+        // provider/partner/individual/consumer and
+        // party subjects beside user/customer (`other
+        // developers' accounts are suspended`, `a
+        // third party account is suspended` booked
+        // the clear-account verdict on this healthy
+        // candidate).
+        "developer",
+        "developers",
+        "owner",
+        "owners",
+        "admin",
+        "admins",
+        "administrator",
+        "administrators",
+        "provider",
+        "providers",
+        "partner",
+        "partners",
+        "individual",
+        "individuals",
+        "consumer",
+        "consumers",
+        "operator",
+        "operators",
+        "vendor",
+        "vendors",
+        "merchant",
+        "merchants",
+        "reseller",
+        "resellers",
+        "party",
+        "parties",
     ];
     let is_subject = |word: &str| {
         // Wave 164 batch A: the plural possessive
@@ -3093,10 +3210,12 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
     // Marker directly before the occurrence, governing
     // the subject the occurrence itself states
     // (`another account is suspended`).
-    if tail_words
-        .last()
-        .is_some_and(|word| matches!(*word, "another" | "other" | "different"))
-    {
+    if tail_words.last().is_some_and(|word| {
+        matches!(
+            *word,
+            "another" | "other" | "different" | "separate" | "unrelated"
+        )
+    }) {
         return true;
     }
     // Marker + subject (or someone else) immediately
@@ -3104,8 +3223,11 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
     // the quota`, `someone else's account is
     // suspended`, `another api key was revoked`).
     for pair in tail_words.windows(2) {
-        if matches!(pair[0], "another" | "other" | "different")
-            && (is_subject(pair[1]) || pair[1] == "api")
+        if (matches!(
+            pair[0],
+            "another" | "other" | "different" | "separate" | "unrelated"
+        ) && (is_subject(pair[1]) || pair[1] == "api"))
+            || (pair[0] == "third" && matches!(pair[1], "party" | "parties"))
         {
             return true;
         }
@@ -3187,12 +3309,18 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
         {
             let rest = &tail_words[i + 1..];
             let mut j = 0;
-            if j < rest.len() && rest[j] == "a" {
+            if j < rest.len() && matches!(rest[j], "a" | "an") {
                 j += 1;
             }
             if j < rest.len()
-                && matches!(rest[j], "another" | "other" | "different")
-                && rest.get(j + 1).is_some_and(|word| is_subject(word))
+                && ((matches!(
+                    rest[j],
+                    "another" | "other" | "different" | "separate" | "unrelated"
+                ) && rest.get(j + 1).is_some_and(|word| is_subject(word)))
+                    || (rest[j] == "third"
+                        && rest
+                            .get(j + 1)
+                            .is_some_and(|word| matches!(*word, "party" | "parties"))))
             {
                 return true;
             }
@@ -3288,6 +3416,21 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
         "quashed",
         "waived",
         "set aside",
+        // Wave 165 batch A: the dropped/restored/
+        // undone/repealed/invalidated/overruled/
+        // stayed verbs beside their lifted twin
+        // (`suspension of your account was dropped`
+        // booked the clear-account 402 on a healthy
+        // account).
+        "dropped",
+        "restored",
+        "undone",
+        "repealed",
+        "invalidated",
+        "overruled",
+        "abrogated",
+        "nullified",
+        "stayed",
     ]
     .iter()
     .any(|verb| lower[start..end].contains(verb))
@@ -3461,6 +3604,28 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
         "= false",
         "=false",
         " false",
+        // Wave 165 batch A: the typed-in-prose
+        // off/n/f/0 tails beside their no/false twins
+        // (`quota exceeded: off`, `account_suspended:
+        // 0`, `rate_limited: n` booked the verdict on
+        // a healthy key, where the JSON boolean twins
+        // state nothing).
+        ": off",
+        ":off",
+        "= off",
+        "=off",
+        ": n",
+        ":n",
+        "= n",
+        "=n",
+        ": f",
+        ":f",
+        "= f",
+        "=f",
+        ": 0",
+        ":0",
+        "= 0",
+        "=0",
     ]
     .iter()
     .any(|suffix| {
@@ -3522,6 +3687,15 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
                         | "removed"
                         | "cleared"
                         | "ended"
+                        // Wave 165 batch A: the dropped/
+                        // restored family beside lifted.
+                        | "dropped"
+                        | "restored"
+                        | "undone"
+                        | "repealed"
+                        | "invalidated"
+                        | "overruled"
+                        | "stayed"
                 )
         } else {
             false
@@ -3542,12 +3716,72 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
         rest.len() != tail.len()
             && [
                 ": no", ":no", "= no", "=no", ": false", ":false", "= false", "=false",
+                // Wave 165 batch A: the off/n/f/0
+                // code-suffix tails beside no/false.
+                ": off", ":off", "= off", "=off", ": n", ":n", "= n", "=n", ": f", ":f", "= f",
+                "=f", ": 0", ":0", "= 0", "=0",
             ]
             .iter()
             .any(|suffix| {
                 rest.strip_prefix(suffix)
                     .is_some_and(|after| negated_tail_ok(suffix, after))
             })
+    } || {
+        // Wave 165 batch A: the dropped/restored/
+        // undone/repealed/invalidated/overruled/
+        // stayed and no-longer-applies tails after
+        // the needle, judged compositionally over
+        // the auxiliary bridge beside the enumerated
+        // lifted tails (`account suspension has been
+        // dropped`, `suspended account has been
+        // restored`, `account suspension no longer
+        // applies` booked the clear-account 402 on a
+        // healthy account). Fast gate first: no
+        // lifted verb in the tail states no lifted
+        // tail; this guard runs per needle occurrence.
+        [
+            "dropped",
+            "restored",
+            "undone",
+            "repealed",
+            "invalidated",
+            "overruled",
+            "abrogated",
+            "nullified",
+            "stayed",
+            "applies",
+        ]
+        .iter()
+        .any(|verb| tail.contains(verb))
+            && {
+                let words: Vec<&str> = tail
+                    .split(|c: char| !(c.is_ascii_lowercase() || c == '\''))
+                    .filter(|word| !word.is_empty())
+                    .take(5)
+                    .collect();
+                let mut i = 0;
+                while i < words.len()
+                    && matches!(words[i], "has" | "have" | "was" | "were" | "is" | "been")
+                {
+                    i += 1;
+                }
+                (i < words.len()
+                    && matches!(
+                        words[i],
+                        "dropped"
+                            | "restored"
+                            | "undone"
+                            | "repealed"
+                            | "invalidated"
+                            | "overruled"
+                            | "abrogated"
+                            | "nullified"
+                            | "stayed"
+                    ))
+                    || (words.get(i) == Some(&"no")
+                        && words.get(i + 1) == Some(&"longer")
+                        && words.get(i + 2) == Some(&"applies"))
+            }
     }
 }
 
@@ -5062,6 +5296,28 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "too_many_tokens_in_request",
         "too many tokens in the request",
         "too many tokens in your request",
+        // Wave 165 batch A: too-many-tokens in the/
+        // your prompt/message/conversation beside in-
+        // request/in-prompt, and the context-overflow
+        // code beside its prose twins, stated no
+        // context verdict, so a pacing envelope
+        // cooled a healthy key. Bare too-many-tokens
+        // stays deferred.
+        "too many tokens in the prompt",
+        "too many tokens in your prompt",
+        "too_many_tokens_in_the_prompt",
+        "too many tokens in message",
+        "too many tokens in the message",
+        "too many tokens in your message",
+        "too_many_tokens_in_message",
+        "too many tokens in conversation",
+        "too many tokens in the conversation",
+        "too many tokens in your conversation",
+        "too_many_tokens_in_conversation",
+        "context_overflow",
+        "context-overflow",
+        "context.overflow",
+        "contextoverflow",
         "too many tokens in input",
         "too_many_tokens_in_input",
         "prompt has too many tokens",
@@ -7717,6 +7973,11 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
         // (`endpoint_discontinued: true` was dropped
         // by both readers).
         "endpoint",
+        // Wave 165 batch A: the charge typed
+        // container beside its payment twin
+        // (`charge_failed: true` was dropped by both
+        // readers beside its code twin).
+        "charge",
     ];
     // Wave 156 batch A: a typed field spelling in
     // camelCase or hyphenated form states the same
@@ -7919,6 +8180,14 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
             "sunset",
             "discontinued",
             "shutdown",
+            // Wave 165 batch A: the prohibited and
+            // not-processed/completed states beside
+            // their code twins (`content_prohibited:
+            // true`, `payment_not_processed: true`
+            // were dropped by both readers).
+            "prohibited",
+            "not_processed",
+            "not_completed",
         ];
         if !VERDICT_STATES.contains(&token.as_str()) {
             return None;
@@ -8214,10 +8483,48 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
                     {
                         true
                     }
+                    // Wave 165 batch A: the not-
+                    // allowlisted/whitelisted, context-
+                    // overflow, service-down/offline,
+                    // and tier-required compound
+                    // booleans beside their code twins
+                    // (`not_allowlisted: true`,
+                    // `model_not_allowlisted: true`,
+                    // `context_overflow: true`,
+                    // `service_down: true`,
+                    // `servers_down: true`,
+                    // `service_offline: true`,
+                    // `premium_required: true`,
+                    // `professional_plan_required:
+                    // true` were dropped by both
+                    // readers). A numeric/string count
+                    // past the boolean encodings
+                    // (`quota_exceeded: 2`) stays
+                    // deferred: it can state a count.
+                    ["not", "allowlisted" | "whitelisted"]
+                    | ["model" | "deployment" | "endpoint" | "account" | "key" | "user"
+                    | "workspace", "not", "allowlisted" | "whitelisted"]
+                    | ["whitelist" | "allowlist", "denied"]
+                    | ["context", "overflow"]
+                    | ["too", "many", "tokens"]
+                    | ["service" | "server" | "servers" | "platform" | "api" | "gateway"
+                    | "backend" | "upstream" | "endpoint" | "deployment", "down" | "offline"]
+                    | ["premium" | "pro" | "professional" | "advanced" | "ultimate" | "elite", "required"]
+                    | ["premium" | "pro" | "professional" | "advanced" | "ultimate" | "elite"
+                    | "business" | "enterprise", "plan", "required"] => true,
                     _ => false,
                 };
                 if compound {
-                    tokens.push(stem.to_string());
+                    // The too-many-tokens boolean states
+                    // the context verdict its code twin
+                    // names; bare too-many-tokens prose
+                    // stays deferred.
+                    let token = if stem == "too_many_tokens" {
+                        "context_overflow"
+                    } else {
+                        stem
+                    };
+                    tokens.push(token.to_string());
                 }
             }
             if let Some(token) = match normalised.strip_prefix("is_").unwrap_or(&normalised) {
@@ -11459,6 +11766,27 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             // incorrect`) stays intact.
             if lower[value_start..].starts_with("=>") || lower[value_start..].starts_with("->") {
                 value_start += 2;
+            } else if lower[value_start..].starts_with("...")
+                || lower[value_start..].starts_with("..")
+                || lower[value_start..].starts_with('\u{2026}')
+            {
+                // Wave 165 batch A: the ellipsis
+                // separator beside its dot twin
+                // (`api_key... <value>`, `api_key ..
+                // <value>`, `api_key\u{2026}<value>`
+                // leaked the credential whole), under
+                // the same long floor and shape check
+                // so prose (`api_key... invalid`)
+                // stays intact.
+                is_form_long_floor = true;
+                space_form = true;
+                value_start += if lower[value_start..].starts_with("...") {
+                    3
+                } else if lower[value_start..].starts_with("..") {
+                    2
+                } else {
+                    '\u{2026}'.len_utf8()
+                };
             } else if bytes.get(value_start).is_some_and(|b| {
                 // Wave 161 batch A: the hash/tilde
                 // separators beside pipe/semicolon/comma
@@ -12612,6 +12940,21 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "recharge_failed",
     "auto_recharge_failed",
     "top_up_failed",
+    // Wave 165 batch A: payment-could-not-be-
+    // processed and unable/could-not-charge beside
+    // payment-failed / card-declined stated no
+    // account verdict, so siblings re-burned the
+    // account that cannot pay.
+    "payment could not be processed",
+    "payment cannot be processed",
+    "payment could not be completed",
+    "payment cannot be completed",
+    "unable to process your payment",
+    "unable to charge your card",
+    "unable to charge your payment method",
+    "could not charge your card",
+    "could not charge your payment method",
+    "payment_not_processed",
     // Wave 105 batch A: the underscore machine-code
     // spellings of the same account verdicts
     // (`insufficient_balance`, `credits_exhausted`
@@ -26528,11 +26871,31 @@ fn container_state_wording_mode(
                     "quashed",
                     "waived",
                     "set aside",
+                    // Wave 165 batch A: the dropped/
+                    // restored/undone/repealed/
+                    // invalidated/overruled/stayed
+                    // verbs beside their lifted twin
+                    // (`account suspension has been
+                    // dropped` booked the clear-account
+                    // skip on a healthy account).
+                    "dropped",
+                    "restored",
+                    "undone",
+                    "repealed",
+                    "invalidated",
+                    "overruled",
+                    "abrogated",
+                    "nullified",
+                    "stayed",
                 ];
                 let lifted_phrase = |rest: &str| -> bool {
                     let rest = rest.trim_start_matches([' ', '\t']);
                     if rest.starts_with("is no longer in effect")
                         || rest.starts_with("no longer in effect")
+                        // Wave 165 batch A: the no-
+                        // longer-applies tail beside no-
+                        // longer-in-effect.
+                        || rest.starts_with("no longer applies")
                     {
                         return true;
                     }
@@ -26672,8 +27035,90 @@ fn reversed_state_wording(
                 continue;
             }
             let rest = &lower[start + verb.len()..];
+            // Wave 165 batch A: a lifted tail after
+            // the reversed container (`suspended
+            // account has been restored`) states the
+            // healthy account beside its bare twin;
+            // judged as the verb it booked the
+            // clear-account 402. Fast gate first: no
+            // lifted verb after the container states
+            // no lifted tail.
+            let lifted = [
+                "lifted",
+                "dropped",
+                "restored",
+                "undone",
+                "repealed",
+                "invalidated",
+                "overruled",
+                "stayed",
+                "cancelled",
+                "canceled",
+                "withdrawn",
+                "overturned",
+                "rescinded",
+                "annulled",
+                "voided",
+                "reversed",
+                "removed",
+                "cleared",
+                "ended",
+                "revoked",
+                "dismissed",
+                "vacated",
+                "quashed",
+                "waived",
+                "applies",
+            ]
+            .iter()
+            .any(|verb| rest.contains(verb))
+                && container_end(rest, containers).is_some_and(|end| {
+                    let words: Vec<&str> = rest[end..]
+                        .split(|c: char| !(c.is_ascii_lowercase() || c == '\''))
+                        .filter(|word| !word.is_empty())
+                        .take(5)
+                        .collect();
+                    let mut i = 0;
+                    while i < words.len()
+                        && matches!(words[i], "has" | "have" | "was" | "were" | "is" | "been")
+                    {
+                        i += 1;
+                    }
+                    (i < words.len()
+                        && matches!(
+                            words[i],
+                            "lifted"
+                                | "dropped"
+                                | "restored"
+                                | "undone"
+                                | "repealed"
+                                | "invalidated"
+                                | "overruled"
+                                | "stayed"
+                                | "cancelled"
+                                | "canceled"
+                                | "withdrawn"
+                                | "overturned"
+                                | "rescinded"
+                                | "annulled"
+                                | "voided"
+                                | "reversed"
+                                | "removed"
+                                | "cleared"
+                                | "ended"
+                                | "revoked"
+                                | "dismissed"
+                                | "vacated"
+                                | "quashed"
+                                | "waived"
+                        ))
+                        || (words.get(i) == Some(&"no")
+                            && words.get(i + 1) == Some(&"longer")
+                            && matches!(words.get(i + 2), Some(&"applies") | Some(&"in")))
+                });
             if rest.starts_with([' ', '\t'])
                 && !negated_before(lower, start)
+                && !lifted
                 && container_at(rest, containers)
             {
                 return true;
@@ -26784,6 +27229,33 @@ fn reversed_state_wording(
                         ": revoked",
                         ": dismissed",
                         ": vacated",
+                        // Wave 165 batch A: the dropped/
+                        // restored family in the noun-of
+                        // statement beside cancelled
+                        // (`suspension of your account
+                        // was dropped`).
+                        " has been dropped",
+                        " was dropped",
+                        " dropped",
+                        " has been restored",
+                        " was restored",
+                        " restored",
+                        " has been undone",
+                        " was undone",
+                        " undone",
+                        " has been repealed",
+                        " was repealed",
+                        " repealed",
+                        " has been invalidated",
+                        " was invalidated",
+                        " invalidated",
+                        " has been overruled",
+                        " was overruled",
+                        " overruled",
+                        " has been stayed",
+                        " was stayed",
+                        " stayed",
+                        " no longer applies",
                     ]
                     .iter()
                     .any(|suffix| {
@@ -27783,29 +28255,43 @@ fn exhausted_classes(text: &str) -> (bool, bool, bool) {
             // `other_subject_governed`).
             let before: Vec<&str> = words[..i].iter().rev().take(3).rev().copied().collect();
             if before.windows(2).any(|pair| {
-                (matches!(pair[0], "another" | "other" | "different")
-                    && matches!(
-                        pair[1],
-                        "account"
-                            | "accounts"
-                            | "key"
-                            | "keys"
-                            | "user"
-                            | "users"
-                            | "customer"
-                            | "customers"
-                            | "workspace"
-                            | "tenant"
-                            | "organization"
-                            | "organisation"
-                            | "team"
-                            | "project"
-                            | "subscription"
-                            | "company"
-                            | "business"
-                    ))
-                    || (matches!(pair[0], "someone" | "somebody")
-                        && matches!(pair[1], "else" | "else's"))
+                (matches!(
+                    pair[0],
+                    "another" | "other" | "different" | "separate" | "unrelated"
+                ) && matches!(
+                    pair[1],
+                    "account"
+                        | "accounts"
+                        | "key"
+                        | "keys"
+                        | "user"
+                        | "users"
+                        | "customer"
+                        | "customers"
+                        | "workspace"
+                        | "tenant"
+                        | "organization"
+                        | "organisation"
+                        | "team"
+                        | "project"
+                        | "subscription"
+                        | "company"
+                        | "business"
+                        // Wave 165 batch A: the
+                        // developer/owner/provider
+                        // subjects beside user/customer.
+                        | "developer"
+                        | "developers"
+                        | "owner"
+                        | "owners"
+                        | "provider"
+                        | "providers"
+                        | "client"
+                        | "clients"
+                        | "people"
+                        | "person"
+                )) || (matches!(pair[0], "someone" | "somebody")
+                    && matches!(pair[1], "else" | "else's"))
             }) {
                 continue;
             }
@@ -31901,6 +32387,32 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "experiencing an outage",
         "experiencing outage",
         "platform is down",
+        // Wave 165 batch A: servers-are-down and the
+        // offline forms beside server-is-down /
+        // platform-is-down stopped terminal on a
+        // client envelope and booked a generic 502
+        // in-stream.
+        "servers are down",
+        "servers down",
+        "servers_down",
+        "all servers are down",
+        "temporarily offline",
+        "service offline",
+        "service is offline",
+        "service_offline",
+        "endpoint offline",
+        "endpoint_offline",
+        "api offline",
+        "api_offline",
+        "platform offline",
+        "platform_offline",
+        "gateway offline",
+        "backend offline",
+        "upstream offline",
+        "deployment offline",
+        "server offline",
+        "servers offline",
+        "servers_offline",
         "service_degraded",
         "service-degraded",
         "service.degraded",
@@ -37079,6 +37591,45 @@ pub fn is_permission_wording(text: &str) -> bool {
         "not on the allowlist",
         "not in allow list",
         "not in your allow list",
+        // Wave 165 batch A: the whitelist possessive
+        // forms beside not-in-your-allowlist, the
+        // permission-not-granted and no-entitlement
+        // forms beside access-not-granted /
+        // entitlement-missing, and the allowlisted/
+        // whitelisted/invited/approved-users-only
+        // audience beside not-allowlisted stated no
+        // permission verdict, so the chain stopped
+        // terminal / booked a generic 502 in-stream.
+        // Registered/verified-users-only stay
+        // deferred (a free registration gate states
+        // no account verdict).
+        "not in whitelist",
+        "not in your whitelist",
+        "not in the whitelist",
+        "not on whitelist",
+        "not on your whitelist",
+        "not on the whitelist",
+        "not in white list",
+        "not in your white list",
+        "not on your white list",
+        "whitelist denied",
+        "whitelist_denied",
+        "whitelist-denied",
+        "whitelist.denied",
+        "whitelistdenied",
+        "permission not granted",
+        "permission has not been granted",
+        "permission_not_granted",
+        "no entitlement",
+        "no_entitlement",
+        "allowlisted users only",
+        "allowlisted accounts only",
+        "whitelisted users only",
+        "whitelisted accounts only",
+        "invited users only",
+        "invited accounts only",
+        "approved users only",
+        "approved accounts only",
         "not on your allow list",
         "not-in-allowlist",
         "not.in.allowlist",
@@ -38477,7 +39028,18 @@ fn dead_model_sentence(lower: &str) -> bool {
             let mut k = i + 2;
             if matches!(
                 words.get(k),
-                Some(&"requested") | Some(&"specified") | Some(&"selected")
+                Some(&"requested")
+                    | Some(&"specified")
+                    | Some(&"selected")
+                    // Wave 165 batch A: the you-chose/
+                    // picked/named/entered verbs beside
+                    // you-requested.
+                    | Some(&"chose")
+                    | Some(&"picked")
+                    | Some(&"named")
+                    | Some(&"entered")
+                    | Some(&"provided")
+                    | Some(&"supplied")
             ) {
                 k += 1;
             } else if words.get(k) == Some(&"asked") && words.get(k + 1) == Some(&"for") {
@@ -38488,7 +39050,22 @@ fn dead_model_sentence(lower: &str) -> bool {
                     && words.get(k + 1) == Some(&"not")
                     && words.get(k + 2) == Some(&"exist"))
                     || (words.get(k) == Some(&"doesn't") && words.get(k + 1) == Some(&"exist"))
-                    || (words.get(k) == Some(&"not") && words.get(k + 1) == Some(&"found")))
+                    || (words.get(k) == Some(&"not") && words.get(k + 1) == Some(&"found"))
+                    // Wave 165 batch A: the was/is-not-
+                    // found and cannot/could-not-be-found
+                    // tails beside bare not-found (`the
+                    // model you requested was not found`
+                    // booked a generic 502 in-stream).
+                    || (matches!(words.get(k), Some(&"was") | Some(&"is"))
+                        && words.get(k + 1) == Some(&"not")
+                        && words.get(k + 2) == Some(&"found"))
+                    || (words.get(k) == Some(&"cannot")
+                        && words.get(k + 1) == Some(&"be")
+                        && words.get(k + 2) == Some(&"found"))
+                    || (words.get(k) == Some(&"could")
+                        && words.get(k + 1) == Some(&"not")
+                        && words.get(k + 2) == Some(&"be")
+                        && words.get(k + 3) == Some(&"found")))
             {
                 return true;
             }
@@ -38518,6 +39095,16 @@ fn dead_model_sentence(lower: &str) -> bool {
                         // service terminated` booked a
                         // generic 502 in-stream).
                         | "service"
+                        // Wave 165 batch A: the
+                        // deprecated-and bridge beside
+                        // its removed/shut-down state
+                        // (`model deprecated and removed`
+                        // booked a generic 502 in-stream;
+                        // bare deprecated prose stays
+                        // unjudged, the state after the
+                        // bridge decides).
+                        | "deprecated"
+                        | "and"
                 )
             {
                 j += 1;
@@ -38565,6 +39152,7 @@ fn dead_model_sentence(lower: &str) -> bool {
             "removed" => {
                 tail.get(1) == Some(&"permanently")
                     || words[i + 1..j].contains(&"permanently")
+                    || words[i + 1..j].contains(&"deprecated")
                     // Wave 163 batch A: the has-been/was
                     // removed bridge beside its bare
                     // removed twin (`deployment has been
@@ -38585,6 +39173,22 @@ fn dead_model_sentence(lower: &str) -> bool {
             // Wave 161 batch A: has-been-shut-down
             // beside its shut-down twin.
             "shut" => tail.get(1) == Some(&"down"),
+            // Wave 165 batch A: the was/is-not-found
+            // tail on a requested/selected container
+            // beside selected-model-was-not-found
+            // (`requested deployment was not found`
+            // booked a generic 502 in-stream).
+            "not" => {
+                tail.get(1) == Some(&"found")
+                    && (words[i + 1..j]
+                        .iter()
+                        .any(|word| matches!(*word, "was" | "is" | "been"))
+                        || (i >= 1
+                            && matches!(
+                                words[i - 1],
+                                "requested" | "selected" | "specified" | "chosen"
+                            )))
+            }
             "ended" => words[i + 1..j]
                 .iter()
                 .any(|word| matches!(*word, "support" | "lifecycle")),
@@ -40700,6 +41304,24 @@ fn paid_plan_sentence(lower: &str) -> bool {
                     | "enterprise"
                     | "corporate"
                     | "commercial"
+                    // Wave 165 batch A: the named
+                    // paid-tier plan adjectives beside
+                    // business/enterprise (`requires a
+                    // professional plan`, `only
+                    // available on the professional
+                    // plan` stated no verdict, so
+                    // siblings re-burned the account
+                    // that cannot serve). Starter/
+                    // basic/standard stay deferred:
+                    // each can name a free tier.
+                    | "professional"
+                    | "advanced"
+                    | "plus"
+                    | "growth"
+                    | "scale"
+                    | "ultimate"
+                    | "elite"
+                    | "max"
             )
         {
             i += 1;
@@ -40736,6 +41358,20 @@ fn paid_plan_sentence(lower: &str) -> bool {
         };
         match words.get(i) {
             Some(&"paid") | Some(&"paying") => {
+                if audience_noun(words.get(i + 1)) {
+                    Some(i + 2)
+                } else {
+                    None
+                }
+            }
+            // Wave 165 batch A: the premium/pro/
+            // professional/subscribed audience beside
+            // paid users (`only for premium members`,
+            // `premium accounts only`, `only for
+            // subscribed users` stated no verdict beside
+            // their premium-members-only / subscribers-
+            // only twins).
+            Some(&"premium") | Some(&"pro") | Some(&"professional") | Some(&"subscribed") => {
                 if audience_noun(words.get(i + 1)) {
                     Some(i + 2)
                 } else {
@@ -40858,9 +41494,54 @@ fn paid_plan_sentence(lower: &str) -> bool {
         // only`) beside available-only-on-paid-plans.
         if matches!(
             words[i],
-            "enterprise" | "business" | "paid" | "corporate" | "commercial" | "team" | "teams"
+            "enterprise"
+                | "business"
+                | "paid"
+                | "corporate"
+                | "commercial"
+                | "team"
+                | "teams"
+                // Wave 165 batch A: the named-tier
+                // plans-only suffix beside enterprise
+                // plans only (`professional plans
+                // only` stated no verdict).
+                | "pro"
+                | "premium"
+                | "professional"
+                | "advanced"
+                | "plus"
+                | "growth"
+                | "scale"
+                | "ultimate"
+                | "elite"
+                | "max"
+                | "organization"
+                | "organisation"
         ) && is_plan(words.get(i + 1).copied().unwrap_or(""))
             && words.get(i + 2) == Some(&"only")
+        {
+            return true;
+        }
+        // Wave 165 batch A: upgrade-to-<tier> beside
+        // its upgrade-to-pro needle twin (`upgrade to
+        // premium/business/enterprise to access this
+        // model` stated no verdict). Bare upgrade
+        // required stays deferred.
+        if words[i] == "upgrade"
+            && words.get(i + 1) == Some(&"to")
+            && matches!(
+                words.get(i + 2),
+                Some(
+                    &"premium"
+                        | &"business"
+                        | &"enterprise"
+                        | &"team"
+                        | &"professional"
+                        | &"advanced"
+                        | &"ultimate"
+                        | &"elite"
+                )
+            )
         {
             return true;
         }
@@ -40875,17 +41556,45 @@ fn paid_plan_sentence(lower: &str) -> bool {
             if matches!(words.get(j), Some(&"a") | Some(&"an") | Some(&"the")) {
                 j += 1;
             }
-            if matches!(words.get(j), Some(&"pro") | Some(&"premium")) {
+            if matches!(
+                words.get(j),
+                Some(
+                    &"pro"
+                        | &"premium"
+                        // Wave 165 batch A: the named
+                        // tiers beside requires-pro.
+                        | &"professional"
+                        | &"advanced"
+                        | &"ultimate"
+                        | &"elite"
+                        | &"plus"
+                )
+            ) {
                 return true;
             }
         }
-        if matches!(words[i], "pro" | "premium") && words.get(i + 1) == Some(&"required") {
+        if matches!(
+            words[i],
+            "pro" | "premium" | "professional" | "advanced" | "ultimate" | "elite" | "plus"
+        ) && words.get(i + 1) == Some(&"required")
+        {
             return true;
         }
         // Wave 163 batch A: the free-tier-users form
         // beside its free-users twin (`free tier users
         // cannot access this model` stated no verdict).
         if words[i] == "free" {
+            // Wave 165 batch A: the free tier/plan
+            // container beside free users (`free tier
+            // cannot access this model`, `free plan
+            // cannot access this model` stated no
+            // verdict).
+            if matches!(words.get(i + 1), Some(&"tier") | Some(&"plan"))
+                && matches!(words.get(i + 2), Some(&"cannot") | Some(&"can't"))
+                && words.get(i + 3) == Some(&"access")
+            {
+                return true;
+            }
             let mut j = i + 1;
             if words.get(j) == Some(&"tier") {
                 j += 1;
@@ -41076,6 +41785,24 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "rechargefailed",
         "autorechargefailed",
         "topupfailed",
+        // Wave 165 batch A: payment-could-not-be-
+        // processed and unable/could-not-charge
+        // engage the sibling skip as payment-failed
+        // does; without this the 402 booked and every
+        // sibling re-burned the stated-dead account.
+        "payment could not be processed",
+        "payment cannot be processed",
+        "payment could not be completed",
+        "payment cannot be completed",
+        "unable to process your payment",
+        "unable to charge your card",
+        "unable to charge your payment method",
+        "could not charge your card",
+        "could not charge your payment method",
+        "payment_not_processed",
+        "payment-not-processed",
+        "payment.not.processed",
+        "paymentnotprocessed",
         "payment-failed",
         "payment.failed",
         "paymentfailed",
@@ -67128,6 +67855,408 @@ mod in_stream_error_status_tests {
                 Some(std::time::Duration::from_secs(45)),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn developers_professional_plan_and_friends_wave165() {
+        // Wave 165 batch A: the next hostile layer past
+        // wave 164, each shape proven failing pre-fix by
+        // differential probe. A suspension stated for
+        // other developers/owners/providers, a separate
+        // or unrelated account, or a third party booked
+        // the clear-account 402 on this healthy
+        // candidate, engaging the sibling skip. A
+        // dropped/restored/undone/repealed suspension
+        // and the typed-in-prose off/n/f/0 tail beside
+        // their lifted/no/false twins booked the same
+        // verdict on a healthy account. The premium/
+        // pro/professional audience, professional/
+        // advanced/plus/growth/scale plan, upgrade-to-
+        // premium, and free-tier/plan-cannot-access
+        // forms stated nothing beside their paying-
+        // customers / business-plan / free-users twins.
+        // Payment-could-not-be-processed and unable-to-
+        // charge stated nothing beside payment-failed.
+        // The whitelist possessive, permission-not-
+        // granted, no-entitlement, and allowlisted-
+        // users-only forms stated nothing beside not-
+        // in-allowlist. The model-you-chose and
+        // requested-was-not-found dead forms booked a
+        // generic 502 in-stream beside requested-model.
+        // Servers-are-down and the offline forms stopped
+        // terminal beside server-is-down. Against-our-
+        // content-policies and content-is-prohibited
+        // stated no content verdict beside violates-our-
+        // usage-policy, and too-many-tokens in the/your
+        // prompt/message/conversation no context verdict
+        // beside in-request. The not-allowlisted /
+        // context-overflow / service-down / content-
+        // prohibited / charge-failed / premium-required
+        // typed booleans were dropped by both readers
+        // beside their code twins. CamelCase Seconds/Ms
+        // and minutes stated-wait fields stated no
+        // window beside their body-field twins, and the
+        // ellipsis label separator leaked the credential
+        // beside its dot twin. Settled intact:
+        // insufficient credit(s) ambiguous, bare upgrade
+        // required / policy violation / token limit
+        // exceeded / model deprecated unjudged, generic
+        // prose unjudged.
+        for message in [
+            "other developers' accounts are suspended",
+            "another developer's account is suspended",
+            "credits exhausted for other developers",
+            "credits exhausted for another developer",
+            "other owners' accounts are suspended",
+            "another owner's account is suspended",
+            "other admins' accounts are suspended",
+            "other providers' accounts are suspended",
+            "another provider's account is suspended",
+            "other partners' accounts are suspended",
+            "other individuals' accounts are suspended",
+            "other consumers' accounts are suspended",
+            "a separate account is suspended",
+            "separate accounts are suspended",
+            "an unrelated account is suspended",
+            "unrelated accounts are suspended",
+            "a third party account is suspended",
+            "third-party accounts are suspended",
+            "credits exhausted for a separate account",
+            "credits exhausted for an unrelated account",
+            "credits exhausted for a third party",
+            "a separate developer's account is suspended",
+            "account suspension has been dropped",
+            "account suspension dropped",
+            "account ban has been dropped",
+            "suspension of your account was dropped",
+            "account suspension restored",
+            "suspended account has been restored",
+            "account suspension has been undone",
+            "account suspension has been repealed",
+            "account suspension has been invalidated",
+            "account suspension has been overruled",
+            "account suspension has been stayed",
+            "account suspension no longer applies",
+            "quota exceeded: off",
+            "account_suspended: off",
+            "account_suspended: 0",
+            "rate_limited: n",
+            "rate_limited: off",
+            "quota exceeded: f",
+            "quota exceeded: 0",
+            "quota_exceeded=0",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                400,
+                "healthy {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                502,
+                "healthy in-stream {message}"
+            );
+            assert!(
+                !super::is_clear_account_wording(message),
+                "healthy clear {message}"
+            );
+        }
+        for (message, want) in [
+            ("your account is suspended", 402),
+            ("only for premium members", 402),
+            ("premium accounts only", 402),
+            ("pro accounts only", 402),
+            ("only for subscribed users", 402),
+            ("only for subscribed members", 402),
+            ("requires a professional plan", 402),
+            ("only available on the professional plan", 402),
+            ("professional plans only", 402),
+            ("requires an advanced plan", 402),
+            ("requires a plus plan", 402),
+            ("requires a growth plan", 402),
+            ("requires a scale plan", 402),
+            ("requires an ultimate plan", 402),
+            ("upgrade to premium to access this model", 402),
+            ("upgrade to business to access this model", 402),
+            ("upgrade to enterprise to access this model", 402),
+            ("free tier cannot access this model", 402),
+            ("free plan cannot access this model", 402),
+            ("payment could not be processed", 402),
+            ("payment cannot be processed", 402),
+            ("payment could not be completed", 402),
+            ("unable to process your payment", 402),
+            ("unable to charge your card", 402),
+            ("could not charge your card", 402),
+            ("we could not charge your payment method", 402),
+            ("model not on the whitelist", 403),
+            ("model not in your whitelist", 403),
+            ("model not in the whitelist", 403),
+            ("model not on your whitelist", 403),
+            ("permission not granted", 403),
+            ("permission has not been granted", 403),
+            ("no entitlement for this model", 403),
+            ("allowlisted users only", 403),
+            ("whitelisted users only", 403),
+            ("invited users only", 403),
+            ("approved users only", 403),
+            ("servers are down", 502),
+            ("servers down", 502),
+            ("all servers are down", 502),
+            ("temporarily offline", 502),
+            ("service offline", 502),
+            ("service is offline", 502),
+            ("endpoint offline", 502),
+            ("api offline", 502),
+            ("platform offline", 502),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                want,
+                "{message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+        }
+        for message in [
+            "only for premium members",
+            "requires a professional plan",
+            "payment could not be processed",
+            "unable to charge your card",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        // Dead-model chosen/not-found forms: candidate
+        // verdict on every envelope.
+        for message in [
+            "the model you chose does not exist",
+            "the model you picked does not exist",
+            "the model you named does not exist",
+            "the model you entered does not exist",
+            "the deployment you chose does not exist",
+            "the model you requested was not found",
+            "the model you requested is not found",
+            "the model you requested cannot be found",
+            "the model you requested could not be found",
+            "the model you selected was not found",
+            "requested deployment was not found",
+            "model deprecated and removed",
+            "model deprecated and shut down",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(429, message),
+                400,
+                "dead {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "dead in-stream {message}"
+            );
+        }
+        // Content forms: failover without cooldown on a
+        // pacing envelope.
+        for message in [
+            "against our content policies",
+            "content is prohibited",
+            "this content is prohibited",
+            "content prohibited",
+            "prompt is prohibited",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(429, message),
+                403,
+                "content {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                403,
+                "content in-stream {message}"
+            );
+        }
+        // Context forms: candidate verdict on a pacing
+        // envelope.
+        for message in [
+            "too many tokens in the prompt",
+            "too many tokens in your prompt",
+            "too many tokens in message",
+            "too many tokens in the message",
+            "too many tokens in your message",
+            "too many tokens in conversation",
+            "too many tokens in the conversation",
+            "too many tokens in your conversation",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(429, message),
+                400,
+                "context {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "context in-stream {message}"
+            );
+        }
+        for (body, want) in [
+            (
+                json!({"error": {"message": "request failed", "not_allowlisted": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "not_allowlisted": "on"}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "model_not_allowlisted": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "not_whitelisted": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "model_not_whitelisted": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "whitelist_denied": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "context_overflow": true}}),
+                400,
+            ),
+            (
+                json!({"error": {"message": "request failed", "context_overflow": "yes"}}),
+                400,
+            ),
+            (
+                json!({"error": {"message": "request failed", "too_many_tokens": true}}),
+                400,
+            ),
+            (
+                json!({"error": {"message": "request failed", "service_down": true}}),
+                529,
+            ),
+            (
+                json!({"error": {"message": "request failed", "servers_down": true}}),
+                502,
+            ),
+            (
+                json!({"error": {"message": "request failed", "service_offline": true}}),
+                502,
+            ),
+            (
+                json!({"error": {"message": "request failed", "charge_failed": true}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "payment_not_processed": true}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "premium_required": true}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "professional_plan_required": true}}),
+                402,
+            ),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, want, "{body}");
+        }
+        // The content typed boolean books the content
+        // verdict in-stream; on a 400 envelope the
+        // candidate verdict stands terminal, as its
+        // content_blocked twin does.
+        let body = json!({"error": {"message": "request failed", "content_prohibited": true}});
+        let detail = super::error_detail(&body, 400);
+        assert_eq!(
+            super::pre_stream_effective_status(429, &detail),
+            403,
+            "{body} -> {detail}"
+        );
+        assert_eq!(in_stream_error_status(&body["error"]).0, 403, "{body}");
+        for body in [
+            json!({"error": {"message": "request failed", "not_allowlisted": false}}),
+            json!({"error": {"message": "request failed", "context_overflow": "off"}}),
+            json!({"error": {"message": "request failed", "service_down": 0}}),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                400,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, 502, "{body}");
+        }
+        for message in [
+            "insufficient credits",
+            "upgrade required",
+            "policy violation",
+            "token limit exceeded",
+            "model deprecated",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                !super::is_clear_account_wording(message),
+                "not clear {message}"
+            );
+        }
+        for (text, secs) in [
+            ("waitSeconds: 45", 45),
+            ("cooldownSeconds: 45", 45),
+            ("backoffSeconds: 45", 45),
+            ("sleepSeconds: 45", 45),
+            ("waitForSeconds: 45", 45),
+            ("retryInSeconds: 45", 45),
+            ("delaySeconds: 45", 45),
+            ("pauseSeconds: 45", 45),
+            ("throttleSeconds: 45", 45),
+            ("resetInSeconds: 45", 45),
+            ("waitMs: 45000", 45),
+            ("cooldownMs: 45000", 45),
+            ("sleep_ms: 45000", 45),
+            ("wait_minutes: 2", 120),
+            ("cooldown_minutes: 2", 120),
+            ("waitMinutes: 2", 120),
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(text),
+                Some(std::time::Duration::from_secs(secs)),
+                "{text}"
+            );
+        }
+        let secret = "AbCd1234EfGh5678IjKl9012MnOp";
+        for text in [
+            format!("api_key... {secret}"),
+            format!("api_key .. {secret}"),
+            format!("api_key … {secret}"),
+            format!("api_key…{secret}"),
+            format!("token... {secret}"),
+        ] {
+            assert!(
+                !super::scrub_upstream_error_message(&text).contains(secret),
+                "scrub {text}"
+            );
+        }
+        for text in ["api_key... invalid", "token... incorrect"] {
+            assert_eq!(super::scrub_upstream_error_message(text), text, "{text}");
         }
     }
 }

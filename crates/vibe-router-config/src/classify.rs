@@ -6199,4 +6199,58 @@ mod tests {
             "own account keeps its verdict: {outcome:?}"
         );
     }
+
+    #[test]
+    fn professional_plan_payment_not_processed_and_friends_wave165() {
+        // Wave 165 batch A: the premium/professional
+        // audience and plan and payment-could-not-be-
+        // processed statements matched no default text
+        // needle, so a 400 envelope stopped terminal
+        // and a 401/403/429/5xx envelope booked generic
+        // auth/pacing at model scope, where their
+        // paying-customers / payment-failed twins book
+        // the provider-scope account verdict and engage
+        // the sibling skip. A verdict stated for other
+        // developers or a separate account, and a
+        // dropped suspension, state nothing on this
+        // candidate; your own account keeps its verdict.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "only for premium members",
+                "requires a professional plan",
+                "payment could not be processed",
+                "unable to charge your card",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "other developers' accounts are suspended",
+            "a separate account is suspended",
+            "account suspension has been dropped",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "your account is suspended", 0);
+        assert_eq!(
+            fb(&outcome).scope,
+            CooldownScope::Provider,
+            "own account keeps its verdict: {outcome:?}"
+        );
+    }
 }
