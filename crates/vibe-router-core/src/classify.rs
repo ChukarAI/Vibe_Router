@@ -684,6 +684,82 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "reset-after: ",
         "reset-after=",
         "reset-after ",
+        // Wave 162 batch A: the pause/penalty/lockout
+        // seconds, unlock/next-attempt, and window/
+        // period field spellings beside their duration
+        // twins (`pause_for: 45`, `penalty_seconds:
+        // 45`, `unlock_after: 45`, `retry_window: 45`
+        // stated no window, so the key reopened
+        // inside it).
+        "pause_for: ",
+        "pause_for=",
+        "pause_for ",
+        "pause-for: ",
+        "pause-for=",
+        "pause-for ",
+        "pause_duration: ",
+        "pause_duration=",
+        "pause_duration ",
+        "pause_period: ",
+        "pause_period=",
+        "pause_period ",
+        "penalty_seconds: ",
+        "penalty_seconds=",
+        "penalty_seconds ",
+        "lockout_seconds: ",
+        "lockout_seconds=",
+        "lockout_seconds ",
+        "unlock_after: ",
+        "unlock_after=",
+        "unlock_after ",
+        "unlock-after: ",
+        "unlock-after=",
+        "unlock-after ",
+        "unlock_in: ",
+        "unlock_in=",
+        "unlock_in ",
+        "unlock-in: ",
+        "unlock-in=",
+        "unlock-in ",
+        "next_attempt_in: ",
+        "next_attempt_in=",
+        "next_attempt_in ",
+        "next-attempt-in: ",
+        "next-attempt-in=",
+        "next-attempt-in ",
+        "retry_window: ",
+        "retry_window=",
+        "retry_window ",
+        "wait_window: ",
+        "wait_window=",
+        "wait_window ",
+        "cooldown_window: ",
+        "cooldown_window=",
+        "cooldown_window ",
+        "throttle_window: ",
+        "throttle_window=",
+        "throttle_window ",
+        "penalty_window: ",
+        "penalty_window=",
+        "penalty_window ",
+        "lockout_window: ",
+        "lockout_window=",
+        "lockout_window ",
+        "backoff_window: ",
+        "backoff_window=",
+        "backoff_window ",
+        "delay_window: ",
+        "delay_window=",
+        "delay_window ",
+        "reset_window: ",
+        "reset_window=",
+        "reset_window ",
+        "retry_period: ",
+        "retry_period=",
+        "retry_period ",
+        "delay_period: ",
+        "delay_period=",
+        "delay_period ",
     ];
     const SOFTENERS: &[&str] = &[
         "another ",
@@ -2895,9 +2971,80 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
         "cleared",
         "ended",
         "expired",
+        // Wave 162 batch A: the revoked/dismissed/
+        // vacated/quashed/waived/set-aside verbs
+        // beside their cancelled twin (`suspension
+        // of your account has been revoked` booked
+        // the clear-account 402 on a healthy
+        // account). The suspension-noun guard keeps
+        // a revoked account/access verdict standing.
+        "revoked",
+        "dismissed",
+        "vacated",
+        "quashed",
+        "waived",
+        "set aside",
     ]
     .iter()
     .any(|verb| lower[start..end].contains(verb))
+    {
+        return true;
+    }
+    // Wave 162 batch A: the same revoked-family tail
+    // after a needle that itself states the
+    // suspension noun (`account suspension has been
+    // revoked`, `account ban vacated` booked the
+    // clear-account 402 on a healthy account); a
+    // needle stating no such noun (`account has been
+    // revoked`) keeps its verdict.
+    if [
+        "suspension",
+        "restriction",
+        "ban",
+        "block",
+        "lockout",
+        "freeze",
+    ]
+    .iter()
+    .any(|noun| lower[start..end].contains(noun))
+        && [
+            " has been revoked",
+            " have been revoked",
+            " was revoked",
+            " were revoked",
+            " revoked",
+            " has been dismissed",
+            " have been dismissed",
+            " was dismissed",
+            " dismissed",
+            " has been vacated",
+            " have been vacated",
+            " was vacated",
+            " vacated",
+            " has been quashed",
+            " have been quashed",
+            " was quashed",
+            " quashed",
+            " has been waived",
+            " have been waived",
+            " was waived",
+            " waived",
+            " has been set aside",
+            " have been set aside",
+            " was set aside",
+            " set aside",
+            ": revoked",
+            ": dismissed",
+            ": vacated",
+            ": quashed",
+            ": waived",
+        ]
+        .iter()
+        .any(|suffix| {
+            lower[end..]
+                .strip_prefix(suffix)
+                .is_some_and(|after| negated_tail_ok(suffix, after))
+        })
     {
         return true;
     }
@@ -7239,6 +7386,20 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
         "monthly_cap",
         "weekly_cap",
         "hourly_cap",
+        // Wave 162 batch A: the model/deployment/
+        // alias/server/content/safety/concurrency
+        // typed containers beside their account/quota
+        // twins (`model_retired: true`, `server_busy:
+        // true`, `content_filtered: true`,
+        // `safety_blocked: true` were dropped by both
+        // readers beside their code twins).
+        "model",
+        "deployment",
+        "alias",
+        "server",
+        "content",
+        "safety",
+        "concurrency",
     ];
     // Wave 156 batch A: a typed field spelling in
     // camelCase or hyphenated form states the same
@@ -7416,6 +7577,22 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
             "insufficient_funds",
             "payment_failed",
             "maxed_out",
+            // Wave 162 batch A: the dead-model/busy/
+            // filtered/ended states beside their code
+            // twins (`model_deprecated: true`,
+            // `model_archived: true`, `server_busy:
+            // true`, `content_filtered: true`,
+            // `trial_ended: true`, `free_tier_ended:
+            // true` were dropped by both readers).
+            "deprecated",
+            "retired",
+            "unavailable",
+            "decommissioned",
+            "withdrawn",
+            "archived",
+            "busy",
+            "filtered",
+            "ended",
         ];
         if !VERDICT_STATES.contains(&token.as_str()) {
             return None;
@@ -7526,6 +7703,13 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
                 "rate_limited" | "is_rate_limited" => Some("rate_limited"),
                 "throttled" | "is_throttled" => Some("throttled"),
                 "overloaded" | "is_overloaded" | "overload" => Some("overloaded"),
+                // Wave 162 batch A: the single-word
+                // unauthorized/forbidden boolean beside
+                // its code twin (`unauthorized: true`,
+                // `forbidden: true` were dropped by both
+                // readers).
+                "unauthorized" | "is_unauthorized" => Some("unauthorized"),
+                "forbidden" | "is_forbidden" => Some("forbidden"),
                 _ => None,
             } {
                 tokens.push(token.to_string());
@@ -7614,6 +7798,13 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
                                 // true` was dropped).
                                 | "cost"
                                 | "budget"
+                                // Wave 162 batch A: the
+                                // concurrency limit scope
+                                // beside its request twin
+                                // (`concurrency_limit_
+                                // reached: true` was
+                                // dropped).
+                                | "concurrency"
                         ) && matches!(*state, "reached" | "exceeded" | "hit") =>
                     {
                         true
@@ -7655,7 +7846,13 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
                     ["free", "tier", state]
                         if matches!(
                             *state,
-                            "exhausted" | "depleted" | "used" | "empty" | "gone"
+                            // Wave 162 batch A: the ended
+                            // free tier beside its
+                            // exhausted twin
+                            // (`free_tier_ended: true`
+                            // was dropped by both
+                            // readers).
+                            "exhausted" | "depleted" | "used" | "empty" | "gone" | "ended"
                         ) =>
                     {
                         true
@@ -10904,7 +11101,37 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                 // (`api_key#<value>`, `api_key~<value>`
                 // leaked whole), under the same long
                 // floor so prose stays intact.
-                matches!(b, b'|' | b';' | b',' | b'#' | b'~')
+                // Wave 162 batch A: the remaining
+                // punctuation separators beside them
+                // (`api_key@<value>`, `api_key/<value>`,
+                // `api_key{<value>}` leaked whole), under
+                // the same long floor and shape check.
+                matches!(
+                    b,
+                    b'|' | b';'
+                        | b','
+                        | b'#'
+                        | b'~'
+                        | b'@'
+                        | b'%'
+                        | b'^'
+                        | b'*'
+                        | b'+'
+                        | b'!'
+                        | b'?'
+                        | b'&'
+                        | b'$'
+                        | b'/'
+                        | b'\\'
+                        | b'{'
+                        | b'}'
+                        | b'('
+                        | b')'
+                        | b'['
+                        | b']'
+                        | b'<'
+                        | b'>'
+                )
             }) {
                 is_form_long_floor = true;
                 space_form = true;
@@ -10920,12 +11147,41 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                 // form does.
                 is_form_long_floor = !name.contains(' ');
                 value_start += 3;
+            } else if lower[value_start..].starts_with("was: ")
+                || lower[value_start..].starts_with("was ")
+            {
+                // Wave 162 batch A: the was copula beside
+                // its is twin (`api_key was <value>`
+                // leaked whole); the long floor keeps
+                // prose (`api_key was invalid`) intact.
+                is_form_long_floor = true;
+                space_form = true;
+                value_start += if lower[value_start..].starts_with("was: ") {
+                    5
+                } else {
+                    4
+                };
+            } else if lower[value_start..].starts_with("-- ")
+                || lower[value_start..].starts_with("- ")
+            {
+                // Wave 162 batch A: the dash separator
+                // beside its colon twin (`api_key -
+                // <value>` leaked whole), under the long
+                // floor so prose stays intact.
+                is_form_long_floor = true;
+                space_form = true;
+                value_start += if lower[value_start..].starts_with("-- ") {
+                    3
+                } else {
+                    2
+                };
             } else if value_start > start + name.len()
                 && bytes
                     .get(value_start - 1)
                     .is_some_and(|b| matches!(b, b' ' | b'\t'))
                 && bytes.get(value_start).is_some_and(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'"' | b'\'' | b'[' | b'(' | b'<')
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'"' | b'\'' | b'[' | b'(' | b'<' | b'{')
                 })
             {
                 space_form = true;
@@ -10947,7 +11203,7 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             // brackets themselves stay.
             if bytes
                 .get(value_start)
-                .is_some_and(|b| matches!(b, b'[' | b'(' | b'<'))
+                .is_some_and(|b| matches!(b, b'[' | b'(' | b'<' | b'{'))
             {
                 is_form_long_floor = true;
                 space_form = true;
@@ -21566,6 +21822,15 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "free-tier-exhausted",
     "free.tier.exhausted",
     "freetierexhausted",
+    // Wave 162 batch A: the ended free tier beside
+    // its exhausted twin (`free tier ended`,
+    // `free_tier_ended` stated no verdict).
+    "free tier ended",
+    "free tier has ended",
+    "free_tier_ended",
+    "free-tier-ended",
+    "free.tier.ended",
+    "freetierended",
     "free tier limit reached",
     "free_tier_limit_reached",
     "free-tier-limit-reached",
@@ -25823,6 +26088,18 @@ fn container_state_wording_mode(
                     "cleared",
                     "ended",
                     "called off",
+                    // Wave 162 batch A: the revoked/
+                    // dismissed/vacated/quashed/waived/
+                    // set-aside verbs beside their
+                    // cancelled twin, stated only after
+                    // the suspension noun above, so a
+                    // revoked account keeps its verdict.
+                    "revoked",
+                    "dismissed",
+                    "vacated",
+                    "quashed",
+                    "waived",
+                    "set aside",
                 ];
                 let lifted_phrase = |rest: &str| -> bool {
                     let rest = rest.trim_start_matches([' ', '\t']);
@@ -26052,6 +26329,33 @@ fn reversed_state_wording(
                         ": cancelled",
                         " is no longer in effect",
                         " no longer in effect",
+                        // Wave 162 batch A: the revoked/
+                        // dismissed/vacated/quashed/
+                        // waived/set-aside noun statement
+                        // beside its cancelled twin
+                        // (`suspension of your account
+                        // has been revoked`).
+                        " has been revoked",
+                        " was revoked",
+                        " revoked",
+                        " has been dismissed",
+                        " was dismissed",
+                        " dismissed",
+                        " has been vacated",
+                        " was vacated",
+                        " vacated",
+                        " has been quashed",
+                        " was quashed",
+                        " quashed",
+                        " has been waived",
+                        " was waived",
+                        " waived",
+                        " has been set aside",
+                        " was set aside",
+                        " set aside",
+                        ": revoked",
+                        ": dismissed",
+                        ": vacated",
                     ]
                     .iter()
                     .any(|suffix| {
@@ -26640,6 +26944,23 @@ fn exhausted_classes(text: &str) -> (bool, bool, bool) {
         "weekly_cap_reached",
         "hourly cap reached",
         "hourly_cap_reached",
+        // Wave 162 batch A: the quota stated for its
+        // governing account/key/workspace/model and
+        // exhausted beside its account-quota twin
+        // (`quota for your account is exhausted`
+        // stated no verdict, so siblings re-burned
+        // the dead allowance). Quota-class alone, so
+        // no sibling skip, as its twin books.
+        "quota for your account is exhausted",
+        "quota for your account has been exhausted",
+        "quota for the account is exhausted",
+        "quota for this account is exhausted",
+        "quota for this key is exhausted",
+        "quota for your key is exhausted",
+        "quota for the workspace is exhausted",
+        "quota for your workspace is exhausted",
+        "quota for this model is exhausted",
+        "quota for the model is exhausted",
     ];
     const ALLOWANCE_NEEDLES_152: &[&str] = &[
         "zero allowance remaining",
@@ -26702,8 +27023,26 @@ fn exhausted_classes(text: &str) -> (bool, bool, bool) {
         "free_tier_depleted",
         "free_tier_used_up",
         "free_tier_empty",
+        // Wave 162 batch A: the ended free tier
+        // beside its exhausted twin.
+        "free tier ended",
+        "free tier has ended",
+        "free_tier_ended",
+        // Wave 162 batch A: the allowance stated for
+        // its governing account beside its
+        // allowance-exhausted twin; allowance
+        // evidence engages the sibling skip.
+        "allowance for your account is exhausted",
+        "allowance for the account is exhausted",
+        "allowance for this account is exhausted",
     ];
     const CREDIT_NEEDLES_152: &[&str] = &[
+        // Wave 162 batch A: the credits stated for
+        // their governing account beside their
+        // credits-exhausted twin.
+        "credits for your account are exhausted",
+        "credits for the account are exhausted",
+        "credits for this account are exhausted",
         "used up all credits",
         "exhausted all credits",
         "consumed all credits",
@@ -28258,6 +28597,12 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "model-quota-exhausted",
         "model.quota.exhausted",
         "modelquotaexhausted",
+        // Wave 162 batch A: the quota stated for this
+        // model and exhausted beside its model-quota
+        // twin; the stated per-model scope keeps the
+        // pacing verdict and no sibling skip.
+        "quota for this model is exhausted",
+        "quota for the model is exhausted",
         "model cap exceeded",
         "model_cap_exceeded",
         "model-cap-exceeded",
@@ -37246,6 +37591,19 @@ fn plan_scope_sentence(lower: &str) -> bool {
         if is_plan(words[i]) && i + 1 < words.len() && matches!(words[i + 1], "lacks" | "lack") {
             return true;
         }
+        // Wave 162 batch A: `<plan> [is] too low`
+        // beside its tier-too-low-for twin (`your
+        // tier is too low` stated no verdict).
+        if is_plan(words[i]) {
+            let j = if i + 1 < words.len() && words[i + 1] == "is" {
+                i + 2
+            } else {
+                i + 1
+            };
+            if j + 1 < words.len() && words[j] == "too" && words[j + 1] == "low" {
+                return true;
+            }
+        }
         if is_plan(words[i]) {
             if let Some(j) = neg_verb(i + 1) {
                 if j < words.len()
@@ -37339,6 +37697,12 @@ fn access_denied_sentence(lower: &str) -> bool {
             " has been revoked",
             " is not enabled",
             " was not enabled",
+            // Wave 162 batch A: the access-forbidden
+            // twin (`access to this model is
+            // forbidden` stated no verdict beside its
+            // access-forbidden twin).
+            " is forbidden",
+            " was forbidden",
         ]
         .iter()
         .any(|verdict| window.contains(verdict))
@@ -37346,6 +37710,8 @@ fn access_denied_sentence(lower: &str) -> bool {
             && !window.contains("never denied")
             && !window.contains("not revoked")
             && !window.contains("never revoked")
+            && !window.contains("not forbidden")
+            && !window.contains("never forbidden")
         {
             return true;
         }
@@ -37414,7 +37780,11 @@ fn dead_model_sentence(lower: &str) -> bool {
     for i in 0..words.len() {
         if !matches!(
             words[i],
-            "model" | "deployment" | "endpoint" | "engine" | "version"
+            // Wave 162 batch A: the alias container
+            // beside its model/deployment twins
+            // (`alias has been retired` booked a
+            // generic 502 in-stream).
+            "model" | "deployment" | "endpoint" | "engine" | "version" | "alias"
         ) {
             continue;
         }
@@ -37461,7 +37831,14 @@ fn dead_model_sentence(lower: &str) -> bool {
             // terminated`, `model has sunset` booked a
             // generic 502 in-stream).
             "deactivated" | "discontinued" | "retired" | "withdrawn" | "pulled" | "terminated"
-            | "sunset" => true,
+            | "sunset"
+            // Wave 162 batch A: the decommissioned/
+            // archived tails on every container beside
+            // their model twins (`deployment
+            // decommissioned`, `model has been
+            // archived` booked a generic 502
+            // in-stream).
+            | "decommissioned" | "archived" => true,
             // Wave 161 batch A: permanently-unavailable
             // beside its permanently-offline twin
             // (`model unavailable permanently` booked
@@ -39607,6 +39984,30 @@ fn paid_plan_sentence(lower: &str) -> bool {
             {
                 return true;
             }
+            // Wave 162 batch A: the subscribers/members
+            // audience beside its subscribers-only twin
+            // (`available only to subscribers`, `only
+            // available to paid members` stated no
+            // verdict, so siblings re-burned the
+            // account that cannot serve).
+            if j < words.len() && matches!(words[j], "to" | "for") {
+                let mut k = j + 1;
+                if k < words.len() && words[k] == "paid" {
+                    k += 1;
+                }
+                if k < words.len() && matches!(words[k], "subscribers" | "members") {
+                    return true;
+                }
+            }
+        }
+        // Wave 162 batch A: `only for subscribers`
+        // beside its for-subscribers-only twin.
+        if words[i] == "only"
+            && i + 2 < words.len()
+            && words[i + 1] == "for"
+            && matches!(words[i + 2], "subscribers" | "members")
+        {
+            return true;
         }
         // `requires/requiring a higher/paid <plan>`
         // (the plan/tier needle twins already state
@@ -39912,6 +40313,13 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "free-tier-exhausted",
         "free.tier.exhausted",
         "freetierexhausted",
+        // Wave 162 batch A: see the quota twin above.
+        "free tier ended",
+        "free tier has ended",
+        "free_tier_ended",
+        "free-tier-ended",
+        "free.tier.ended",
+        "freetierended",
         // Wave 117 batch A: the billing hard limit,
         // missing/inactive subscription or billing,
         // and temporarily-blocked resource states
@@ -64870,6 +65278,315 @@ mod in_stream_error_status_tests {
         }
         for text in [
             "password#incorrect",
+            "api_key [invalid]",
+            "password, incorrect",
+        ] {
+            assert_eq!(super::scrub_upstream_error_message(text), text, "{text}");
+        }
+    }
+    #[test]
+    fn revoked_suspension_subscribers_and_friends_wave162() {
+        // Wave 162 batch A: the next hostile layer past
+        // wave 161, each shape proven failing pre-fix by
+        // differential probe. A revoked/dismissed/
+        // vacated/quashed/waived/set-aside suspension
+        // booked the clear-account 402 on a healthy
+        // account beside its cancelled twin, while a
+        // revoked account keeps its verdict. The
+        // available-only-to-subscribers/members forms
+        // stated nothing beside their subscribers-only
+        // twin, and a tier/plan stated too low stated
+        // nothing beside its tier-too-low-for twin.
+        // Access to a model stated forbidden stated
+        // nothing beside its access-forbidden twin.
+        // The decommissioned/archived deployment/
+        // endpoint/alias and the has-been-archived
+        // model booked a generic 502 in-stream beside
+        // their model twins. Quota/allowance/credits
+        // stated for an account/key/workspace/model
+        // and exhausted stated nothing beside their
+        // account-quota twin, and the ended free tier
+        // stated nothing beside its exhausted twin.
+        // Typed unauthorized/forbidden, model-dead,
+        // server-busy, content-filtered, concurrency-
+        // limit, trial-ended, and free-tier-ended
+        // booleans were dropped by both readers beside
+        // their code twins. The pause/penalty/lockout/
+        // unlock/next-attempt/window stated waits
+        // stated no window. Punctuation scrub
+        // separators, the brace-bracketed value, the
+        // was copula, and the dash separator leaked
+        // the credential whole. Settled intact:
+        // insufficient credit(s) ambiguous, generic
+        // prose unjudged, bare unavailable transient.
+        for (message, want) in [
+            ("available only to subscribers", 402),
+            ("only available to subscribers", 402),
+            ("available only for subscribers", 402),
+            ("only for subscribers", 402),
+            ("available only to paid subscribers", 402),
+            ("only available to members", 402),
+            ("available only to paid members", 402),
+            ("your tier is too low", 403),
+            ("tier is too low", 403),
+            ("your plan is too low", 403),
+            ("plan too low", 403),
+            ("your subscription is too low", 403),
+            ("access to this model is forbidden", 403),
+            ("access to the model is forbidden", 403),
+            ("access to this deployment is forbidden", 403),
+            ("deployment decommissioned", 400),
+            ("endpoint decommissioned", 400),
+            ("alias decommissioned", 400),
+            ("alias has been retired", 400),
+            ("endpoint archived", 400),
+            ("deployment archived", 400),
+            ("model has been archived", 400),
+            ("quota for your account is exhausted", 429),
+            ("quota for this key is exhausted", 429),
+            ("quota for the workspace is exhausted", 429),
+            ("quota for this model is exhausted", 429),
+            ("quota for your account has been exhausted", 429),
+            ("allowance for your account is exhausted", 429),
+            ("credits for your account are exhausted", 402),
+            ("free tier ended", 429),
+            ("free tier has ended", 429),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                want,
+                "{message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+        }
+        for message in [
+            "available only to subscribers",
+            "only for subscribers",
+            "allowance for your account is exhausted",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        for message in [
+            "quota for your account is exhausted",
+            "quota for this key is exhausted",
+            "insufficient credits",
+            "insufficient credit",
+        ] {
+            assert!(
+                !super::is_clear_account_wording(message),
+                "not clear {message}"
+            );
+        }
+        for message in [
+            "upstream error",
+            "service unavailable",
+            "account suspension has been revoked",
+            "account suspension revoked",
+            "account suspension has been dismissed",
+            "account suspension dismissed",
+            "account ban has been vacated",
+            "account ban vacated",
+            "account suspension has been quashed",
+            "account ban has been quashed",
+            "account suspension has been waived",
+            "account suspension set aside",
+            "suspension of your account has been revoked",
+            "ban of your account has been vacated",
+            "account freeze revoked",
+            "access to this model is not forbidden",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                400,
+                "neg {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                502,
+                "neg in-stream {message}"
+            );
+            assert!(
+                !super::is_clear_account_wording(message),
+                "neg clear {message}"
+            );
+        }
+        for (message, want) in [
+            ("account has been revoked", 402),
+            ("account revoked", 402),
+            ("account suspension has been extended", 402),
+            ("account suspension remains in effect", 402),
+            ("access to this model has been revoked", 403),
+            ("model unavailable", 529),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                want,
+                "keep {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "keep in-stream {message}"
+            );
+        }
+        for (body, want) in [
+            (
+                json!({"error": {"message": "request failed", "unauthorized": true}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "forbidden": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "model_deprecated": true}}),
+                400,
+            ),
+            (
+                json!({"error": {"message": "request failed", "model_retired": true}}),
+                400,
+            ),
+            (
+                json!({"error": {"message": "request failed", "model_unavailable": true}}),
+                529,
+            ),
+            (
+                json!({"error": {"message": "request failed", "model_decommissioned": true}}),
+                400,
+            ),
+            (
+                json!({"error": {"message": "request failed", "model_withdrawn": true}}),
+                400,
+            ),
+            (
+                json!({"error": {"message": "request failed", "model_archived": true}}),
+                400,
+            ),
+            (
+                json!({"error": {"message": "request failed", "server_busy": true}}),
+                529,
+            ),
+            (
+                json!({"error": {"message": "request failed", "concurrency_limit_reached": true}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "trial_ended": true}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "free_tier_ended": true}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "code": "free_tier_ended"}}),
+                429,
+            ),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, want, "{body}");
+        }
+        // Content-filtered booleans book the content
+        // verdict in-stream beside their code twins;
+        // the 400 envelope stands pre-stream exactly
+        // as the code twin's does.
+        for body in [
+            json!({"error": {"message": "request failed", "content_filtered": true}}),
+            json!({"error": {"message": "request failed", "safety_blocked": true}}),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                400,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, 403, "{body}");
+        }
+        for body in [
+            json!({"error": {"message": "request failed", "unauthorized": false}}),
+            json!({"error": {"message": "request failed", "model_retired": false}}),
+            json!({"error": {"message": "request failed", "server_busy": false}}),
+            json!({"error": {"message": "request failed", "content_filtered": false}}),
+            json!({"error": {"message": "request failed", "free_tier_ended": false}}),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                400,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, 502, "{body}");
+        }
+        for text in [
+            "pause_for: 45",
+            "pause-for: 45",
+            "pause_duration: 45",
+            "pause_period: 45",
+            "penalty_seconds: 45",
+            "lockout_seconds: 45",
+            "unlock_after: 45",
+            "unlock-after: 45",
+            "unlock_in: 45",
+            "next_attempt_in: 45",
+            "next-attempt-in: 45",
+            "retry_window: 45",
+            "wait_window: 45",
+            "cooldown_window: 45",
+            "throttle_window: 45",
+            "penalty_window: 45",
+            "lockout_window: 45",
+            "backoff_window: 45",
+            "delay_window: 45",
+            "reset_window: 45",
+            "retry_period: 45",
+            "delay_period: 45",
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(text),
+                Some(std::time::Duration::from_secs(45)),
+                "{text}"
+            );
+        }
+        let secret = "Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789abcd";
+        for text in [
+            format!("api_key@{secret}"),
+            format!("api_key%{secret}"),
+            format!("api_key^{secret}"),
+            format!("api_key*{secret}"),
+            format!("api_key+{secret}"),
+            format!("api_key!{secret}"),
+            format!("api_key?{secret}"),
+            format!("api_key&{secret}"),
+            format!("api_key${secret}"),
+            format!("api_key/{secret}"),
+            format!("api_key\\{secret}"),
+            format!("api_key{{{secret}}}"),
+            format!("api_key {{{secret}}}"),
+            format!("api_key was {secret}"),
+            format!("api_key was: {secret}"),
+            format!("api_key - {secret}"),
+            format!("api_key -- {secret}"),
+        ] {
+            let out = super::scrub_upstream_error_message(&text);
+            assert!(!out.contains(secret), "leaked: {text} -> {out}");
+        }
+        for text in [
+            "password@incorrect",
+            "api_key/invalid",
+            "api_key was invalid",
+            "api_key - invalid",
             "api_key [invalid]",
             "password, incorrect",
         ] {

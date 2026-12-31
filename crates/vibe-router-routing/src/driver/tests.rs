@@ -2350,6 +2350,163 @@ async fn quota_dead_free_quota_wait_duration_chain_wave161() {
 }
 
 #[tokio::test]
+async fn clear_account_subscribers_sibling_skipped_revoked_suspension_terminal_wave162() {
+    // Wave 162 batch A: the available-only-to-
+    // subscribers statement on a 400 envelope stated
+    // no verdict, so the sibling re-burned the
+    // stated-dead account; it engages the sibling
+    // skip as its subscribers-only twin does. A
+    // revoked suspension states a healthy account
+    // and no verdict: the 400 stands terminal with
+    // no sibling skip or cooldown booked against
+    // the healthy account.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(400, err_body("available only to subscribers"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) = explained(&r, chain_body()).await;
+    let routed = routed.expect("distinct provider serves");
+    assert_eq!(routed.candidate.model, "b/z");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "sibling not contacted"
+    );
+    assert!(
+        outcomes(&explain).contains(&"blocked_cooldown"),
+        "sibling explained blocked_cooldown: {:?}",
+        outcomes(&explain)
+    );
+    // Revoked-suspension control: no verdict, so
+    // the 400 stands terminal, the sibling is not
+    // contacted, and no cooldown is explained.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("account suspension has been revoked"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) = explained(&r, chain_body()).await;
+    let err = routed.expect_err("no verdict stands terminal");
+    assert_eq!(err.status(), 400, "{}", err.message());
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "sibling not contacted on a healthy-account statement"
+    );
+    assert!(
+        !outcomes(&explain).contains(&"blocked_cooldown"),
+        "no cooldown booked: {:?}",
+        outcomes(&explain)
+    );
+}
+
+#[tokio::test]
+async fn quota_dead_free_tier_ended_pause_for_chain_wave162() {
+    // Wave 162 batch A: the daily-free head states
+    // its free tier ended with a pause-for wait on
+    // a 400 envelope; both stated no verdict/window
+    // beside their exhausted/colon twins. The chain
+    // books the quota-dead verdict, skips the
+    // sibling sharing the dead allowance, and ends
+    // fast with a bounded Retry-After while the
+    // paid member stays uncontacted over budget:
+    // one send, no paid leak.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(true)));
+    metadata.insert("a/y".to_string(), (None, None, Some(true)));
+    metadata.insert("b/z".to_string(), (None, None, Some(false)));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("free tier ended, pause_for: 32400"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_metadata(metadata)
+            .with_pool_less_providers(vec!["a".to_string()]),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    )
+    .with_budget_gate(Arc::new(FixedBudget(true)));
+    let start = std::time::Instant::now();
+    let err = r.route(chain_body()).await.expect_err("terminal error");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "fast terminal, no stated-wait sleep: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "only the quota-dead head contacted; sibling and paid never"
+    );
+    assert_eq!(err.status(), 429, "{}", err.message());
+    let retry_after = err.retry_after_secs().expect("bounded retry-after");
+    assert_eq!(
+        retry_after, 32_400,
+        "stated pause_for window honoured exactly"
+    );
+}
+
+#[tokio::test]
 async fn clear_account_registering_sibling_skipped_registered_by_serves_wave160() {
     // Wave 160 batch A: the account-registering
     // statement (`account registering this key is

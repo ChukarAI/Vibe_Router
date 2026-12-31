@@ -6044,4 +6044,54 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn revoked_suspension_subscribers_and_friends_wave162() {
+        // Wave 162 batch A: the available-only-to-
+        // subscribers statement matched no default
+        // text needle, so a 400 envelope stopped
+        // terminal and a 401/403/429/5xx envelope
+        // booked generic auth/pacing at model scope,
+        // where its subscribers-only twin books the
+        // provider-scope account verdict and engages
+        // the sibling skip. A revoked suspension
+        // states a healthy account and nothing; a
+        // revoked account keeps its verdict.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "available only to subscribers",
+                "only for subscribers",
+                "allowance for your account is exhausted",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "account suspension has been revoked",
+            "suspension of your account has been revoked",
+            "account ban vacated",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "account has been revoked", 0);
+        assert_eq!(
+            fb(&outcome).scope,
+            CooldownScope::Provider,
+            "revoked account keeps its verdict: {outcome:?}"
+        );
+    }
 }
