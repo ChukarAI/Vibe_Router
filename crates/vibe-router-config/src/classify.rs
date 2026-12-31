@@ -240,8 +240,12 @@ impl ConfigClassifier {
         // instead of the floored quota verdict the default
         // text rules give. An explicit operator rule still
         // wins (checked earlier).
+        // Wave 160 batch A: the quota-exceeded needle
+        // judges at a token boundary with its negated
+        // tail (`quota exceeded: no` states the
+        // healthy account), not as a substring.
         if (matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500)
-            && (lower.contains("quota exceeded")
+            && (needle_at_token_start(lower, "quota exceeded")
                 // Wave 152 batch A: the consumed/gone/
                 // zero-remaining quota/allowance
                 // predicates beside the quota needles.
@@ -281,7 +285,7 @@ impl ConfigClassifier {
         if matches!(
             status,
             404 | 405 | 406 | 407 | 410 | 413 | 414 | 415 | 417 | 421 | 424 | 425 | 426 | 431 | 451
-        ) && (lower.contains("quota exceeded")
+        ) && (needle_at_token_start(lower, "quota exceeded")
             || is_quota_wording(lower)
             || QUOTA_NEEDLES
                 .iter()
@@ -403,7 +407,7 @@ impl ConfigClassifier {
             return self.account_blocked_verdict(status, lower);
         }
         if matches!(status, 400 | 409 | 422)
-            && (lower.contains("quota exceeded")
+            && (needle_at_token_start(lower, "quota exceeded")
                 || is_quota_wording(lower)
                 || QUOTA_NEEDLES
                     .iter()
@@ -5901,6 +5905,71 @@ mod tests {
         }
         for body in [
             "request failed (code: quota_not_exceeded)",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+    }
+    #[test]
+    fn registered_configured_key_and_friends_wave160() {
+        // Wave 160 batch A: the account-registering
+        // statement and the allowance-at-zero form
+        // matched no default text needle, so a 400
+        // envelope stopped terminal and a 401/403/429/
+        // 5xx envelope booked generic auth/pacing at
+        // model scope, where their bare twins book the
+        // provider-scope account verdict and engage the
+        // sibling skip. A dead key registered by its
+        // account booked that provider verdict instead
+        // of failing over past the one key. A negated
+        // quota verdict states nothing.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "account registering this key is suspended",
+                "account in possession of this key is suspended",
+                "allowance at zero",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "key registered by your account is revoked",
+            "key configured by your account is revoked",
+            "key hosted by your account is revoked",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_) | Outcome::FailoverNoCooldown { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+            if let Outcome::Fallback(_) = outcome {
+                assert_ne!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "quota exceeded: no",
+            "account suspension has been reversed",
             "upstream error",
             "service unavailable",
         ] {
