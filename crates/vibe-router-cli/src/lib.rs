@@ -14979,11 +14979,11 @@ id = "m"
             "reload re-warns ignored log_dir"
         );
         assert!(
-            src.contains("secret_permission_warnings(\n                                                    &fresh,"),
+            src.contains("secret_permission_warnings(\n                                                            &fresh,"),
             "reload re-warns secret permissions"
         );
         assert!(
-            src.contains("sanitize_terminal_multiline(\n                                                            &e.to_string()"),
+            src.contains("sanitize_terminal_multiline(&e.to_string())"),
             "reload rejection sanitized"
         );
         let main_src = include_str!("../../../src/main.rs");
