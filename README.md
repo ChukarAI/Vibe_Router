@@ -428,6 +428,14 @@ with `./target/release/vibe-router serve --port 20129` (and use
 20129 in every URL below).
 
 Open `http://127.0.0.1:20128/` in your browser to access the dashboard.
+With the open quickstart config above it needs no key. If you set
+`server.admin_keys` (or only `server.api_keys`, which the dashboard
+falls back to), the dashboard header shows an **Admin API key** field:
+paste that key there and press **Unlock**; it is kept in the tab's
+`sessionStorage` only, and **Lock** / **Change key** beside it drop or
+replace it. The playground tester on the Combos tab additionally has
+its own inference-key field for when your inference key
+(`server.api_keys`) differs from the admin key.
 To try a request from the dashboard itself, open the **Combos** tab:
 the **Interactive Model / Combo Tester** (the API playground) lives
 at the bottom of that page, next to the combo editor — type a model,

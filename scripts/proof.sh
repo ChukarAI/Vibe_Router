@@ -1929,6 +1929,13 @@ try:
 except Exception:
     sys.exit(1)
 usage = d.get("usage") if isinstance(d, dict) else None
+# Wave 164 batch C: the usage object itself stated
+# null beside the stated cost header and usage row
+# it must meet scored 9/9 (the responses/messages
+# wave-162 twin); absent usage stays tolerated.
+if isinstance(d, dict) and "usage" in d \
+        and d["usage"] is None:
+    sys.exit(1)
 if usage is None:
     sys.exit(0)
 if not isinstance(usage, dict):
@@ -1941,14 +1948,30 @@ if not isinstance(usage, dict):
 # the sides), scored 9/9 because null read as
 # absent at every meet. Cost is injected numeric
 # or removed, never null; absent stays tolerated.
-for _key in ("cost", "cost_micros"):
+# Wave 164 batch C: the sides themselves stated
+# null beside the stated total/cost/row figures
+# (and the details objects/leaves, cache figures,
+# and input/output twin spellings stated null
+# beside their canonical sides) scored 9/9 the
+# same way; the normalizer states figures or
+# removes them, never null.
+for _key in ("prompt_tokens", "completion_tokens",
+             "total_tokens", "cost", "cost_micros",
+             "input_tokens", "output_tokens",
+             "cache_read_input_tokens",
+             "cache_creation_input_tokens",
+             "cache_write_tokens",
+             "prompt_tokens_details",
+             "completion_tokens_details"):
     if _key in usage and usage[_key] is None:
         sys.exit(1)
-if "total_tokens" in usage \
-        and usage["total_tokens"] is None \
-        and type(usage.get("prompt_tokens")) is int \
-        and type(usage.get("completion_tokens")) is int:
-    sys.exit(1)
+for _det_key in ("prompt_tokens_details",
+                 "completion_tokens_details"):
+    _det = usage.get(_det_key)
+    if isinstance(_det, dict) and any(
+            _k in _det and _det[_k] is None
+            for _k in _det):
+        sys.exit(1)
 def count(value):
     return value if type(value) is int and value >= 0 else None
 for canonical, twin in (("prompt_tokens", "input_tokens"),
@@ -4420,14 +4443,31 @@ def dispatch():
             # stated null beside both stated sides
             # (the normalizer recomputes it), scored
             # 9/9 (the chat twin in chat_usage_ok).
-            for _key in ("cost", "cost_micros"):
+            # Wave 164 batch C: the sides, details
+            # objects/leaves, cache figures, and twin
+            # spellings stated null beside the stated
+            # total/cost scored 9/9 the same way
+            # (usage itself stated null stays the
+            # legitimate include_usage spelling).
+            for _key in ("prompt_tokens",
+                         "completion_tokens",
+                         "total_tokens", "cost",
+                         "cost_micros", "input_tokens",
+                         "output_tokens",
+                         "cache_read_input_tokens",
+                         "cache_creation_input_tokens",
+                         "cache_write_tokens",
+                         "prompt_tokens_details",
+                         "completion_tokens_details"):
                 if _key in usage and usage[_key] is None:
                     error = True
-            if "total_tokens" in usage \
-                    and usage["total_tokens"] is None \
-                    and type(usage.get("prompt_tokens")) is int \
-                    and type(usage.get("completion_tokens")) is int:
-                error = True
+            for _det_key in ("prompt_tokens_details",
+                             "completion_tokens_details"):
+                _det = usage.get(_det_key)
+                if isinstance(_det, dict) and any(
+                        _k in _det and _det[_k] is None
+                        for _k in _det):
+                    error = True
             for key in ("prompt_tokens", "completion_tokens",
                         "total_tokens", "cost_micros"):
                 value = usage.get(key)

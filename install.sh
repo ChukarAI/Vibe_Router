@@ -118,6 +118,15 @@ fail() { echo "install: $*" >&2; exit 1; }
 # spellings, the remaining modifier letters,
 # and the supplementary variation selectors
 # past U+E0100 evaded it the same way again.
+# Wave 164 batch C: the last NFKC-to-ASCII
+# spellings - superscript/subscript letters and
+# digits, circled and segmented digits, the
+# remaining modifier-capital and letterlike holes
+# (ordinal indicators, long s, Kelvin sign,
+# double-struck italic, circled italic), and the
+# small/one-dot full stops and small hyphen -
+# evaded it the same way again, in the host, the
+# port, and the version path alike.
 idna_normalize() {
   # Supplementary variation selectors U+E0100-E01EF
   # are the UTF-8 bytes F3 A0 84-87 80-BF; strip
@@ -282,6 +291,22 @@ idna_normalize() {
       -e 's/ⅾ/d/g; s/ⅿ/m/g; s/ℊ/g/g; s/ℎ/h/g; s/ℹ/i/g; s/ᵍ/g/g' \
       -e 's/ʰ/h/g; s/ᵢ/i/g; s/ᵗ/t/g; s/ᵘ/u/g; s/ᵇ/b/g; s/ᶜ/c/g' \
       -e 's/ᵒ/o/g; s/ᵐ/m/g; s/ʷ/w/g' \
+      -e 's/ª/a/g; s/²/2/g; s/³/3/g; s/¹/1/g; s/º/o/g; s/ſ/s/g' \
+      -e 's/ᴬ/A/g; s/ᴮ/B/g; s/ᴰ/D/g; s/ᴱ/E/g; s/ᴳ/G/g; s/ᴴ/H/g' \
+      -e 's/ᴵ/I/g; s/ᴶ/J/g; s/ᴷ/K/g; s/ᴸ/L/g; s/ᴹ/M/g; s/ᴺ/N/g' \
+      -e 's/ᴼ/O/g; s/ᴾ/P/g; s/ᴿ/R/g; s/ᵀ/T/g; s/ᵁ/U/g; s/ᵂ/W/g' \
+      -e 's/ᵣ/r/g; s/ᵤ/u/g; s/ᵥ/v/g; s/․/./g; s/⁰/0/g; s/⁴/4/g' \
+      -e 's/⁵/5/g; s/⁶/6/g; s/⁷/7/g; s/⁸/8/g; s/⁹/9/g; s/₀/0/g' \
+      -e 's/₁/1/g; s/₂/2/g; s/₃/3/g; s/₄/4/g; s/₅/5/g; s/₆/6/g' \
+      -e 's/₇/7/g; s/₈/8/g; s/₉/9/g; s/ₐ/a/g; s/ₑ/e/g; s/ₒ/o/g' \
+      -e 's/ₓ/x/g; s/ₕ/h/g; s/ₖ/k/g; s/ₗ/l/g; s/ₘ/m/g; s/ₙ/n/g' \
+      -e 's/ₚ/p/g; s/ₛ/s/g; s/ₜ/t/g; s/ℛ/R/g; s/K/K/g; s/ⅅ/D/g' \
+      -e 's/ⅆ/d/g; s/ⅇ/e/g; s/ⅈ/i/g; s/ⅉ/j/g; s/①/1/g; s/②/2/g' \
+      -e 's/③/3/g; s/④/4/g; s/⑤/5/g; s/⑥/6/g; s/⑦/7/g; s/⑧/8/g' \
+      -e 's/⑨/9/g; s/⓪/0/g; s/ⱼ/j/g; s/ⱽ/V/g; s/ꟲ/C/g; s/ꟳ/F/g' \
+      -e 's/ꟴ/Q/g; s/﹒/./g; s/﹣/-/g; s/𐞥/q/g; s/🄫/C/g; s/🄬/R/g' \
+      -e 's/🯰/0/g; s/🯱/1/g; s/🯲/2/g; s/🯳/3/g; s/🯴/4/g; s/🯵/5/g' \
+      -e 's/🯶/6/g; s/🯷/7/g; s/🯸/8/g; s/🯹/9/g' \
       -e 's/᠋//g; s/᠌//g; s/᠍//g; s/᠏//g; s/⁤//g; s/﻿//g' \
       -e 's/︀//g; s/︁//g; s/︂//g; s/︃//g; s/︄//g; s/︅//g' \
       -e 's/︆//g; s/︇//g; s/︈//g; s/︉//g; s/︊//g; s/︋//g' \

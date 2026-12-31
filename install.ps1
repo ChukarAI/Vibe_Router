@@ -275,6 +275,15 @@ function ConvertTo-IdnaNormalized([string]$Value) {
     # letterlike spellings, modifier letters
     # (wave 163 batch C added the uppercase roman,
     # letterlike, and remaining modifier rows).
+    # Wave 164 batch C (install.sh parity): the last
+    # NFKC-to-ASCII spellings - superscript/subscript
+    # letters and digits, circled digits, the
+    # remaining modifier-capital and letterlike holes
+    # (ordinal indicators, long s, Kelvin sign,
+    # double-struck italic), and the small/one-dot
+    # full stops and small hyphen. The astral rows
+    # (circled italic, modifier small q, segmented
+    # digits) follow the pair table.
     foreach ($Pair in @(
             @(0x2170, 'i'), @(0x2174, 'v'), @(0x2179, 'x'),
             @(0x217C, 'l'), @(0x217D, 'c'), @(0x217E, 'd'),
@@ -297,9 +306,45 @@ function ConvertTo-IdnaNormalized([string]$Value) {
             @(0x1DA0, 'f'), @(0x02B2, 'j'), @(0x1D4F, 'k'),
             @(0x02E1, 'l'), @(0x207F, 'n'), @(0x1D56, 'p'),
             @(0x02B3, 'r'), @(0x02E2, 's'), @(0x1D5B, 'v'),
+            @(0x00AA, 'a'), @(0x00B2, '2'), @(0x00B3, '3'),
+            @(0x00B9, '1'), @(0x00BA, 'o'), @(0x017F, 's'),
+            @(0x1D2C, 'A'), @(0x1D2E, 'B'), @(0x1D30, 'D'),
+            @(0x1D31, 'E'), @(0x1D33, 'G'), @(0x1D34, 'H'),
+            @(0x1D35, 'I'), @(0x1D36, 'J'), @(0x1D37, 'K'),
+            @(0x1D38, 'L'), @(0x1D39, 'M'), @(0x1D3A, 'N'),
+            @(0x1D3C, 'O'), @(0x1D3E, 'P'), @(0x1D3F, 'R'),
+            @(0x1D40, 'T'), @(0x1D41, 'U'), @(0x1D42, 'W'),
+            @(0x1D63, 'r'), @(0x1D64, 'u'), @(0x1D65, 'v'),
+            @(0x2024, '.'), @(0x2070, '0'), @(0x2074, '4'),
+            @(0x2075, '5'), @(0x2076, '6'), @(0x2077, '7'),
+            @(0x2078, '8'), @(0x2079, '9'), @(0x2080, '0'),
+            @(0x2081, '1'), @(0x2082, '2'), @(0x2083, '3'),
+            @(0x2084, '4'), @(0x2085, '5'), @(0x2086, '6'),
+            @(0x2087, '7'), @(0x2088, '8'), @(0x2089, '9'),
+            @(0x2090, 'a'), @(0x2091, 'e'), @(0x2092, 'o'),
+            @(0x2093, 'x'), @(0x2095, 'h'), @(0x2096, 'k'),
+            @(0x2097, 'l'), @(0x2098, 'm'), @(0x2099, 'n'),
+            @(0x209A, 'p'), @(0x209B, 's'), @(0x209C, 't'),
+            @(0x211B, 'R'), @(0x212A, 'K'), @(0x2145, 'D'),
+            @(0x2146, 'd'), @(0x2147, 'e'), @(0x2148, 'i'),
+            @(0x2149, 'j'), @(0x2460, '1'), @(0x2461, '2'),
+            @(0x2462, '3'), @(0x2463, '4'), @(0x2464, '5'),
+            @(0x2465, '6'), @(0x2466, '7'), @(0x2467, '8'),
+            @(0x2468, '9'), @(0x24EA, '0'), @(0x2C7C, 'j'),
+            @(0x2C7D, 'V'), @(0xA7F2, 'C'), @(0xA7F3, 'F'),
+            @(0xA7F4, 'Q'), @(0xFE52, '.'), @(0xFE63, '-'),
             @(0x02E3, 'x'), @(0x02B8, 'y'), @(0x1DBB, 'z'))) {
         $Normalized = $Normalized.Replace([string][char]$Pair[0], [string]$Pair[1])
     }
+    # Astral wave-164 rows: modifier small q and the
+    # circled italic letters by code point, segmented
+    # digits as a contiguous run.
+    foreach ($Pair in @(@(0x107A5, 'q'), @(0x1F12B, 'C'), @(0x1F12C, 'R'))) {
+        $Normalized = $Normalized.Replace([char]::ConvertFromUtf32($Pair[0]), [string]$Pair[1])
+    }
+    $Normalized = [regex]::Replace($Normalized, '\uD83E[\uDFF0-\uDFF9]', {
+        param($Match) [string][char]([char]::ConvertToUtf32($Match.Value, 0) - 0x1FBF0 + 0x30)
+    })
     $Normalized = [regex]::Replace($Normalized, '[\uFE00-\uFE0F]|\uDB40[\uDD00-\uDDEF]', '')
     foreach ($Ignored in @([char]0x00AD, [char]0x200B, [char]0x2060, [char]0xFE0F, [char]0x034F,
             [char]0x180B, [char]0x180C, [char]0x180D, [char]0x180F, [char]0x2064, [char]0xFEFF)) {

@@ -1814,6 +1814,29 @@ assert resp.get("created") is None or (
 assert resp.get("service_tier") in (
     None, "auto", "default", "flex", "priority", "scale"), resp
 usage = resp.get("usage")
+# Wave 164 batch C (proof.sh twin): the usage
+# object, its sides/total/cost figures, details
+# objects/leaves, cache figures, and twin
+# spellings stated null beside the exact expected
+# content completed the demo, null reading as
+# absent at every meet.
+assert "usage" not in resp or usage is not None, resp
+if isinstance(usage, dict):
+    for _key in ("prompt_tokens", "completion_tokens",
+                 "total_tokens", "cost", "cost_micros",
+                 "input_tokens", "output_tokens",
+                 "cache_read_input_tokens",
+                 "cache_creation_input_tokens",
+                 "cache_write_tokens",
+                 "prompt_tokens_details",
+                 "completion_tokens_details"):
+        assert _key not in usage \
+            or usage[_key] is not None, resp
+    for _det_key in ("prompt_tokens_details",
+                     "completion_tokens_details"):
+        _det = usage.get(_det_key)
+        assert not isinstance(_det, dict) or all(
+            _det[_k] is not None for _k in _det), resp
 assert not isinstance(usage, dict) \
     or usage.get("cost_details") is None, resp
 assert usage is None or (isinstance(usage, dict) and all(
@@ -2284,6 +2307,24 @@ for event_type, payload in events:
         assert (usage.get("prompt_tokens"),
                 usage.get("completion_tokens"),
                 usage.get("total_tokens")) == (12, 9, 21), frame
+        # Wave 164 batch C (proof.sh twin): details
+        # objects/leaves, cache figures, and twin
+        # spellings stated null beside the exact
+        # terminal usage completed the demo.
+        for _key in ("cost", "cost_micros",
+                     "input_tokens", "output_tokens",
+                     "cache_read_input_tokens",
+                     "cache_creation_input_tokens",
+                     "cache_write_tokens",
+                     "prompt_tokens_details",
+                     "completion_tokens_details"):
+            assert _key not in usage \
+                or usage[_key] is not None, frame
+        for _det_key in ("prompt_tokens_details",
+                         "completion_tokens_details"):
+            _det = usage.get(_det_key)
+            assert not isinstance(_det, dict) or all(
+                _det[_k] is not None for _k in _det), frame
         assert not (type(usage.get("cost_micros")) is int
                     and type(usage.get("cost")) in (int, float)
                     and abs(usage["cost"] * 1000000

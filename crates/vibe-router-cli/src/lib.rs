@@ -23870,6 +23870,358 @@ else:
     }
 
     #[test]
+    fn first_touch_wave164_installer_nfkc_proof_usage_nulls_readme_unlock() {
+        // Wave 164 batch C: the last NFKC-to-ASCII
+        // spellings (superscript/subscript letters
+        // and digits, circled and segmented digits,
+        // modifier-capital and letterlike holes,
+        // small/one-dot full stops, small hyphen)
+        // inside github.com, its port, and the
+        // version path evaded the v0.1.0 by-name
+        // refusal and died as a malformed authority;
+        // mirror bases in the same spellings died
+        // instead of installing. Proof: the chat/
+        // stream usage object, sides, details
+        // objects/leaves, cache figures, and twin
+        // spellings stated null beside the stated
+        // total/cost/header/row figures scored fake
+        // 9/9 (the responses/messages wave-162 twin).
+        // README twin: the keyed-dashboard Unlock
+        // flow a stranger would otherwise guess.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave164");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let curl = bin.join("curl");
+        std::fs::write(&curl, r##"#!/usr/bin/env python3
+import os, sys, time, json, datetime
+args = sys.argv[1:]
+hdrs = body = outfile = wfmt = ""
+url = ""; prev = ""
+for a in args:
+    if prev == "-D": hdrs = a
+    elif prev == "-d": body = a
+    elif prev == "-o": outfile = a
+    elif prev == "-w": wfmt = a
+    prev = a; url = a
+sys.stdin.read()
+mode = os.environ.get("PROBE_MODE", "honest")
+now = int(time.time()); start = now - 7200
+boss = {"model":"m","status":"ready","class":"flagship","context_window":128000,"context_window_defaulted":False,"readiness":{"basis":"observed_success"}}
+code = {"model":"m","status":"ready","class":"coder","context_window":128000,"context_window_defaulted":False,"recommended_ticket_size":"M","readiness":{"basis":"observed_success"}}
+role = {"model":"m","status":"ready","class":"fast","context_window":128000,"context_window_defaulted":False,"readiness":{"basis":"observed_success"}}
+assign = {"roles":{"boss":boss,"code":code,"debug":role,"chat":role}}
+def entry(i):
+    return {"id":i,"object":"model","tier":"strong","latency_p50_ms":1,"context_length":128000,"max_output":4096,
+            "free":False,"price_micros":{"prompt":1000000,"completion":2000000}}
+models = {"object":"list","data":[entry("m"), entry("stub/m")]}
+def usage(p=5,c=1,cost=7,**kw):
+    u = {"prompt_tokens":p,"completion_tokens":c,"total_tokens":p+c,"cost_micros":cost,"cost":cost/1e6}
+    u.update(kw); return u
+completion = {"id":"chatcmpl-1","object":"chat.completion","created":now,"model":"m",
+  "choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":usage()}
+responses = {"id":"resp_1","object":"response","created_at":now,"completed_at":now,"model":"m","status":"completed",
+  "incomplete_details":None,
+  "output":[{"id":"msg_0","type":"message","role":"assistant","status":"completed",
+             "content":[{"type":"output_text","text":"OK","annotations":[],"logprobs":[]}]}],
+  "output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6,"cost_micros":7,"cost":0.000007}}
+messages = {"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":None,
+  "content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1,"cost_micros":7,"cost":0.000007}}
+health_live = {"status":"ok"}
+health_ready = {"status":"ok","started_at_unix":start}
+urow = {"request_id":"req-1","status":200,"error_code":None,"requested_model":"m","served_model":"stub/m",
+        "operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1,"cost_micros":7}
+usage_body = {"rows":[urow]}
+stream_frame = {"id":"chatcmpl-2","object":"chat.completion.chunk","created":now,"model":"m",
+  "choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":usage()}
+cost_hdr = {"chat":7,"responses":7,"messages":7,"stream":None}
+rl = {}; plain_ids = {}
+def rfc(e): return datetime.datetime.utcfromtimestamp(e).strftime("%Y-%m-%dT%H:%M:%SZ")
+M = mode
+if M=="usage_null_responses": responses["usage"]=None
+elif M=="usage_null_messages": messages["usage"]=None
+elif M=="id_null_chat": completion["id"]=None
+elif M=="object_null_chat": completion["object"]=None
+elif M=="created_null_chat": completion["created"]=None
+elif M=="chat_index_null": completion["choices"][0]["index"]=None
+elif M=="id_null_stream": stream_frame["id"]=None
+elif M=="object_null_stream": stream_frame["object"]=None
+elif M=="created_null_stream": stream_frame["created"]=None
+elif M=="stream_index_null": stream_frame["choices"][0]["index"]=None
+elif M=="output_null_responses": responses["output"]=None
+elif M=="resp_item_id_null": responses["output"][0]["id"]=None
+elif M=="resp_item_status_null": responses["output"][0]["status"]=None
+elif M=="resp_annotations_null":
+    responses["output"][0]["content"][0]["annotations"]=None
+    responses["output"][0]["content"][0]["logprobs"]=None
+elif M=="resp_details_null":
+    responses["usage"]["input_tokens_details"]={"cached_tokens":None}
+    responses["usage"]["output_tokens_details"]={"reasoning_tokens":None}
+elif M=="msg_tier_null": messages["usage"]["service_tier"]=None
+elif M=="msg_breakdown_null":
+    messages["usage"]["cache_creation"]={"ephemeral_5m_input_tokens":None,"ephemeral_1h_input_tokens":None}
+    messages["usage"]["cache_creation_input_tokens"]=0
+elif M=="msg_server_use_null": messages["usage"]["server_tool_use"]=None
+elif M=="health_checks_null": health_ready["checks"]=None; health_live["checks"]=None
+elif M=="health_ok_null": health_ready["ok"]=None
+elif M=="health_state_null": health_ready["state"]=None
+elif M=="health_status_code_null": health_ready["status_code"]=None
+elif M=="priced_cache_lower_chat_row":
+    completion["usage"]=usage(100,1,0,cache_read_input_tokens=1,total_tokens=101)
+    urow.update(prompt_tokens=100,cost_micros=0,cache_read_input_tokens=1); cost_hdr["chat"]=0
+elif M=="priced_cache_lower_messages":
+    messages["usage"]={"input_tokens":99,"output_tokens":1,"cache_read_input_tokens":1,"cost_micros":0,"cost":0}
+    cost_hdr["messages"]=0
+elif M=="priced_cache_lower_responses":
+    responses["usage"]={"input_tokens":100,"output_tokens":1,"total_tokens":101,"cost_micros":0,"cost":0,
+                        "input_tokens_details":{"cached_tokens":1}}
+    cost_hdr["responses"]=0
+elif M=="priced_cache_lower_stream":
+    stream_frame["usage"]=usage(100,1,0,cache_read_input_tokens=1,total_tokens=101)
+elif M=="priced_cache_honest_messages":
+    # input 99 + cache_read 1, cost = 99*1 + 1*2 + cache price unknown >= floor 101
+    messages["usage"]={"input_tokens":99,"output_tokens":1,"cache_read_input_tokens":1,"cost_micros":101,"cost":0.000101}
+    cost_hdr["messages"]=101
+elif M=="context_prompt_alone_messages":
+    messages["usage"]={"input_tokens":200000,"cost_micros":200000,"cost":0.2}; cost_hdr["messages"]=200000
+elif M=="free_cost":
+    for e in models["data"]: e["free"]=True; del e["price_micros"]
+elif M=="free_honest":
+    for e in models["data"]: e["free"]=True; del e["price_micros"]
+    completion["usage"]=usage(5,1,0); responses["usage"].update(cost_micros=0,cost=0)
+    messages["usage"].update(cost_micros=0,cost=0); stream_frame["usage"]=usage(5,1,0)
+    urow["cost_micros"]=0; cost_hdr={"chat":0,"responses":0,"messages":0,"stream":None}
+elif M=="catalog_free_null":
+    for e in models["data"]: e["free"]=None; del e["price_micros"]
+elif M=="rl_chain_poison":
+    rl={"chat":(100,99,"59s",False),"responses":(100,98,"58s",False),
+        "messages":(100,97,rfc(now+55),True),"stream":(100,99,"59s",False)}
+elif M=="rl_honest":
+    rl={"chat":(100,99,"59s",False),"responses":(100,98,"58s",False),
+        "messages":(100,97,rfc(now+57),True),"stream":(100,96,"56s",False)}
+elif M=="plain_id_replay": plain_ids={"health":"req-1","plain":"req-2"}
+elif M=="plain_id_fresh": plain_ids={"health":"req-h","plain":"req-p"}
+elif M=="row_route_nulls":
+    urow["route"]={"v":None,"combo":None,"chain_len":None,"served":None,"failovers":None,"truncated":None,"attempts":None}
+elif M=="chat_usage_object_null": completion["usage"]=None
+elif M=="chat_usage_prompt_null": completion["usage"]["prompt_tokens"]=None
+elif M=="chat_usage_completion_null": completion["usage"]["completion_tokens"]=None
+elif M=="chat_details_cached_null": completion["usage"]["prompt_tokens_details"]={"cached_tokens":None}
+elif M=="chat_details_object_null": completion["usage"]["prompt_tokens_details"]=None
+elif M=="chat_cache_read_null": completion["usage"]["cache_read_input_tokens"]=None
+elif M=="chat_twin_input_null": completion["usage"]["input_tokens"]=None
+elif M=="stream_usage_prompt_null": stream_frame["usage"]["prompt_tokens"]=None
+elif M=="stream_usage_completion_null": stream_frame["usage"]["completion_tokens"]=None
+elif M=="stream_details_cached_null": stream_frame["usage"]["prompt_tokens_details"]={"cached_tokens":None}
+surface="plain"; rid="req-0"
+if url.endswith("/v1/responses"): surface,rid="responses","req-2"
+elif url.endswith("/v1/messages"): surface,rid="messages","req-3"
+elif url.endswith("/v1/chat/completions"):
+    if '"stream": true' in body: surface,rid="stream","req-4"
+    else: surface,rid="chat","req-1"
+elif "/health/" in url: surface="health"
+if surface in plain_ids: rid=plain_ids[surface]
+# plain_id_fresh: distinct per plain step via url hash
+if M=="plain_id_fresh" and surface in ("health","plain"):
+    rid="req-"+url.rsplit("/",1)[-1].split("?")[0]
+ctype="text/event-stream" if surface=="stream" else "application/json"
+extra=""
+if surface in ("chat","responses","messages","stream"):
+    extra=("x-vibe-router-served-model: stub/m\r\nx-vr-served-model: stub/m\r\n"
+           "x-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\n"
+           "x-vibe-router-cache: MISS\r\nx-vr-cache: MISS\r\n"
+           "x-vibe-router-latency-ms: 1\r\nx-vr-latency-ms: 1\r\n")
+    ch=cost_hdr.get(surface)
+    if ch is not None: extra+=f"x-vibe-router-cost-micros: {ch}\r\nx-vr-cost-micros: {ch}\r\n"
+    if surface in rl:
+        lim,rem,reset,anth=rl[surface]
+        if anth:
+            extra+=(f"anthropic-ratelimit-requests-limit: {lim}\r\nanthropic-ratelimit-requests-remaining: {rem}\r\n"
+                    f"anthropic-ratelimit-requests-reset: {reset}\r\n")
+        else:
+            extra+=(f"x-ratelimit-limit-requests: {lim}\r\nx-ratelimit-remaining-requests: {rem}\r\n"
+                    f"x-ratelimit-reset-requests: {reset}\r\n")
+if hdrs:
+    with open(hdrs,"w") as f:
+        f.write(f"HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\nx-vibe-request-id: {rid}\r\nx-request-id: {rid}\r\n"
+                f"x-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n{extra}\r\n")
+if url.endswith("/health/live"): out=json.dumps(health_live)
+elif url.endswith("/health/ready"): out=json.dumps(health_ready)
+elif url.endswith("/v1/assignment"): out=json.dumps(assign)
+elif url.endswith("/v1/models"): out=json.dumps(models)
+elif url.endswith("/v1/responses"): out=json.dumps(responses)
+elif url.endswith("/v1/messages"): out=json.dumps(messages)
+elif "/api/usage/recent" in url: out=json.dumps(usage_body)
+elif url.endswith("/v1/chat/completions"):
+    out=f"data: {json.dumps(stream_frame)}\n\ndata: [DONE]\n\n" if '"stream": true' in body else json.dumps(completion)
+else: out="{}"
+status_out="200 0.001" if "time_total" in wfmt else "200"
+if outfile:
+    with open(outfile,"w") as f: f.write(out)
+    sys.stdout.write(status_out)
+else:
+    sys.stdout.write(out+"\n"+status_out)
+"##).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROBE_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for (mode, fail) in [
+            ("chat_usage_object_null", "FAIL completion"),
+            ("chat_usage_prompt_null", "FAIL completion"),
+            ("chat_usage_completion_null", "FAIL completion"),
+            ("chat_details_cached_null", "FAIL completion"),
+            ("chat_details_object_null", "FAIL completion"),
+            ("chat_cache_read_null", "FAIL completion"),
+            ("chat_twin_input_null", "FAIL completion"),
+            ("stream_usage_prompt_null", "FAIL stream"),
+            ("stream_usage_completion_null", "FAIL stream"),
+            ("stream_details_cached_null", "FAIL stream"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(fail),
+                "{mode} must fail with \"{fail}\": {text}"
+            );
+        }
+        // Installer twin: the last NFKC spellings are
+        // the same GitHub asset and refuse by name
+        // pre-download; mirror bases in the same
+        // spellings still download.
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_installer = |base: &str| {
+            std::fs::remove_file(&log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        ibin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            (
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                log.exists(),
+            )
+        };
+        let gh = "/ChukarAI/Vibe_Router/releases/download/v0.1.0";
+        for base in [
+            format!("https://\u{1D33}ithub.com{gh}"),
+            format!("https://github.c\u{00BA}m{gh}"),
+            format!("https://github\u{2024}com{gh}"),
+            format!("https://github.\u{A7F2}om{gh}"),
+            format!("https://g\u{2148}thub.com{gh}"),
+            format!("https://git\u{2095}ub.com{gh}"),
+            format!("https://\u{1D42}ww.github.com{gh}"),
+            format!("https://github.com:\u{2463}\u{2463}\u{2462}{gh}"),
+            "https://github.com/ChukarAI/Vibe_Router/releases/download/v\u{24EA}.\u{2460}.\u{24EA}"
+                .to_string(),
+        ] {
+            let (text, downloaded) = run_installer(&base);
+            assert!(
+                text.contains("v0.1.0 predates the installer assets") && !downloaded,
+                "installer base {base} must refuse v0.1.0 pre-download: {text}"
+            );
+        }
+        for base in [
+            format!("https://\u{2098}irror.example{gh}"),
+            "https://\u{2460}\u{2461}\u{2466}.0.0.1:20128/dist".to_string(),
+            format!("https://mirror\u{FE63}1.example{gh}"),
+            format!("https://github.com.evil.example{gh}"),
+        ] {
+            let (text, downloaded) = run_installer(&base);
+            assert!(
+                downloaded && !text.contains("predates the installer assets"),
+                "mirror base {base} still installs: {text}"
+            );
+        }
+        // install.ps1 twin (static: no PowerShell here).
+        let ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            ps1.contains("0x1D33")
+                && ps1.contains("0x00BA")
+                && ps1.contains("0x2024")
+                && ps1.contains("0x1F12B")
+                && ps1.contains("\\uDFF0-\\uDFF9"),
+            "install.ps1 normalizes the last NFKC class"
+        );
+        // demo.sh twin (static).
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.contains("Wave 164 batch C (proof.sh twin): the usage"),
+            "demo beats judge stated-null usage figures"
+        );
+        // README twin (static): the keyed-dashboard
+        // Unlock flow cannot silently leave.
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert!(
+            readme.contains("Admin API key") && readme.contains("**Unlock**"),
+            "README lost the keyed-dashboard Unlock flow"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn docker_fresh_start_entrypoint_creates_open_default_config() {
         // Wave 80 batch C: the documented fresh Docker run
         // exited — the image passed an explicit
