@@ -322,6 +322,12 @@ pub struct AppState {
     /// the mutation lock spends one such bound too
     /// (wave 156 batch B).
     pub(crate) admin_store_timeout: Duration,
+    /// Bound for the hot-reload swap segment await
+    /// (wave 164 batch B): a field so tests can shrink
+    /// it without also shrinking the admin bound the
+    /// guard wait derives from. Production is six
+    /// admin bounds, the guard-wait bound beside it.
+    pub(crate) swap_segment_timeout: Duration,
     /// Process start (unix seconds): the stable `created` value
     /// advertised on `GET /v1/models`. It used to be `now` on
     /// every call, so every model looked newly created on each
@@ -4822,6 +4828,7 @@ impl AppState {
             failed_auth: FailedAuthAtomics::default(),
             admin_mutations: Arc::new(tokio::sync::Mutex::new(())),
             admin_store_timeout: STORAGE_READ_TIMEOUT,
+            swap_segment_timeout: STORAGE_READ_TIMEOUT.saturating_mul(6),
             started_at_unix: now_unix_secs().max(0) as u64,
             draining: AtomicBool::new(false),
             readiness_cache: ReadinessCache::new(),
@@ -6669,12 +6676,39 @@ impl AppState {
         // watcher retries next tick.
         let state = self.clone();
         let cfg = cfg.clone();
-        run_on_dedicated_thread("config-swap", move || {
-            let _mutation = mutation;
-            state.swap_config(&cfg)
-        })
+        // Bounded segment await (wave 164 batch B, the
+        // wave-161 residual): the segment runs off the
+        // worker, but awaiting it unbounded parked the
+        // watcher forever when the segment wedged on a
+        // contended lock - no later reload, no
+        // secret-mode poll, exactly the wave-160 guard
+        // wait one layer in. The await shares the
+        // guard-wait bound (six admin bounds, generous
+        // beside a healthy catalog-sized swap); past it
+        // the swap answers deferred and the watcher
+        // retries next tick. The abandoned thread keeps
+        // the mutation guard until the segment lands,
+        // so the retry queues behind it under the same
+        // bound and applies the same config after it -
+        // order preserved, nothing double-applies out
+        // of turn.
+        let segment_bound = self.swap_segment_timeout;
+        match tokio::time::timeout(
+            segment_bound,
+            run_on_dedicated_thread("config-swap", move || {
+                let _mutation = mutation;
+                state.swap_config(&cfg)
+            }),
+        )
         .await
-        .map_err(|e| format!("config reload deferred: {e}; retrying next poll"))?
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => Err(format!("config reload deferred: {e}; retrying next poll")),
+            Err(_) => Err(format!(
+                "config reload deferred: the swap segment still runs after {segment_bound:?}; \
+                 retrying next poll"
+            )),
+        }
     }
 
     /// Rebuild from fresh config: auth re-resolved, rate limits re-applied,
@@ -8567,6 +8601,62 @@ mod tests {
         swap.await
             .expect("swap task ok")
             .expect("swap applies once the lock releases");
+        assert!(!state.allow_local_upstreams());
+    }
+
+    // The roles guard is held across awaits on purpose: it is
+    // the wedge the swap segment parks on.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn swap_segment_wedge_bounded_wave164() {
+        // Wave 164 batch B (wave-161 residual): the swap
+        // segment moved off the worker, but the watcher
+        // still awaited it unbounded, so a segment wedged
+        // on a contended lock parked the watcher forever
+        // (no later reload, no secret-mode poll) exactly
+        // as the unbounded guard wait did before wave
+        // 160. The segment await shares the guard-wait
+        // bound; past it the swap answers deferred and
+        // the watcher retries next tick (the retry queues
+        // on the mutation guard the wedged thread still
+        // holds, bounded the same way, and lands the
+        // same config once the wedge clears).
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        c.server.allow_local_upstreams = true;
+        let mut state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        state.swap_segment_timeout = Duration::from_millis(120);
+        let state = Arc::new(state);
+        let mut tightened = c.clone();
+        tightened.server.allow_local_upstreams = false;
+        let roles_guard = state.roles.write();
+        let verdict = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.swap_config_serialized(&tightened),
+        )
+        .await
+        .expect("swap segment await must be bounded, not parked on a wedged lock");
+        assert!(
+            verdict.is_err(),
+            "wedged swap segment answers deferred for the watcher to retry"
+        );
+        drop(roles_guard);
+        // The abandoned segment lands the swap once the
+        // lock releases; a retry then applies cleanly.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if state.swap_config_serialized(&tightened).await.is_ok() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("swap lands once the wedge clears");
         assert!(!state.allow_local_upstreams());
     }
 

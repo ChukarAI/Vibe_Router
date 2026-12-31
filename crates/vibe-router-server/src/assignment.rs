@@ -533,6 +533,70 @@ const CREDENTIAL_JUDGE_DEADLINE: std::time::Duration = std::time::Duration::from
 /// per provider per compute fed the saturation that
 /// was starving the payload.
 const CREDENTIAL_JUDGE_BATCH: usize = 16;
+/// Judge threads currently running, across every
+/// payload compute (wave 164 batch B): the batch cap
+/// above bound one pass, but concurrent computes
+/// (assignment + models + admin surfaces re-judging
+/// the same cold providers while their refresh claim
+/// stands wedged) each spawned a full batch parking
+/// on the same cold wait - the wave-104 herd
+/// multiplied by computes (plant: 4 concurrent passes
+/// peaked at 64 judge threads). One batch globally;
+/// a provider past the cap reads `Unavailable` for
+/// this payload, exactly as a deadline miss does,
+/// while the standing refresh lands for the next.
+static CREDENTIAL_JUDGE_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// One claimed judge slot; dropping it (judge return,
+/// panic, or spawn failure) frees the global cap.
+struct CredentialJudgeSlot;
+
+impl CredentialJudgeSlot {
+    /// Claim a slot, waiting on this (already existing)
+    /// compute thread for one to free until `deadline`:
+    /// a concurrent compute's judges parking on a cold
+    /// wait must not flip this payload's fast verdicts
+    /// Unavailable on contact, and waiting mints no
+    /// thread. Past the deadline the provider reads
+    /// Unavailable, exactly as a deadline miss does.
+    fn claim_by(deadline: std::time::Instant) -> Option<Self> {
+        loop {
+            if let Some(slot) = Self::claim() {
+                return Some(slot);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(2)));
+        }
+    }
+
+    fn claim() -> Option<Self> {
+        let mut running = CREDENTIAL_JUDGE_THREADS.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            if running >= CREDENTIAL_JUDGE_BATCH {
+                return None;
+            }
+            match CREDENTIAL_JUDGE_THREADS.compare_exchange_weak(
+                running,
+                running + 1,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => running = actual,
+            }
+        }
+    }
+}
+
+impl Drop for CredentialJudgeSlot {
+    fn drop(&mut self) {
+        CREDENTIAL_JUDGE_THREADS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Judge credential verdicts for `provider_ids` in
 /// parallel under one total `deadline` (wave 93 batch
@@ -561,12 +625,21 @@ fn judge_credentials_parallel(
         }
         let (tx, rx) = std::sync::mpsc::channel::<(String, CredentialServability)>();
         for id in batch {
+            // Global judge cap (wave 164 batch B): past
+            // it no thread spawns and the provider reads
+            // Unavailable for this payload (see
+            // `CREDENTIAL_JUDGE_THREADS`).
+            let Some(slot) = CredentialJudgeSlot::claim_by(started + deadline) else {
+                verdicts.insert(id.clone(), CredentialServability::Unavailable);
+                continue;
+            };
             let tx = tx.clone();
             let judge = judge.clone();
             let judge_id = id.clone();
             let spawned = std::thread::Builder::new()
                 .name("credential-judge".to_string())
                 .spawn(move || {
+                    let _slot = slot;
                     let verdict = judge(&judge_id);
                     let _ = tx.send((judge_id, verdict));
                 });
@@ -5885,6 +5958,53 @@ mod tests {
         assert!(
             peak <= 16,
             "judge thread herd bounded: peak {peak} concurrent for 64 providers"
+        );
+    }
+
+    #[test]
+    fn credential_judging_global_herd_bounded_wave164() {
+        // Wave 164 batch B (wave-104 residual): the judge
+        // batch bound was per call, so concurrent payload
+        // computes (assignment + models + admin surfaces,
+        // each re-judging the same cold providers while
+        // their refresh claim stands wedged) each spawned
+        // a full batch of judge threads parking on the
+        // same cold wait - the thread herd wave 104
+        // bounded per compute, multiplied by computes.
+        // Judge threads are capped globally at one batch;
+        // providers past the cap read Unavailable for
+        // this payload, exactly as a deadline miss does,
+        // while the standing refresh lands for the next.
+        let concurrent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut calls = Vec::new();
+        for call in 0..4 {
+            let concurrent = concurrent.clone();
+            let peak = peak.clone();
+            calls.push(std::thread::spawn(move || {
+                let providers: Vec<String> = (0..16).map(|i| format!("c{call}p{i}")).collect();
+                judge_credentials_parallel(
+                    providers,
+                    std::time::Duration::from_secs(5),
+                    move |_| {
+                        let now = concurrent.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        peak.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        concurrent.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        CredentialServability::Servable
+                    },
+                )
+            }));
+        }
+        let mut total = 0usize;
+        for call in calls {
+            total += call.join().expect("judge call").len();
+        }
+        assert_eq!(total, 64, "every provider answers a verdict");
+        let peak = peak.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            peak <= 16,
+            "judge threads capped globally across computes: peak {peak}"
         );
     }
 
