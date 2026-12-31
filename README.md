@@ -19,8 +19,10 @@ and nothing leaving 127.0.0.1.
 
 **Prerequisites, before you run anything:**
 
-- Rust 1.85+ (`rustc --version`) and a C compiler + linker (bundled
-  SQLite is compiled from C).
+- `git` (`git --version`), Rust 1.85+ (`rustc --version`), and a C
+  compiler + linker (bundled SQLite is compiled from C): on macOS
+  `xcode-select --install` provides it, on Debian/Ubuntu
+  `sudo apt install build-essential`.
 - Network access for the first build: cargo downloads the crates.io
   dependencies once (later builds work offline from the cargo cache).
 - `bash`, `curl`, and `python3` on your `PATH` — the demo script is
@@ -124,7 +126,11 @@ config mounted, the entrypoint creates `/data/vibe-router.toml`
 in the volume on first start (zero providers, and the dashboard
 shows the onboarding paths); it never overwrites an existing or
 mounted config, so mounting your own file over
-`/data/vibe-router.toml` replaces the default entirely. The
+`/data/vibe-router.toml` replaces the default entirely. To edit
+the config on the host instead of inside the volume, mount your
+own file from the start - `-v "$PWD/vibe-router.toml:/data/vibe-router.toml"`
+in place of the volume flag - then edit that host file and
+`docker restart vibe-router` to apply it. The
 created default binds `0.0.0.0` inside the container and opts in
 explicitly with `server.allow_open_non_loopback = true`, because
 serving open (no inference keys) on a non-loopback bind is
@@ -181,10 +187,15 @@ replacing the binary).
 Build from source (the one-line install above has nothing to
 download until the 1.0.0 release is published — see Install):
 
-Prerequisites: Rust 1.85+, a C compiler + linker (bundled SQLite is
-compiled from C), and network access for the first build (cargo
-downloads the crates.io dependencies once; later builds work offline
-from the cargo cache).
+Prerequisites: `git`, Rust 1.85+, a C compiler + linker (bundled
+SQLite is compiled from C; macOS: `xcode-select --install`,
+Debian/Ubuntu: `sudo apt install build-essential`), and network
+access for the first build (cargo downloads the crates.io
+dependencies once; later builds work offline from the cargo cache).
+The commands below are POSIX shell; on Windows PowerShell the
+equivalents are `$env:GROQ_API_KEY = "<your-groq-api-key>"` for the
+export, `.\target\release\vibe-router.exe` for the binary path,
+and no `chmod` step.
 
 ```bash
 git clone https://github.com/ChukarAI/Vibe_Router.git
@@ -447,7 +458,14 @@ streaming, usage row) and reports PASS/FAIL/SKIP per step:
 `VIBE_ROUTER_URL=http://127.0.0.1:20128 scripts/proof.sh smart-fallback`.
 It needs `bash`, `curl`, and `python3`; a client key, if your
 router requires one, comes from `VIBE_ROUTER_API_KEY` in the
-environment and is never printed.
+environment and is never printed. The model argument names a
+model/combo your config serves (omitted, it defaults to
+`daily-free`, which only proves anything if your config defines
+that combo). The usage-row step reads the admin API: set
+`VIBE_ROUTER_ADMIN_KEY` (it falls back to `VIBE_ROUTER_API_KEY`)
+when your admin key differs, or that one step reports SKIP -
+never PASS - and the proof still exits 0 on the other eight;
+`9 pass, 0 fail, 0 skip` is the full proof.
 
 ---
 

@@ -98,7 +98,17 @@ fail() { echo "install: $*" >&2; exit 1; }
 # instead of refusing by name. Normalize the whole
 # spelling class in one place, for judgement and
 # for the mirror base alike (an IDNA-spelled
-# mirror still installs).
+# mirror still installs). Wave 162 batch C: the
+# next UTS46 layer evaded it the same way -
+# compatibility letters curl/IDNA maps to ASCII
+# (circled, squared, mathematical bold/italic,
+# roman-numeral, and script/modifier spellings)
+# and the next ignored set (Mongolian vowel
+# separators, invisible plus, BOM, the remaining
+# variation selectors) inside github.com died as
+# a malformed authority instead of refusing by
+# name, and a compatibility-spelled mirror died
+# the same way instead of installing.
 idna_normalize() {
   printf '%s' "$1" | sed \
       -e 's/０/0/g; s/１/1/g; s/２/2/g; s/３/3/g; s/４/4/g; s/５/5/g' \
@@ -112,6 +122,44 @@ idna_normalize() {
       -e 's/ｍ/m/g; s/ｎ/n/g; s/ｏ/o/g; s/ｐ/p/g; s/ｑ/q/g; s/ｒ/r/g' \
       -e 's/ｓ/s/g; s/ｔ/t/g; s/ｕ/u/g; s/ｖ/v/g; s/ｗ/w/g; s/ｘ/x/g' \
       -e 's/ｙ/y/g; s/ｚ/z/g; s/－/-/g; s/。/./g; s/．/./g; s/｡/./g' \
+      -e 's/Ⓐ/A/g; s/ⓐ/a/g; s/Ⓑ/B/g; s/ⓑ/b/g; s/Ⓒ/C/g; s/ⓒ/c/g' \
+      -e 's/Ⓓ/D/g; s/ⓓ/d/g; s/Ⓔ/E/g; s/ⓔ/e/g; s/Ⓕ/F/g; s/ⓕ/f/g' \
+      -e 's/Ⓖ/G/g; s/ⓖ/g/g; s/Ⓗ/H/g; s/ⓗ/h/g; s/Ⓘ/I/g; s/ⓘ/i/g' \
+      -e 's/Ⓙ/J/g; s/ⓙ/j/g; s/Ⓚ/K/g; s/ⓚ/k/g; s/Ⓛ/L/g; s/ⓛ/l/g' \
+      -e 's/Ⓜ/M/g; s/ⓜ/m/g; s/Ⓝ/N/g; s/ⓝ/n/g; s/Ⓞ/O/g; s/ⓞ/o/g' \
+      -e 's/Ⓟ/P/g; s/ⓟ/p/g; s/Ⓠ/Q/g; s/ⓠ/q/g; s/Ⓡ/R/g; s/ⓡ/r/g' \
+      -e 's/Ⓢ/S/g; s/ⓢ/s/g; s/Ⓣ/T/g; s/ⓣ/t/g; s/Ⓤ/U/g; s/ⓤ/u/g' \
+      -e 's/Ⓥ/V/g; s/ⓥ/v/g; s/Ⓦ/W/g; s/ⓦ/w/g; s/Ⓧ/X/g; s/ⓧ/x/g' \
+      -e 's/Ⓨ/Y/g; s/ⓨ/y/g; s/Ⓩ/Z/g; s/ⓩ/z/g; s/🄰/A/g; s/🄱/B/g' \
+      -e 's/🄲/C/g; s/🄳/D/g; s/🄴/E/g; s/🄵/F/g; s/🄶/G/g; s/🄷/H/g' \
+      -e 's/🄸/I/g; s/🄹/J/g; s/🄺/K/g; s/🄻/L/g; s/🄼/M/g; s/🄽/N/g' \
+      -e 's/🄾/O/g; s/🄿/P/g; s/🅀/Q/g; s/🅁/R/g; s/🅂/S/g; s/🅃/T/g' \
+      -e 's/🅄/U/g; s/🅅/V/g; s/🅆/W/g; s/🅇/X/g; s/🅈/Y/g; s/🅉/Z/g' \
+      -e 's/𝐀/A/g; s/𝐁/B/g; s/𝐂/C/g; s/𝐃/D/g; s/𝐄/E/g; s/𝐅/F/g' \
+      -e 's/𝐆/G/g; s/𝐇/H/g; s/𝐈/I/g; s/𝐉/J/g; s/𝐊/K/g; s/𝐋/L/g' \
+      -e 's/𝐌/M/g; s/𝐍/N/g; s/𝐎/O/g; s/𝐏/P/g; s/𝐐/Q/g; s/𝐑/R/g' \
+      -e 's/𝐒/S/g; s/𝐓/T/g; s/𝐔/U/g; s/𝐕/V/g; s/𝐖/W/g; s/𝐗/X/g' \
+      -e 's/𝐘/Y/g; s/𝐙/Z/g; s/𝐚/a/g; s/𝐛/b/g; s/𝐜/c/g; s/𝐝/d/g' \
+      -e 's/𝐞/e/g; s/𝐟/f/g; s/𝐠/g/g; s/𝐡/h/g; s/𝐢/i/g; s/𝐣/j/g' \
+      -e 's/𝐤/k/g; s/𝐥/l/g; s/𝐦/m/g; s/𝐧/n/g; s/𝐨/o/g; s/𝐩/p/g' \
+      -e 's/𝐪/q/g; s/𝐫/r/g; s/𝐬/s/g; s/𝐭/t/g; s/𝐮/u/g; s/𝐯/v/g' \
+      -e 's/𝐰/w/g; s/𝐱/x/g; s/𝐲/y/g; s/𝐳/z/g; s/𝐴/A/g; s/𝐵/B/g' \
+      -e 's/𝐶/C/g; s/𝐷/D/g; s/𝐸/E/g; s/𝐹/F/g; s/𝐺/G/g; s/𝐻/H/g' \
+      -e 's/𝐼/I/g; s/𝐽/J/g; s/𝐾/K/g; s/𝐿/L/g; s/𝑀/M/g; s/𝑁/N/g' \
+      -e 's/𝑂/O/g; s/𝑃/P/g; s/𝑄/Q/g; s/𝑅/R/g; s/𝑆/S/g; s/𝑇/T/g' \
+      -e 's/𝑈/U/g; s/𝑉/V/g; s/𝑊/W/g; s/𝑋/X/g; s/𝑌/Y/g; s/𝑍/Z/g' \
+      -e 's/𝑎/a/g; s/𝑏/b/g; s/𝑐/c/g; s/𝑑/d/g; s/𝑒/e/g; s/𝑓/f/g' \
+      -e 's/𝑔/g/g; s/𝑖/i/g; s/𝑗/j/g; s/𝑘/k/g; s/𝑙/l/g; s/𝑚/m/g' \
+      -e 's/𝑛/n/g; s/𝑜/o/g; s/𝑝/p/g; s/𝑞/q/g; s/𝑟/r/g; s/𝑠/s/g' \
+      -e 's/𝑡/t/g; s/𝑢/u/g; s/𝑣/v/g; s/𝑤/w/g; s/𝑥/x/g; s/𝑦/y/g' \
+      -e 's/𝑧/z/g; s/ⅰ/i/g; s/ⅴ/v/g; s/ⅹ/x/g; s/ⅼ/l/g; s/ⅽ/c/g' \
+      -e 's/ⅾ/d/g; s/ⅿ/m/g; s/ℊ/g/g; s/ℎ/h/g; s/ℹ/i/g; s/ᵍ/g/g' \
+      -e 's/ʰ/h/g; s/ᵢ/i/g; s/ᵗ/t/g; s/ᵘ/u/g; s/ᵇ/b/g; s/ᶜ/c/g' \
+      -e 's/ᵒ/o/g; s/ᵐ/m/g; s/ʷ/w/g' \
+      -e 's/᠋//g; s/᠌//g; s/᠍//g; s/᠏//g; s/⁤//g; s/﻿//g' \
+      -e 's/︀//g; s/︁//g; s/︂//g; s/︃//g; s/︄//g; s/︅//g' \
+      -e 's/︆//g; s/︇//g; s/︈//g; s/︉//g; s/︊//g; s/︋//g' \
+      -e 's/︌//g; s/︍//g; s/︎//g; s/󠄀//g' \
       -e 's/­//g; s/​//g; s/⁠//g; s/️//g; s/͏//g'
 }
 
@@ -841,6 +889,15 @@ if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
   # after the first lowering; lower again (the
   # percent-decode twin above).
   base_norm="$(idna_normalize "$base_norm" | tr '[:upper:]' '[:lower:]')"
+  # Wave 162 batch C: curl resolves a single or
+  # tripled scheme slash to the same host
+  # (https:/github.com/... and
+  # https:///github.com/... download the same
+  # asset), yet both evaded the refusal below and
+  # died as a malformed base. Collapse the scheme
+  # slashes for judgement; the mirror base below
+  # gets the same collapse to install.
+  base_norm="$(printf '%s' "$base_norm" | sed -e 's|^\(https\)://*|\1://|' -e 's|^\(http\)://*|\1://|')"
   case "$base_norm" in
     http://*|https://*)
       base_scheme="${base_norm%%://*}"
@@ -923,6 +980,10 @@ base_url="${VIBE_ROUTER_BASE_URL:-https://github.com/${REPO}/releases/download/v
 # installs instead of dying as a malformed
 # authority.
 base_url="$(idna_normalize "$base_url")"
+# Wave 162 batch C: the scheme-slash collapse
+# above, for the mirror base alike (a single- or
+# triple-slash mirror is the same host to curl).
+base_url="$(printf '%s' "$base_url" | sed -e 's|^\([Hh][Tt][Tt][Pp][Ss]\)://*|\1://|' -e 's|^\([Hh][Tt][Tt][Pp]\)://*|\1://|')"
 # A mirror base URL pasted with a trailing slash (the
 # natural spelling) doubled the separator in every
 # download URL (`...//vibe-router-...tar.gz`), which

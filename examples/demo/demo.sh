@@ -704,25 +704,40 @@ for kinds_name, matches_name, action_name in (
 # Wave 157 batch C: the router mints a fresh
 # x-vibe-request-id per inference request, so the
 # same id stated on two inference beats is a canned
-# replay completing the demo (proof.sh twin). The
-# pair tolerated on plain/dashboard beats stays
-# unrecorded; an absent id stays tolerated.
+# replay completing the demo (proof.sh twin); an
+# absent id stays tolerated. Wave 162 batch C: the
+# pair tolerated on plain/dashboard beats stayed
+# unrecorded, so the models/dashboard answer
+# stating an inference beat's own id - a replay
+# across requests the router never mints an id
+# for - completed the demo. Every stated id
+# records with its surface now; an id crossing
+# between plain/dashboard and an inference beat
+# fails, plain beats repeating one id among
+# themselves stay tolerated.
 _reqid_value = stated("x-vibe-request-id")
 _reqids_file = os.environ.get("DEMO_REQIDS_FILE") or ""
-if _reqid_value is not None and _reqids_file and surface in (
-        "chat", "messages", "stream"):
-    _seen_ids = set()
+if _reqid_value is not None and _reqids_file:
+    _seen_ids = {}
     try:
-        _seen_ids = set(
-            open(_reqids_file).read().split())
+        for _line in open(_reqids_file):
+            _parts = _line.split(None, 1)
+            if len(_parts) == 2:
+                _seen_ids[_parts[1].strip()] = _parts[0]
     except Exception:
-        _seen_ids = set()
-    assert _reqid_value not in _seen_ids, _reqid_value
-    try:
-        with open(_reqids_file, "a") as _fh:
-            _fh.write(_reqid_value + "\n")
-    except Exception:
-        pass
+        _seen_ids = {}
+    _inference = ("chat", "messages", "stream")
+    assert not (
+        _reqid_value in _seen_ids
+        and (surface in _inference
+             or _seen_ids[_reqid_value] in _inference)
+        and _seen_ids[_reqid_value] != surface), _reqid_value
+    if _reqid_value not in _seen_ids:
+        try:
+            with open(_reqids_file, "a") as _fh:
+                _fh.write("%s %s\n" % (surface, _reqid_value))
+        except Exception:
+            pass
 dropped = stated("x-vibe-dropped-fields")
 if dropped is not None:
     names = dropped.split(",")
@@ -966,9 +981,16 @@ assert len(set(ids)) == len(ids), ids
 # capabilities, negative unit prices) beside the
 # demo ids completed the demo (proof.sh twin).
 assert resp.get("object") in (None, "list"), resp
+# Wave 162 batch C (proof.sh twin): the listing
+# identity stated null (object / entry object /
+# free beside the demo ids) completed the demo,
+# null reading as absent.
+assert "object" not in resp or resp["object"] is not None, resp
 for m in resp["data"]:
     assert isinstance(m, dict), resp
     assert m.get("object") in (None, "model"), resp
+    for _key in ("object", "free"):
+        assert _key not in m or m[_key] is not None, resp
     for key in ("owned_by", "name", "quality_source"):
         assert m.get(key) is None or isinstance(m.get(key), str), resp
     for key in ("capabilities", "effort_levels", "models"):
@@ -1748,6 +1770,12 @@ assert isinstance(resp, dict) and not resp.get("error"), resp
 # usage figures beside the exact expected content
 # completed the demo (the proof.sh twin).
 assert resp.get("object") in (None, "chat.completion"), resp
+# Wave 162 batch C (proof.sh twin): the identity
+# figures stated null (id / object / created /
+# model beside the exact expected content)
+# completed the demo, null reading as absent.
+for _key in ("id", "object", "created", "model"):
+    assert _key not in resp or resp[_key] is not None, resp
 # Wave 142 batch C (proof.sh twin): the internal
 # stated-prompt marker and a usage.cost_details
 # breakdown are stripped on every surface; either
@@ -1879,6 +1907,7 @@ if isinstance(usage, dict):
         or usage["cost_micros"] <= 1000000000000, resp
 choice = resp["choices"][0]
 assert not choice.get("error"), resp
+assert "index" not in choice or choice["index"] is not None, resp
 assert choice.get("index") is None or (
     type(choice.get("index")) is int and choice.get("index") >= 0), resp
 finish = choice.get("finish_reason")
@@ -2159,6 +2188,12 @@ for event_type, payload in events:
     assert not frame.get("error") and frame.get("type") is None, frame
     assert frame.get("_vibe_stated_prompt") is None, frame
     assert frame.get("object") in (None, "chat.completion.chunk"), frame
+    # Wave 162 batch C (proof.sh twin): the frame
+    # identity stated null (id / object / created /
+    # model beside the exact expected text)
+    # completed the demo.
+    for _key in ("id", "object", "created", "model"):
+        assert _key not in frame or frame[_key] is not None, frame
     # Wave 146 batch C (proof.sh twin): a frame
     # service_tier outside the judged vocabulary
     # completed the demo.
@@ -2431,6 +2466,12 @@ assert set(resp) <= known_message_keys, resp
 assert resp.get("container") is None, resp
 assert resp.get("_vibe_stated_prompt") is None, resp
 assert resp.get("model") in (None, "demo"), resp
+# Wave 162 batch C (proof.sh twin): the converter
+# identity stated null (id / model / stop_reason /
+# usage beside the exact expected text) completed
+# the demo.
+for _key in ("id", "model", "stop_reason", "usage"):
+    assert _key not in resp or resp[_key] is not None, resp
 # Wave 131 batch C: numeric id/model/stop_sequence
 # and a numeric text block beside the expected
 # text completed the demo (proof.sh twin).
@@ -2659,6 +2700,12 @@ assert set(resp) <= known_embedding_keys, resp
 # demo (the second-entry twin).
 assert resp.get("object") in (None, "list"), resp
 assert resp.get("model") in (None, "demo"), resp
+# Wave 162 batch C (proof.sh twin): the identity
+# stated null (object / model / entry object /
+# entry index beside the exact embedding)
+# completed the demo.
+for _key in ("object", "model", "data", "usage"):
+    assert _key not in resp or resp[_key] is not None, resp
 assert resp.get("model") is None or (
     isinstance(resp.get("model"), str)
     and resp.get("model").strip(
@@ -2689,6 +2736,8 @@ for entry in resp["data"]:
     assert isinstance(entry, dict) and not entry.get("error"), resp
     assert set(entry) <= {"object", "embedding", "index"}, resp
     assert entry.get("object") in (None, "embedding"), resp
+    for _key in ("object", "index", "embedding"):
+        assert _key not in entry or entry[_key] is not None, resp
     assert entry.get("index") is None or (
         type(entry.get("index")) is int and entry.get("index") >= 0), resp
     embedding = entry.get("embedding")

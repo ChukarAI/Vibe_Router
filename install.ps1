@@ -216,7 +216,41 @@ function ConvertTo-IdnaNormalized([string]$Value) {
         param($Match) [string][char]([int][char]$Match.Value - 0xFEE0)
     })
     $Normalized = $Normalized.Replace("。", ".").Replace("．", ".").Replace("｡", ".").Replace("－", "-")
-    foreach ($Ignored in @([char]0x00AD, [char]0x200B, [char]0x2060, [char]0xFE0F, [char]0x034F)) {
+    # Wave 162 batch C (install.sh parity): the next
+    # UTS46 layer - compatibility letters IDNA maps
+    # to ASCII (circled, squared, mathematical
+    # bold/italic, roman-numeral, script/modifier
+    # spellings) and the next ignored set
+    # (Mongolian vowel separators, invisible plus,
+    # BOM, the remaining variation selectors).
+    $Normalized = [regex]::Replace($Normalized, '[\u24B6-\u24CF]', {
+        param($Match) [string][char]([int][char]$Match.Value - 0x24B6 + 0x41)
+    })
+    $Normalized = [regex]::Replace($Normalized, '[\u24D0-\u24E9]', {
+        param($Match) [string][char]([int][char]$Match.Value - 0x24D0 + 0x61)
+    })
+    $Normalized = [regex]::Replace($Normalized, '\uD83C[\uDD30-\uDD49]|\uD835[\uDC00-\uDC67]', {
+        param($Match)
+        $CodePoint = [char]::ConvertToUtf32($Match.Value, 0)
+        if ($CodePoint -ge 0x1F130) { return [string][char]($CodePoint - 0x1F130 + 0x41) }
+        if ($CodePoint -ge 0x1D44E) { return [string][char]($CodePoint - 0x1D44E + 0x61) }
+        if ($CodePoint -ge 0x1D434) { return [string][char]($CodePoint - 0x1D434 + 0x41) }
+        if ($CodePoint -ge 0x1D41A) { return [string][char]($CodePoint - 0x1D41A + 0x61) }
+        return [string][char]($CodePoint - 0x1D400 + 0x41)
+    })
+    foreach ($Pair in @(
+            @(0x2170, 'i'), @(0x2174, 'v'), @(0x2179, 'x'),
+            @(0x217C, 'l'), @(0x217D, 'c'), @(0x217E, 'd'),
+            @(0x217F, 'm'), @(0x210A, 'g'), @(0x210E, 'h'),
+            @(0x2139, 'i'), @(0x1D4D, 'g'), @(0x02B0, 'h'),
+            @(0x1D62, 'i'), @(0x1D57, 't'), @(0x1D58, 'u'),
+            @(0x1D47, 'b'), @(0x1D9C, 'c'), @(0x1D52, 'o'),
+            @(0x1D50, 'm'), @(0x02B7, 'w'))) {
+        $Normalized = $Normalized.Replace([string][char]$Pair[0], [string]$Pair[1])
+    }
+    $Normalized = [regex]::Replace($Normalized, '[\uFE00-\uFE0F]|\uDB40[\uDD00-\uDDEF]', '')
+    foreach ($Ignored in @([char]0x00AD, [char]0x200B, [char]0x2060, [char]0xFE0F, [char]0x034F,
+            [char]0x180B, [char]0x180C, [char]0x180D, [char]0x180F, [char]0x2064, [char]0xFEFF)) {
         $Normalized = $Normalized.Replace([string]$Ignored, "")
     }
     return $Normalized
@@ -246,6 +280,11 @@ if ($env:VIBE_ROUTER_BASE_URL) {
     # (a fullwidth uppercase letter states its case
     # only once normalized).
     $BaseNorm = (ConvertTo-IdnaNormalized $BaseNorm).ToLowerInvariant()
+    # Wave 162 batch C (install.sh parity): curl
+    # resolves a single or tripled scheme slash to
+    # the same host; collapse for judgement, and
+    # for the mirror base below alike.
+    $BaseNorm = $BaseNorm -replace '^(https?)://*', '$1://'
     if ($BaseNorm -match '^(https?)://([^/]*)(/.*)?$') {
         $BaseScheme = $Matches[1]
         $BaseAuthority = $Matches[2]
@@ -303,6 +342,7 @@ $BaseUrl = if ($env:VIBE_ROUTER_BASE_URL) { $env:VIBE_ROUTER_BASE_URL }
 # normalize it so it installs instead of dying as
 # a malformed authority.
 $BaseUrl = ConvertTo-IdnaNormalized $BaseUrl
+$BaseUrl = $BaseUrl -replace '^(?i)(https?)://*', '$1://'
 # A mirror base URL pasted with a trailing slash doubled
 # the separator in every download URL, which strict
 # static hosts 404 (wave 101 batch C). Strip trailing
