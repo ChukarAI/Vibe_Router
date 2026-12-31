@@ -648,7 +648,19 @@ fn judge_credentials_parallel(
             }
         }
         drop(tx);
-        let batch_deadline = std::time::Instant::now() + remaining;
+        // The pass deadline itself, not now + remaining
+        // (wave 165 batch B, the wave-164 residual):
+        // claiming a global slot can spend most of the
+        // remaining budget waiting for a concurrent
+        // compute's judges, and recomputing the recv
+        // bound after that wait stacked a second full
+        // budget behind it - the payload rode a judge
+        // spawned just inside its credential deadline
+        // for another whole deadline (plant: a 600ms
+        // pass returned at 1.001s). A verdict landing
+        // past the pass deadline reads Unavailable,
+        // exactly as a deadline miss always did.
+        let batch_deadline = started + deadline;
         let target = verdicts.len()
             + batch
                 .iter()
@@ -6006,6 +6018,59 @@ mod tests {
             peak <= 16,
             "judge threads capped globally across computes: peak {peak}"
         );
+    }
+
+    #[test]
+    fn credential_judging_deadline_not_stacked_by_claim_wait_wave165() {
+        // Wave 165 batch B (wave-164 residual): the
+        // global judge cap made a compute wait for a
+        // slot inside its deadline, but the batch recv
+        // bound was recomputed as now + remaining after
+        // that wait, so the claim wait and a full
+        // remaining recv stacked past the one payload
+        // credential deadline (wave 94): a slot freeing
+        // just inside the deadline spawned a judge whose
+        // cold wait the payload then rode for a second
+        // full budget. The recv bound is the pass
+        // deadline itself; a verdict landing past it
+        // reads Unavailable, exactly as a deadline miss.
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let holder_started = started.clone();
+        let holder = std::thread::spawn(move || {
+            let providers: Vec<String> = (0..16).map(|i| format!("hold{i}")).collect();
+            judge_credentials_parallel(providers, std::time::Duration::from_secs(5), move |_| {
+                holder_started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                CredentialServability::Servable
+            })
+        });
+        // Every global slot is held before the measured
+        // pass starts, so its claim must wait ~400ms.
+        let wait_started = std::time::Instant::now();
+        while started.load(std::sync::atomic::Ordering::Relaxed) < 16 {
+            assert!(
+                wait_started.elapsed() < std::time::Duration::from_secs(5),
+                "holder judges never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let pass_started = std::time::Instant::now();
+        let verdicts = judge_credentials_parallel(
+            vec!["late".to_string()],
+            std::time::Duration::from_millis(600),
+            |_| {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                CredentialServability::Servable
+            },
+        );
+        let elapsed = pass_started.elapsed();
+        assert_eq!(verdicts.len(), 1, "every provider answers a verdict");
+        assert!(
+            elapsed < std::time::Duration::from_millis(850),
+            "claim wait + recv must spend the one 600ms deadline, \
+             not stack a second budget behind it: {elapsed:?}"
+        );
+        let _ = holder.join();
     }
 
     #[test]
