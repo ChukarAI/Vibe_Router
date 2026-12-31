@@ -5979,4 +5979,69 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn paid_for_by_cancelled_suspension_and_friends_wave161() {
+        // Wave 161 batch A: the account-who-registered
+        // statement and the only-available-on-higher
+        // form matched no default text needle, so a
+        // 400 envelope stopped terminal and a 401/403/
+        // 429/5xx envelope booked generic auth/pacing
+        // at model scope, where their bare twins book
+        // the provider-scope account verdict and engage
+        // the sibling skip. A dead key paid for by its
+        // account booked that provider verdict instead
+        // of failing over past the one key. A cancelled
+        // suspension states nothing.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "account who registered this key is suspended",
+                "only available on higher plans",
+                "available only on a paid plan",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "key paid for by your account is revoked",
+            "key inside your account is revoked",
+            "account's api key is revoked",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_) | Outcome::FailoverNoCooldown { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+            if let Outcome::Fallback(_) = outcome {
+                assert_ne!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "account suspension has been cancelled",
+            "restriction on your account has been removed",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+    }
 }
