@@ -1951,6 +1951,7 @@ if _total is not None and len(_sides) == 1 \
 # or an unlisted catalog stays tolerated.
 CATALOG_IDS="[]"
 CATALOG_PRICES="{}"
+CATALOG_LIMITS="{}"
 CATALOG_CREATED=""
 served_in_catalog() { # headers in $HDRS
   CATALOG_IDS_VALUE="$CATALOG_IDS" python3 - "$HDRS" <<'PYEOF'
@@ -2035,6 +2036,63 @@ expected = (int(prompt) * price[0]
             + int(completion) * price[1]
             + 500000) // 1000000
 sys.exit(0 if int(cost) == expected else 1)
+PYEOF
+}
+
+# Wave 160 batch C: the token figures met the cost
+# and each other, but never the catalog limits they
+# served inside. A stated context_length bounds
+# prompt+completion and a stated max_output bounds
+# completion, yet a stub serving 5+1 tokens inside
+# a stated context of 5 (or 2 completion tokens
+# past a stated max_output of 1) scored 9/9 on
+# every surface. The served candidate's catalog
+# limits judge (the requested model's when no
+# served-model states); a cache HIT replays an
+# earlier serve and stays exempt like the priced
+# cost, and an absent limit/token figure stays
+# tolerated like every absent figure.
+context_fit_ok() { # $1 prompt $2 completion
+  CATALOG_LIMITS_VALUE="$CATALOG_LIMITS" PROOF_MODEL_VALUE="$MODEL" python3 - "$HDRS" "$1" "$2" <<'PYEOF'
+import json, os, sys
+try:
+    limits = json.loads(os.environ.get(
+        "CATALOG_LIMITS_VALUE") or "{}")
+    raw = open(sys.argv[1], encoding="utf-8",
+               errors="replace").read()
+except Exception:
+    sys.exit(0)
+if not limits:
+    sys.exit(0)
+served = None
+cache = None
+for line in raw.splitlines():
+    name, sep, value = line.partition(":")
+    if not sep:
+        continue
+    name = name.strip().lower()
+    if name == "x-vibe-router-served-model" \
+            and served is None:
+        served = value.strip()
+    if name == "x-vibe-router-cache" and cache is None:
+        cache = value.strip()
+if cache == "HIT":
+    sys.exit(0)
+key = served if served and served != "cache" \
+    else os.environ.get("PROOF_MODEL_VALUE")
+entry = limits.get(key)
+if not (isinstance(entry, list) and len(entry) == 2):
+    sys.exit(0)
+context, max_output = entry
+prompt, completion = sys.argv[2], sys.argv[3]
+if type(context) is int and prompt.isdigit() \
+        and completion.isdigit() \
+        and int(prompt) + int(completion) > context:
+    sys.exit(1)
+if type(max_output) is int and completion.isdigit() \
+        and int(completion) > max_output:
+    sys.exit(1)
+sys.exit(0)
 PYEOF
 }
 
@@ -2700,8 +2758,20 @@ else
       READY=False
     fi
   fi
+  # Wave 160 batch C: the always-stated assignment
+  # figures stated null scored 9/9 beside the judged
+  # ones - boss/code context_window (always numeric
+  # beside a present model, the documented default
+  # included), the code recommended_ticket_size,
+  # class, context_window_defaulted, refreshed_at,
+  # and the two top-level flags. A stated null is a
+  # claim the router never makes (wave 149 pattern);
+  # an absent field stays tolerated for older stubs,
+  # and debug/chat context_window null stays honest
+  # (unknown context states null there).
+  ASSIGN_STATED="$(printf '%s' "$BODY" | json_get "(lambda roles: isinstance(d,dict) and all(d.get(k) is not None for k in ('refreshed_at','offline_fallback_recommended','catalog_replay_pending') if k in d) and isinstance(roles,dict) and all(isinstance(v,dict) and ('class' not in v or (isinstance(v.get('class'),str) and bool(v.get('class').strip()))) and ('context_window_defaulted' not in v or type(v.get('context_window_defaulted')) is bool) and (r not in ('boss','code') or 'context_window' not in v or (type(v.get('context_window')) is int and v.get('context_window') > 0)) and (r != 'code' or 'recommended_ticket_size' not in v or (isinstance(v.get('recommended_ticket_size'),str) and bool(v.get('recommended_ticket_size').strip()))) for r,v in roles.items()))(d.get('roles') if isinstance(d,dict) else None)")"
   BODY_STAMP="$ASSIGN_REFRESHED"; BODY_STAMP_KIND="refresh"
-  [ "$READY" = True ] && [ "$ASSIGN_KEYS" = True ] && headers_ok application/json plain "$(printf '%s' "$BODY" | wc -c)" && pass "assignment all roles ready" || fail "assignment roles not all ready"
+  [ "$READY" = True ] && [ "$ASSIGN_KEYS" = True ] && [ "$ASSIGN_STATED" = True ] && headers_ok application/json plain "$(printf '%s' "$BODY" | wc -c)" && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
 
 # 3. Catalog counts: models, stated tier, stated latency.
@@ -3610,6 +3680,7 @@ except Exception:
 ')"
   CATALOG_IDS="$(printf '%s' "$BODY" | json_get "json.dumps([m['id'] for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str)]) if isinstance(d,dict) and isinstance(d.get('data'),list) else '[]'")"
   CATALOG_PRICES="$(printf '%s' "$BODY" | json_get "json.dumps({m['id']: [m['price_micros']['prompt'], m['price_micros']['completion']] for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str) and isinstance(m.get('price_micros'),dict) and type(m['price_micros'].get('prompt')) is int and type(m['price_micros'].get('completion')) is int}) if isinstance(d,dict) and isinstance(d.get('data'),list) else '{}'")"
+  CATALOG_LIMITS="$(printf '%s' "$BODY" | json_get "json.dumps({m['id']: [m.get('context_length') if type(m.get('context_length')) is int else None, m.get('max_output') if type(m.get('max_output')) is int else None] for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str) and (type(m.get('context_length')) is int or type(m.get('max_output')) is int)}) if isinstance(d,dict) and isinstance(d.get('data'),list) else '{}'")"
   CATALOG_CREATED="$(printf '%s' "$BODY" | json_get "next((m['created'] for m in d.get('data',[]) if isinstance(m,dict) and type(m.get('created')) is int), '') if isinstance(d,dict) and isinstance(d.get('data'),list) else ''")"
   BODY_STAMP="$(printf '%s' "$BODY" | json_get "max([m['observed_limit']['observed_at_ms'] // 1000 for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('observed_limit'),dict) and type(m['observed_limit'].get('observed_at_ms')) is int] or ['']) if isinstance(d,dict) and isinstance(d.get('data'),list) else ''")"
   BODY_STAMP_KIND="refresh"
@@ -3743,6 +3814,7 @@ if [ "$STATUS" = 200 ]; then
   fi
   COMP_CACHE_TOKENS="$(printf '%s' "$BODY" | json_get "sum(v for v in [d.get('usage',{}).get('cache_read_input_tokens'), d.get('usage',{}).get('cache_creation_input_tokens'), (d.get('usage',{}).get('prompt_tokens_details') or {}).get('cached_tokens') if isinstance(d.get('usage',{}).get('prompt_tokens_details'),dict) else None, (d.get('usage',{}).get('prompt_tokens_details') or {}).get('cache_write_tokens') if isinstance(d.get('usage',{}).get('prompt_tokens_details'),dict) else None] if type(v) is int) if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   priced_cost_ok "$COMP_PROMPT" "$COMP_COMPLETION" "$USAGE_COST" "$COST_HDR" "$COMP_CACHE_TOKENS" || COST_OK=0
+  context_fit_ok "$COMP_PROMPT" "$COMP_COMPLETION" || COST_OK=0
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
   if has_text "$CONTENT" && [ -n "$SERVED" ] && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | chat_usage_ok && served_in_catalog && headers_ok application/json chat "$(printf '%s' "$BODY" | wc -c)" && normalized_ok chat; then
@@ -3831,6 +3903,7 @@ if [ "$STATUS" = 200 ]; then
   COST_OK=1
   if [ -n "$RESP_COST_HDR" ] && [ -n "$RESP_COST" ] && [ "$RESP_COST" != None ] && [ "$RESP_COST_HDR" != "$RESP_COST" ]; then COST_OK=0; fi
   priced_cost_ok "$RESP_PROMPT" "$RESP_COMPLETION" "$RESP_COST" "$RESP_COST_HDR" "$RESP_CACHE_TOKENS" || COST_OK=0
+  context_fit_ok "$RESP_PROMPT" "$RESP_COMPLETION" || COST_OK=0
   has_text "$TEXT" && [ "$COST_OK" = 1 ] && [ "$RESP_MEET" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok responses && served_in_catalog && headers_ok application/json responses "$(printf '%s' "$BODY" | wc -c)" && normalized_ok responses && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
@@ -3882,6 +3955,7 @@ if [ "$STATUS" = 200 ]; then
   COST_OK=1
   if [ -n "$MSG_COST_HDR" ] && [ -n "$MSG_COST" ] && [ "$MSG_COST" != None ] && [ "$MSG_COST_HDR" != "$MSG_COST" ]; then COST_OK=0; fi
   priced_cost_ok "$MSG_PROMPT" "$MSG_COMPLETION" "$MSG_COST" "$MSG_COST_HDR" "$MSG_CACHE_TOKENS" || COST_OK=0
+  context_fit_ok "$MSG_PROMPT" "$MSG_COMPLETION" || COST_OK=0
   has_text "$TEXT" && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | constructed_keys_ok messages && served_in_catalog && headers_ok application/json messages "$(printf '%s' "$BODY" | wc -c)" && normalized_ok messages && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
@@ -4481,6 +4555,7 @@ case "$STREAM_VERDICT" in
   *) STREAM_BODY_COST="" ;;
 esac
 priced_cost_ok "$STREAM_PROMPT" "$STREAM_COMPLETION" "$STREAM_BODY_COST" "$STREAM_COST_HDR" "$STREAM_CACHE_TOKENS" || STREAM_MEET=0
+context_fit_ok "$STREAM_PROMPT" "$STREAM_COMPLETION" || STREAM_MEET=0
 if [ "$STREAM_CURL" -ne 0 ]; then
   fail "stream curl exit=$STREAM_CURL status=${STREAM_STATUS:-000} verdict=${STREAM_VERDICT:-?} (timeout/transport failure is not a pass)"
 elif [ "$STREAM_STATUS" != 200 ]; then
@@ -4517,7 +4592,7 @@ else
   # the successful completion's row — a row stating
   # status 500 / error_code beside the id PASSed,
   # proving a failure was recorded, not the proof.
-  if [ "$USTATUS" = 200 ] && headers_ok application/json plain "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" COMP_CREATED_VALUE="$COMP_CREATED" COMP_LATENCY_VALUE="$COMP_LATENCY" COMP_ELAPSED_VALUE="$COMP_ELAPSED" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_PRICES_VALUE="$CATALOG_PRICES" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
+  if [ "$USTATUS" = 200 ] && headers_ok application/json plain "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" COMP_CREATED_VALUE="$COMP_CREATED" COMP_LATENCY_VALUE="$COMP_LATENCY" COMP_ELAPSED_VALUE="$COMP_ELAPSED" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_PRICES_VALUE="$CATALOG_PRICES" CATALOG_LIMITS_VALUE="$CATALOG_LIMITS" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
 import json, os, sys, time
 want = os.environ["REQ_ID_VALUE"]
 def strict_object(pairs):
@@ -4963,6 +5038,33 @@ def clean_row(r):
                     + r["completion_tokens"] * _price[1]
                     + 500000) // 1000000):
             return False
+    # Wave 160 batch C (usage-row twin): the row
+    # token figures meet the served entry stated
+    # context_length / max_output like every other
+    # surface; a cache row replays an earlier serve
+    # and stays exempt.
+    if r.get("cached") is not True:
+        try:
+            _limits = json.loads(os.environ.get(
+                "CATALOG_LIMITS_VALUE") or "{}")
+        except Exception:
+            _limits = {}
+        _lkey = r.get("served_model") or os.environ.get(
+            "COMP_SERVED_MODEL_VALUE") or os.environ.get(
+            "PROOF_MODEL_VALUE")
+        _entry = _limits.get(_lkey)
+        if isinstance(_entry, list) and len(_entry) == 2:
+            _context, _max_output = _entry
+            if type(_context) is int \
+                    and type(r.get("prompt_tokens")) is int \
+                    and type(r.get("completion_tokens")) is int \
+                    and r["prompt_tokens"] \
+                    + r["completion_tokens"] > _context:
+                return False
+            if type(_max_output) is int \
+                    and type(r.get("completion_tokens")) is int \
+                    and r["completion_tokens"] > _max_output:
+                return False
     if r.get("combo_strategy") not in (None, "round_robin"):
         return False
     if r.get("sticky_limit") is not None and not (

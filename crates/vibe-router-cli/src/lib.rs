@@ -22733,6 +22733,269 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status
     }
 
     #[test]
+    fn first_touch_wave160_proof_context_fit_assignment_nulls_demo_usage_installer_idna() {
+        // Wave 160 batch C: the cost figure met the
+        // catalog price (wave 159), but the token
+        // figures never met the catalog limits they
+        // served inside: prompt+completion past the
+        // served entry's stated context_length, or
+        // completion past its max_output, scored 9/9
+        // on every surface. The assignment twin: the
+        // always-stated figures stated null (boss/code
+        // context_window, which the router always
+        // states numeric beside a present model; the
+        // code ticket; class; context_window_defaulted;
+        // refreshed_at) scored 9/9 beside the judged
+        // figures. The demo twin: the mock usage is
+        // exact (prompt 12, completion 9 words, total
+        // 21; embeddings 3/3), yet no beat asserted it,
+        // so a usage-mangling router completed the
+        // demo. The installer twin: a Unicode IDNA
+        // dot / fullwidth host (github。com,
+        // ｇｉｔｈｕｂ.com) is github.com to curl's
+        // IDNA mapping, so that spelling of the
+        // explicit GitHub v0.1.0 base evaded the
+        // by-name refusal and downloaded.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave160");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; wfmt=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; -w) wfmt=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+now=$(date +%s); start=$((now - 60))
+boss='{"model":"m","status":"ready","class":"flagship","context_window":128000,"context_window_defaulted":false,"readiness":{"basis":"observed_success"}}'
+code='{"model":"m","status":"ready","class":"coder","context_window":128000,"context_window_defaulted":false,"recommended_ticket_size":"M","readiness":{"basis":"observed_success"}}'
+role='{"model":"m","status":"ready","class":"fast","context_window":128000,"context_window_defaulted":false,"readiness":{"basis":"observed_success"}}'
+refreshed=""
+case "$PROOF_STUB_MODE" in
+  assign_boss_context_null)
+    boss='{"model":"m","status":"ready","class":"flagship","context_window":null,"context_window_defaulted":false,"readiness":{"basis":"observed_success"}}' ;;
+  assign_code_ticket_null)
+    code='{"model":"m","status":"ready","class":"coder","context_window":128000,"context_window_defaulted":false,"recommended_ticket_size":null,"readiness":{"basis":"observed_success"}}' ;;
+  assign_class_null)
+    boss='{"model":"m","status":"ready","class":null,"context_window":128000,"context_window_defaulted":false,"readiness":{"basis":"observed_success"}}' ;;
+  assign_defaulted_null)
+    boss='{"model":"m","status":"ready","class":"flagship","context_window":128000,"context_window_defaulted":null,"readiness":{"basis":"observed_success"}}' ;;
+  assign_refreshed_null) refreshed=',"refreshed_at":null' ;;
+esac
+assign="{\"roles\":{\"boss\":$boss,\"code\":$code,\"debug\":$role,\"chat\":$role}$refreshed}"
+limits='"context_length":128000,"max_output":4096,'
+case "$PROOF_STUB_MODE" in
+  context_completion) limits='"context_length":5,' ;;
+  context_responses|context_messages|context_stream|context_usage) limits='"context_length":6,' ;;
+  max_output_completion) limits='"max_output":1,' ;;
+esac
+price='"free":false,"price_micros":{"prompt":1000000,"completion":2000000}'
+models="{\"object\":\"list\",\"data\":[{\"id\":\"m\",\"object\":\"model\",\"tier\":\"strong\",\"latency_p50_ms\":1,$limits$price},{\"id\":\"stub/m\",\"object\":\"model\",\"tier\":\"strong\",\"latency_p50_ms\":1,$limits$price}]}"
+cp=5; cc=1; ccost=7; rp=5; rcost=7; mp=5; mcost=7; sp=5; scost=7
+up=5; uc=1; ucost=7; uest=""
+case "$PROOF_STUB_MODE" in
+  context_responses) rp=6; rcost=8 ;;
+  context_messages) mp=6; mcost=8 ;;
+  context_stream) sp=6; scost=8 ;;
+  context_usage) up=6; ucost=8; ccost=absent; uest=',"usage_estimated":true' ;;
+  max_output_completion) cc=2; ccost=9; uc=2; ucost=9 ;;
+esac
+cost_block() {
+  case "$1" in
+    absent) printf '' ;;
+    *) printf ',"cost_micros":%s,"cost":0.00000%s' "$1" "$1" ;;
+  esac
+}
+ctotal=$((cp + cc)); rtotal=$((rp + 1)); stotal=$((sp + 1))
+completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$cp,\"completion_tokens\":$cc,\"total_tokens\":$ctotal$(cost_block $ccost)}}"
+responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$now,\"completed_at\":$now,\"model\":\"m\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":\"OK\",\"usage\":{\"input_tokens\":$rp,\"output_tokens\":1,\"total_tokens\":$rtotal$(cost_block $rcost)}}"
+messages="{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"content\":[{\"type\":\"text\",\"text\":\"OK\"}],\"usage\":{\"input_tokens\":$mp,\"output_tokens\":1$(cost_block $mcost)}}"
+health_live='{"status":"ok"}'
+health_ready="{\"status\":\"ok\",\"started_at_unix\":$start}"
+usage="{\"rows\":[{\"request_id\":\"req-1\",\"status\":200,\"error_code\":null,\"requested_model\":\"m\",\"served_model\":\"stub/m\",\"operation\":\"chat\",\"provider\":\"stub\",\"prompt_tokens\":$up,\"completion_tokens\":$uc,\"cost_micros\":$ucost$uest}]}"
+stream="data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":$now,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$sp,\"completion_tokens\":1,\"total_tokens\":$stotal$(cost_block $scost)}}
+
+data: [DONE]
+
+"
+rid="req-1"; surface=plain; cost_hdr=""
+case "$url" in
+  */v1/responses) rid="req-2"; surface=responses; cost_hdr=$rcost ;;
+  */v1/messages) rid="req-3"; surface=messages; cost_hdr=$mcost ;;
+  */v1/chat/completions) case "$body" in *stream*) rid="req-4"; surface=stream ;; *) surface=chat; cost_hdr=$ccost ;; esac ;;
+esac
+ctype='application/json'
+[ "$surface" = stream ] && ctype='text/event-stream'
+extra=""
+if [ "$surface" != plain ]; then
+  extra="x-vibe-router-served-model: stub/m\r\nx-vr-served-model: stub/m\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\nx-vibe-router-cache: MISS\r\nx-vr-cache: MISS\r\nx-vibe-router-latency-ms: 1\r\nx-vr-latency-ms: 1\r\n"
+  if [ -n "$cost_hdr" ] && [ "$cost_hdr" != absent ]; then
+    extra="${extra}x-vibe-router-cost-micros: $cost_hdr\r\nx-vr-cost-micros: $cost_hdr\r\n"
+  fi
+fi
+if [ -n "$hdrs" ]; then
+  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: %s\r\nx-request-id: %s\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra\r\n" "$ctype" "$rid" "$rid" > "$hdrs"
+fi
+case "$url" in
+  */health/live) out=$health_live;;
+  */health/ready) out=$health_ready;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+status_out='200'
+case "$wfmt" in *time_total*) status_out='200 0.001';; esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status_out"; else printf '%s\n%s' "$out" "$status_out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest_limits");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest context-fit proof still passes 9/9: {text}"
+        );
+        for (mode, fail) in [
+            ("context_completion", "FAIL completion"),
+            ("context_responses", "FAIL responses"),
+            ("context_messages", "FAIL messages"),
+            ("context_stream", "FAIL stream"),
+            ("context_usage", "FAIL usage row"),
+            ("max_output_completion", "FAIL completion"),
+            ("assign_boss_context_null", "FAIL assignment"),
+            ("assign_code_ticket_null", "FAIL assignment"),
+            ("assign_class_null", "FAIL assignment"),
+            ("assign_defaulted_null", "FAIL assignment"),
+            ("assign_refreshed_null", "FAIL assignment"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(fail),
+                "{mode} must fail with \"{fail}\": {text}"
+            );
+        }
+        // Installer twin: a Unicode IDNA dot or a
+        // fullwidth host is github.com to curl, so
+        // that spelling refuses by name pre-download.
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_installer = |base: &str| {
+            std::fs::remove_file(&log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        ibin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            (
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                log.exists(),
+            )
+        };
+        for base in [
+            "https://github\u{3002}com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github\u{ff0e}com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github\u{ff61}com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://www\u{3002}github\u{3002}com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://\u{ff47}\u{ff49}\u{ff54}\u{ff48}\u{ff55}\u{ff42}.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github%E3%80%82com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+        ] {
+            let (text, downloaded) = run_installer(base);
+            assert!(
+                text.contains("v0.1.0 predates the installer assets") && !downloaded,
+                "installer base {base} must refuse v0.1.0 pre-download: {text}"
+            );
+        }
+        // A genuine mirror base still downloads, the
+        // Unicode-dot spelling included.
+        let (text, downloaded) = run_installer(
+            "https://mirror\u{3002}example/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+        );
+        assert!(
+            downloaded && !text.contains("predates the installer assets"),
+            "mirror base still installs: {text}"
+        );
+        // install.ps1 twin (static: no PowerShell here).
+        let ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            ps1.contains("\\u3002") && ps1.contains("\\uff0e"),
+            "install.ps1 normalizes Unicode IDNA dots"
+        );
+        // demo.sh twin (static): the mock usage is
+        // exact and every inference beat asserts it.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.matches("exact mock usage").count() >= 4,
+            "demo beats assert exact mock usage"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn docker_fresh_start_entrypoint_creates_open_default_config() {
         // Wave 80 batch C: the documented fresh Docker run
         // exited — the image passed an explicit

@@ -800,6 +800,13 @@ if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
   # A percent-decoded letter (%43 = C) states its
   # case after the first lowering; lower again.
   base_norm="$(printf '%s' "$base_decoded$base_rest" | tr '[:upper:]' '[:lower:]')"
+  # Wave 160 batch C: curl/IDNA maps the Unicode dots
+  # U+3002/U+FF0E/U+FF61 to "." and fullwidth host
+  # letters to ASCII, so github<dot>com spelled with
+  # them is the same GitHub asset and evaded the
+  # refusal; normalize for judgement only (the real
+  # base_url is untouched, a mirror still downloads).
+  base_norm="$(printf '%s' "$base_norm" | sed -e 's/。/./g' -e 's/．/./g' -e 's/｡/./g' -e 's/ｇｉｔｈｕｂ/github/g')"
   case "$base_norm" in
     http://*|https://*)
       base_scheme="${base_norm%%://*}"
@@ -876,6 +883,11 @@ if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
 fi
 
 base_url="${VIBE_ROUTER_BASE_URL:-https://github.com/${REPO}/releases/download/v${version}}"
+# Wave 160 batch C: an IDNA-spelled mirror base
+# (Unicode dots / fullwidth host) is the same host
+# to curl; normalize it so it installs instead of
+# dying as a malformed authority.
+base_url="$(printf '%s' "$base_url" | sed -e 's/。/./g' -e 's/．/./g' -e 's/｡/./g' -e 's/ｇｉｔｈｕｂ/github/g')"
 # A mirror base URL pasted with a trailing slash (the
 # natural spelling) doubled the separator in every
 # download URL (`...//vibe-router-...tar.gz`), which

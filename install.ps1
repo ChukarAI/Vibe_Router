@@ -215,6 +215,11 @@ if ($env:VIBE_ROUTER_BASE_URL) {
     $BaseNorm = $env:VIBE_ROUTER_BASE_URL.ToLowerInvariant().Replace('\', '/')
     $BaseNorm = ($BaseNorm -split '[?#]')[0]
     try { $BaseNorm = [uri]::UnescapeDataString($BaseNorm).ToLowerInvariant() } catch { }
+    # Wave 160 batch C (install.sh parity): IDNA maps
+    # the Unicode dots and fullwidth host letters to
+    # the same GitHub asset; normalize for judgement.
+    # (\u3002 \uff0e \uff61 dots, fullwidth github)
+    $BaseNorm = $BaseNorm.Replace("。", ".").Replace("．", ".").Replace("｡", ".").Replace("ｇｉｔｈｕｂ", "github")
     if ($BaseNorm -match '^(https?)://([^/]*)(/.*)?$') {
         $BaseScheme = $Matches[1]
         $BaseAuthority = $Matches[2]

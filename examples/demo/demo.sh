@@ -1972,6 +1972,20 @@ print(content)'
 # the demo claiming failover and cache honesty.
 # Every completion beat now judges the text the
 # mock that served it actually states.
+# Wave 160 batch C: the mock usage is exact
+# (prompt 12, completion 9 words, total 21) but no
+# beat asserted it, so inflated usage completed
+# the demo beside the exact content.
+assert_exact_mock_usage() { # $1 = body
+    printf '%s' "$1" | python3 -c '
+import json, sys
+usage = json.load(sys.stdin).get("usage") or {}
+assert (usage.get("prompt_tokens"),
+        usage.get("completion_tokens"),
+        usage.get("total_tokens")) == (12, 9, 21), usage
+' || fail "completion usage is not the exact mock usage (12/9/21)"
+}
+
 assert_content() { # $1 = body, $2 = expected substring, $3 = requested model
     _content="$(printf '%s' "$1" | DEMO_EXPECT_MODEL="${3:-}" content_of)" || fail "completion content is not a clean string completion (error/terminal verdict or non-string content)"
     case "$_content" in
@@ -1985,6 +1999,7 @@ BODY="$(completion demo "$HDRS")"
 echo "  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 echo "  content:  $(printf '%s' "$BODY" | content_of)"
 assert_content "$BODY" "mock-backup" demo
+assert_exact_mock_usage "$BODY" # exact mock usage
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected failover to mock-backup"
 [ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected served-model mock-backup/demo-model"
 assert_ctype application/json
@@ -1996,6 +2011,7 @@ beat "6. Same combo request again: still MISS, by design"
 BODY="$(completion demo "$HDRS")"
 echo "  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
 assert_content "$BODY" "mock-backup" demo
+assert_exact_mock_usage "$BODY" # exact mock usage
 # Wave 133 batch C: this beat printed the provider
 # without asserting it and never judged the cost
 # header, so a banana provider or a priced cost on
@@ -2014,6 +2030,7 @@ beat "7. Direct provider model twice: MISS, then cache HIT"
 BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  first:  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
 assert_content "$BODY" "mock-backup" mock-backup/demo-model
+assert_exact_mock_usage "$BODY" # exact mock usage
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected direct serve by mock-backup"
 [ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected served-model mock-backup/demo-model"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "first direct request should MISS"
@@ -2025,6 +2042,7 @@ BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  second: provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 echo "  content:  $(printf '%s' "$BODY" | content_of)"
 assert_content "$BODY" "mock-backup" mock-backup/demo-model
+assert_exact_mock_usage "$BODY" # exact mock usage
 [ "$(header provider "$HDRS")" = "cache" ] || fail "expected cache serve to state provider cache"
 [ "$(header cache "$HDRS")" = "HIT" ] || fail "repeat direct request should HIT the cache"
 assert_failovers 0
@@ -2564,6 +2582,7 @@ for i in 1 2 3 4; do
     [ "$(header cache "$HDRS")" = "MISS" ] || fail "distinct prompts must not cache-hit during the rotation beat"
     assert_failovers 0
     assert_content "$BODY" "$(header provider "$HDRS")" demo-round-robin
+    assert_exact_mock_usage "$BODY" # exact mock usage
     assert_ctype application/json
     assert_headers_clean chat
     assert_cost_zero
