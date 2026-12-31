@@ -38,7 +38,7 @@ use crate::sse;
 use crate::sse::inject_usage_cost;
 use crate::state::{
     declared_body_weight_units, purge_around_publish, AppState, InferenceIdentity, PerKeyGate,
-    RequestPermit, MAX_REQUEST_BODY_BYTES,
+    RequestPermit, RequestPermitSettleHandle, MAX_REQUEST_BODY_BYTES,
 };
 
 /// Extract the bearer token from an Authorization header value (case-insensitive).
@@ -526,10 +526,18 @@ where
         return Err(StrictJsonError::MissingContentType);
     }
     let deadline = state.body_read_timeout();
+    // Wave 161 batch B: refund the permit's
+    // unknown-length charge to the actual collected
+    // length (collection ran under the full charge).
+    // Admin surfaces carry no permit handle; no-op there.
+    let settle = req.extensions().get::<RequestPermitSettleHandle>().cloned();
     let bytes = tokio::time::timeout(deadline, axum::body::Bytes::from_request(req, state))
         .await
         .map_err(|_| StrictJsonError::Timeout(deadline))?
         .map_err(|_| StrictJsonError::TooLarge)?;
+    if let Some(settle) = settle {
+        settle.settle_actual_body(bytes.len());
+    }
     // One leading UTF-8 BOM is ignored (wave 113 batch
     // C): RFC 8259 parsers may ignore it, Windows tooling
     // (PowerShell 5.1 file output, curl.exe --data @file)
@@ -1017,7 +1025,7 @@ impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
 pub struct InferencePermit(pub RequestPermit);
 
 fn acquire_request_permit(
-    parts: &Parts,
+    parts: &mut Parts,
     state: &Arc<AppState>,
 ) -> Result<RequestPermit, RouterError> {
     let weight = declared_body_weight_units(
@@ -1077,7 +1085,12 @@ fn acquire_request_permit(
         }
     }
     record(gate);
-    Ok(RequestPermit::new(global, per_key))
+    let permit = RequestPermit::new(global, per_key);
+    // Wave 161 batch B: the body extractor settles the
+    // unknown-length charge to the actual collected
+    // length through this handle (see `strict_json`).
+    parts.extensions.insert(permit.settle_handle());
+    Ok(permit)
 }
 
 #[async_trait]
@@ -9586,6 +9599,10 @@ async fn side_multipart(
         }
         Ok(Ok(bytes)) => bytes,
     };
+    // Wave 161 batch B: settle the unknown-length
+    // charge to the actual collected length, as the
+    // JSON ingress does in `strict_json`.
+    permit.settle_actual_body(bytes.len());
     let parts = match parse_multipart(&bytes, &boundary) {
         Ok(parts) => parts,
         Err(message) => return side_bad_request(message),

@@ -2897,12 +2897,37 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                             // Stamp before loading: if the file changes
                             // again during the load, the next tick's stamp
                             // differs from the recorded one and reloads.
-                            let stamp = ConfigStamp::read(Path::new(&path));
+                            // Wave 161 batch B (wave-160 residual):
+                            // the stamp read+hash, the config load,
+                            // and the secret-mode stat poll ran
+                            // synchronously on this tokio worker
+                            // every tick, so a wedged filesystem
+                            // or a cap-sized config stalled every
+                            // task on the worker. They run on the
+                            // blocking pool; a panicking job
+                            // re-panics into contain_panic exactly
+                            // as the inline call did.
+                            let stamp = {
+                                let stamp_path = path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    ConfigStamp::read(Path::new(&stamp_path))
+                                })
+                                .await
+                                .expect("config stamp task panicked")
+                            };
                             if watcher.should_attempt(&stamp) {
                                 // The stamp is recorded only on success: a failed
                                 // load/swap retries next tick (the file may have
                                 // been caught mid-write), warning once per stamp.
-                                match vibe_router_config::AppConfig::load(&path) {
+                                let loaded = {
+                                    let load_path = path.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        vibe_router_config::AppConfig::load(&load_path)
+                                    })
+                                    .await
+                                    .expect("config load task panicked")
+                                };
+                                match loaded {
                                     Ok(mut fresh) => {
                                         // Same {{PORTABLE_ROOT}} expansion the
                                         // startup load got, so the reload compares
@@ -2967,10 +2992,18 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                                 {
                                                     tracing::warn!("{warning}");
                                                 }
-                                                let warnings = secret_permission_warnings(
-                                                    &fresh,
-                                                    Some(Path::new(&path)),
-                                                );
+                                                let warnings = {
+                                                    let fresh = fresh.clone();
+                                                    let warn_path = path.clone();
+                                                    tokio::task::spawn_blocking(move || {
+                                                        secret_permission_warnings(
+                                                            &fresh,
+                                                            Some(Path::new(&warn_path)),
+                                                        )
+                                                    })
+                                                    .await
+                                                    .expect("secret-mode task panicked")
+                                                };
                                                 emit_secret_permission_warnings(&warnings);
                                                 // The secret-mode poll
                                                 // below judges the new
@@ -3013,10 +3046,18 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                             // the config changed, judge the
                             // config/secret file modes and
                             // warn once per new exposure.
-                            let current = secret_permission_warnings_for_refs(
-                                &secret_refs,
-                                Some(Path::new(&path)),
-                            );
+                            let current = {
+                                let refs = secret_refs.clone();
+                                let warn_path = path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    secret_permission_warnings_for_refs(
+                                        &refs,
+                                        Some(Path::new(&warn_path)),
+                                    )
+                                })
+                                .await
+                                .expect("secret-mode poll task panicked")
+                            };
                             emit_secret_permission_warnings(&new_secret_warnings(
                                 &mut warned_secret_warnings,
                                 current,

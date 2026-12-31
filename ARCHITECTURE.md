@@ -324,7 +324,11 @@ request's `Content-Length` (rounded up to 64 KiB units,
 capped at the 32 MiB body limit; no usable length — chunked
 transfer — is charged the full 32 MiB body limit, since a
 chunked body may be max-size) in the same extractor, before
-the body is read, and the charge is held and released with
+the body is read; once collected, an unknown-length charge
+settles to the actual body length (collection ran under the
+full charge), so small chunked bodies stay count-bound for
+the upstream wait exactly like declared-length ones. The
+charge is held and released with
 the permit: completion, error return, stream end, and client
 disconnect all drop it. Small requests stay count-bound
 exactly as before — the profile budgets hold the full profile

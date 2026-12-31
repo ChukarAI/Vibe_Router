@@ -177,8 +177,10 @@ auto_combos = true
 # charged its Content-Length (64 KiB rounding, capped at the
 # 32 MiB body limit; no usable length = charged the full
 # 32 MiB, since a chunked body may be max-size)
-# before its body is read, held until the response stream
-# ends. Small requests stay count-bound: the profile budgets
+# before its body is read; an unknown-length charge settles
+# to the actual length once collected, then is held until
+# the response stream ends. Small requests stay count-bound:
+# the profile budgets
 # hold the full request count at a 2 MiB average body. A
 # lone request is always admitted, even over the whole
 # budget. Omit to defer to the hardware profile (VPS 64,

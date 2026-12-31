@@ -17,7 +17,7 @@
 //! world, not about the config file.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -307,8 +307,11 @@ pub struct AppState {
     /// handlers validate against. Admin handlers queue
     /// on it for at most one admin bound, then answer
     /// retryable 503 (wave 156 batch B); hot reload
-    /// waits unbounded, as it has no caller to answer.
-    pub admin_mutations: tokio::sync::Mutex<()>,
+    /// waits six admin bounds, then defers to its next
+    /// tick (wave 160 batch B).
+    /// `Arc` so the hot-reload swap can hold an owned
+    /// guard on its dedicated thread (wave 161 batch B).
+    pub admin_mutations: Arc<tokio::sync::Mutex<()>>,
     /// Bound for one admin mutation's storage work
     /// (wave 154 batch B): a field so tests can shrink
     /// it, like the flight caps. Production is
@@ -492,6 +495,17 @@ pub(crate) const BODY_WEIGHT_UNIT_BYTES: usize = 64 * 1024;
 /// length the body may be max-size, so it is charged so;
 /// the lone-request rule still admits one against any
 /// budget, and declared-length traffic is unchanged.
+/// Wave 161 batch B: that full charge held for the whole
+/// request, so two small chunked bodies exhausted the
+/// VPS byte budget and a third small chunked request
+/// answered 503 beside an idle budget for its entire
+/// upstream wait. The charge now settles to the actual
+/// collected length once the body is read
+/// ([`RequestPermit::settle_actual_body`]): collection
+/// still runs under the full charge (the memory bound
+/// wave 160 closed), and the settled charge is exactly
+/// what the same body would have been charged had it
+/// declared its length.
 pub(crate) const UNKNOWN_BODY_WEIGHT_BYTES: usize = MAX_REQUEST_BODY_BYTES;
 
 /// Byte-gate charge, in [`BODY_WEIGHT_UNIT_BYTES`] units, for a
@@ -592,8 +606,51 @@ struct ConcurrencyInner {
 /// headers are sent; for connections it is moved into the
 /// connection task and held until the connection closes.
 pub struct ConcurrencyPermit {
+    charge: Arc<PermitCharge>,
+}
+
+/// One permit's byte charge, shared between the permit
+/// and its settle handle (wave 161 batch B): the body
+/// extractor that learns the actual collected length is
+/// not the extractor that took the permit, so the
+/// refund travels through a handle cloned into the
+/// request extensions. `released` flips under the gate
+/// lock in `Drop`, so a settle racing or following the
+/// release can never refund another permit's charge.
+struct PermitCharge {
     gate: Arc<ConcurrencyGate>,
-    weight_units: usize,
+    weight_units: AtomicUsize,
+    released: AtomicBool,
+}
+
+impl PermitCharge {
+    /// Refund the charge down to `actual_bytes`' weight
+    /// (never up: a declared length is the wire truth,
+    /// and an unknown-length body was charged the cap).
+    /// No-op once the permit has been released.
+    fn settle_actual_body(&self, actual_bytes: usize) {
+        let actual_units = actual_bytes.div_ceil(BODY_WEIGHT_UNIT_BYTES).max(1);
+        let mut inner = self.gate.inner.lock();
+        if self.released.load(Ordering::Relaxed) {
+            return;
+        }
+        let held = self.weight_units.load(Ordering::Relaxed);
+        if actual_units < held {
+            inner.held_weight_units -= held - actual_units;
+            self.weight_units.store(actual_units, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Settle handle for one [`ConcurrencyPermit`] (wave 161
+/// batch B, see [`PermitCharge`]).
+#[derive(Clone)]
+pub(crate) struct PermitSettleHandle(Arc<PermitCharge>);
+
+impl PermitSettleHandle {
+    pub(crate) fn settle_actual_body(&self, actual_bytes: usize) {
+        self.0.settle_actual_body(actual_bytes);
+    }
 }
 
 impl std::fmt::Debug for ConcurrencyPermit {
@@ -602,11 +659,22 @@ impl std::fmt::Debug for ConcurrencyPermit {
     }
 }
 
+impl ConcurrencyPermit {
+    fn settle_handle(&self) -> PermitSettleHandle {
+        PermitSettleHandle(self.charge.clone())
+    }
+
+    fn settle_actual_body(&self, actual_bytes: usize) {
+        self.charge.settle_actual_body(actual_bytes);
+    }
+}
+
 impl Drop for ConcurrencyPermit {
     fn drop(&mut self) {
-        let mut inner = self.gate.inner.lock();
+        let mut inner = self.charge.gate.inner.lock();
+        self.charge.released.store(true, Ordering::Relaxed);
         inner.in_flight -= 1;
-        inner.held_weight_units -= self.weight_units;
+        inner.held_weight_units -= self.charge.weight_units.load(Ordering::Relaxed);
     }
 }
 
@@ -616,15 +684,51 @@ impl Drop for ConcurrencyPermit {
 /// stream relay/outcome task for streaming, dropped at return
 /// otherwise — releasing both dimensions together.
 pub struct RequestPermit {
-    _global: ConcurrencyPermit,
-    _per_key: Option<ConcurrencyPermit>,
+    global: ConcurrencyPermit,
+    per_key: Option<ConcurrencyPermit>,
+}
+
+/// Settle handle for both of a [`RequestPermit`]'s
+/// charges (wave 161 batch B): cloned into the request
+/// extensions by the permit extractor so the body
+/// extractor can refund the unknown-length charge to
+/// the actual collected length.
+#[derive(Clone)]
+pub(crate) struct RequestPermitSettleHandle {
+    global: PermitSettleHandle,
+    per_key: Option<PermitSettleHandle>,
+}
+
+impl RequestPermitSettleHandle {
+    pub(crate) fn settle_actual_body(&self, actual_bytes: usize) {
+        self.global.settle_actual_body(actual_bytes);
+        if let Some(per_key) = &self.per_key {
+            per_key.settle_actual_body(actual_bytes);
+        }
+    }
 }
 
 impl RequestPermit {
     pub fn new(global: ConcurrencyPermit, per_key: Option<ConcurrencyPermit>) -> Self {
-        Self {
-            _global: global,
-            _per_key: per_key,
+        Self { global, per_key }
+    }
+
+    pub(crate) fn settle_handle(&self) -> RequestPermitSettleHandle {
+        RequestPermitSettleHandle {
+            global: self.global.settle_handle(),
+            per_key: self.per_key.as_ref().map(|p| p.settle_handle()),
+        }
+    }
+
+    /// Refund both charges to the actual collected body
+    /// length (wave 161 batch B; see
+    /// [`UNKNOWN_BODY_WEIGHT_BYTES`]). Multipart ingress
+    /// holds the permit itself, so it settles directly;
+    /// JSON ingress settles through the extension handle.
+    pub(crate) fn settle_actual_body(&self, actual_bytes: usize) {
+        self.global.settle_actual_body(actual_bytes);
+        if let Some(per_key) = &self.per_key {
+            per_key.settle_actual_body(actual_bytes);
         }
     }
 }
@@ -710,8 +814,11 @@ impl ConcurrencyGate {
             inner.in_flight += 1;
             inner.held_weight_units += weight_units;
             Ok(ConcurrencyPermit {
-                gate: self.clone(),
-                weight_units,
+                charge: Arc::new(PermitCharge {
+                    gate: self.clone(),
+                    weight_units: AtomicUsize::new(weight_units),
+                    released: AtomicBool::new(false),
+                }),
             })
         } else {
             self.rejected.fetch_add(1, Ordering::Relaxed);
@@ -4713,7 +4820,7 @@ impl AppState {
             deferred_records: Arc::new(tokio::sync::Semaphore::new(MAX_DEFERRED_RECORDS)),
             deferred_records_dropped: AtomicU64::new(0),
             failed_auth: FailedAuthAtomics::default(),
-            admin_mutations: tokio::sync::Mutex::new(()),
+            admin_mutations: Arc::new(tokio::sync::Mutex::new(())),
             admin_store_timeout: STORAGE_READ_TIMEOUT,
             started_at_unix: now_unix_secs().max(0) as u64,
             draining: AtomicBool::new(false),
@@ -6530,7 +6637,7 @@ impl AppState {
     /// locks ever waits on `admin_mutations`, so this cannot
     /// deadlock; the cost is a reload delayed by an in-flight
     /// admin mutation (bounded by its DNS/storage awaits).
-    pub async fn swap_config_serialized(&self, cfg: &AppConfig) -> Result<(), String> {
+    pub async fn swap_config_serialized(self: &Arc<Self>, cfg: &AppConfig) -> Result<(), String> {
         // Bounded wait (wave 160 batch B): holders are
         // bounded (shared deadline plus grace) and queued
         // admin waiters time out and drop, so a healthy
@@ -6540,14 +6647,34 @@ impl AppState {
         // secret-mode poll) forever. Answer an error; the
         // watcher retries next tick and re-queues.
         let bound = self.admin_store_timeout.saturating_mul(6);
-        let _mutation = tokio::time::timeout(bound, self.admin_mutations.lock())
-            .await
+        let mutation =
+            tokio::time::timeout(bound, self.admin_mutations.clone().lock_owned())
+                .await
             .map_err(|_| {
                 format!(
                     "config reload deferred: an admin mutation still holds                      the lock after {bound:?}; retrying next poll"
                 )
             })?;
-        self.swap_config(cfg)
+        // Synchronous segment off the worker (wave 161
+        // batch B, the wave-160 residual): the swap
+        // segment (auth re-resolution, router build,
+        // registry reload, cache purge, affinity eviction)
+        // ran on the watcher's tokio worker, so a swap
+        // parked on a contended lock or chewing a
+        // catalog-sized reload stalled every task on that
+        // worker. It now runs on a dedicated thread like
+        // the payload segments, holding the mutation
+        // guard for exactly the swap; a spawn failure
+        // answers an error before any mutation and the
+        // watcher retries next tick.
+        let state = self.clone();
+        let cfg = cfg.clone();
+        run_on_dedicated_thread("config-swap", move || {
+            let _mutation = mutation;
+            state.swap_config(&cfg)
+        })
+        .await
+        .map_err(|e| format!("config reload deferred: {e}; retrying next poll"))?
     }
 
     /// Rebuild from fresh config: auth re-resolved, rate limits re-applied,
@@ -8147,6 +8274,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn chunked_charge_settles_to_actual_body_wave161() {
+        // Wave 161 batch B (wave-160 residual): the full
+        // unknown-length charge held for the whole
+        // request, so two small chunked bodies exhausted
+        // the VPS byte budget and a third small chunked
+        // request answered 503 beside an idle budget for
+        // its entire upstream wait. Collection still runs
+        // under the full charge; once collected, the
+        // charge settles to the actual length — exactly
+        // what the same body would have been charged had
+        // it declared its length.
+        let gate = ConcurrencyGate::with_byte_limit(32, Some(1024));
+        let weight = declared_body_weight_units(None);
+        let a = gate.try_acquire_weighted(weight).expect("first chunked");
+        let b = gate.try_acquire_weighted(weight).expect("second chunked");
+        assert!(
+            gate.try_acquire_weighted(weight).is_err(),
+            "third chunked collection exceeds the budget while both collect"
+        );
+        // Both bodies turn out small (1 KiB): settle
+        // refunds each charge to one unit.
+        a.settle_actual_body(1024);
+        b.settle_actual_body(1024);
+        assert_eq!(gate.byte_snapshot(), Some((1024, 2)));
+        let c = gate
+            .try_acquire_weighted(weight)
+            .expect("third chunked admitted once the small bodies settled");
+        // Settling never raises a charge, and a settle
+        // after release never refunds another permit.
+        c.settle_actual_body(64 * 1024 * 1024);
+        assert_eq!(gate.byte_snapshot(), Some((1024, 514)));
+        let handle = c.settle_handle();
+        drop(c);
+        handle.settle_actual_body(1);
+        assert_eq!(gate.byte_snapshot(), Some((1024, 2)));
+        // A declared-length charge settles to itself.
+        let d = gate
+            .try_acquire_weighted(declared_body_weight_units(Some("1048576")))
+            .expect("declared 1 MiB");
+        d.settle_actual_body(1024 * 1024);
+        assert_eq!(gate.byte_snapshot(), Some((1024, 18)));
+    }
+
     #[tokio::test]
     async fn payload_flight_stale_age_capped_wave160() {
         // Wave 160 batch B: the landed payload answered
@@ -8346,6 +8517,56 @@ mod tests {
             .swap_config_serialized(&tightened)
             .await
             .expect("swap applies once the holder releases");
+        assert!(!state.allow_local_upstreams());
+    }
+
+    // The roles guard is held across awaits on purpose: it is
+    // the wedge the swap segment must park on off-worker.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn swap_sync_segment_off_worker_wave161() {
+        // Wave 161 batch B (wave-160 residual): the swap's
+        // synchronous segment ran on the watcher's tokio
+        // worker, so a swap parked on a contended lock (or
+        // a catalog-sized registry reload / cache purge)
+        // stalled every task on that worker. Hold the roles
+        // lock the swap segment takes: the swap must park
+        // on its own thread while this worker keeps
+        // running other tasks, then land once released.
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        c.server.allow_local_upstreams = true;
+        let state = Arc::new(
+            AppState::build(&c, Some(RuntimeProfile::Vps))
+                .await
+                .unwrap(),
+        );
+        let mut tightened = c.clone();
+        tightened.server.allow_local_upstreams = false;
+        let roles_guard = state.roles.write();
+        let swap = {
+            let state = state.clone();
+            tokio::spawn(async move { state.swap_config_serialized(&tightened).await })
+        };
+        // Give the swap task its chance to reach the
+        // contended lock, then prove the worker still
+        // runs: pre-fix the swap blocked this only worker
+        // and neither the yield nor the timeout could fire.
+        tokio::task::yield_now().await;
+        let ticked = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::task::yield_now().await;
+            42
+        })
+        .await
+        .expect("worker must keep running while the swap segment parks");
+        assert_eq!(ticked, 42);
+        assert!(!swap.is_finished(), "swap still parked on the roles lock");
+        drop(roles_guard);
+        swap.await
+            .expect("swap task ok")
+            .expect("swap applies once the lock releases");
         assert!(!state.allow_local_upstreams());
     }
 
