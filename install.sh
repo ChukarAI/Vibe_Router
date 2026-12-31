@@ -108,8 +108,25 @@ fail() { echo "install: $*" >&2; exit 1; }
 # variation selectors) inside github.com died as
 # a malformed authority instead of refusing by
 # name, and a compatibility-spelled mirror died
-# the same way instead of installing.
+# the same way instead of installing. Wave 163
+# batch C: the remaining mathematical
+# alphanumeric families (bold italic, script,
+# bold script, fraktur, double-struck, bold
+# fraktur, sans, sans bold, sans italic, sans
+# bold italic, monospace, and their digits),
+# uppercase roman numerals, letterlike
+# spellings, the remaining modifier letters,
+# and the supplementary variation selectors
+# past U+E0100 evaded it the same way again.
 idna_normalize() {
+  # Supplementary variation selectors U+E0100-E01EF
+  # are the UTF-8 bytes F3 A0 84-87 80-BF; strip
+  # them by byte class at the end. printf '%b' with
+  # \0ooo is the portable octal spelling (a bare
+  # \ooo in the format string is literal text under
+  # dash/coreutils printf, which left backslash-digit
+  # text for sed and emptied the authority).
+  _idna_vs_pat=$(printf '%b' '\0363\0240[\0204-\0207][\0200-\0277]')
   printf '%s' "$1" | sed \
       -e 's/０/0/g; s/１/1/g; s/２/2/g; s/３/3/g; s/４/4/g; s/５/5/g' \
       -e 's/６/6/g; s/７/7/g; s/８/8/g; s/９/9/g; s/Ａ/A/g; s/Ｂ/B/g' \
@@ -152,6 +169,115 @@ idna_normalize() {
       -e 's/𝑔/g/g; s/𝑖/i/g; s/𝑗/j/g; s/𝑘/k/g; s/𝑙/l/g; s/𝑚/m/g' \
       -e 's/𝑛/n/g; s/𝑜/o/g; s/𝑝/p/g; s/𝑞/q/g; s/𝑟/r/g; s/𝑠/s/g' \
       -e 's/𝑡/t/g; s/𝑢/u/g; s/𝑣/v/g; s/𝑤/w/g; s/𝑥/x/g; s/𝑦/y/g' \
+      -e 's/𝑨/A/g; s/𝑩/B/g; s/𝑪/C/g; s/𝑫/D/g; s/𝑬/E/g; s/𝑭/F/g' \
+      -e 's/𝑮/G/g; s/𝑯/H/g; s/𝑰/I/g; s/𝑱/J/g; s/𝑲/K/g; s/𝑳/L/g' \
+      -e 's/𝑴/M/g; s/𝑵/N/g; s/𝑶/O/g; s/𝑷/P/g; s/𝑸/Q/g; s/𝑹/R/g' \
+      -e 's/𝑺/S/g; s/𝑻/T/g; s/𝑼/U/g; s/𝑽/V/g; s/𝑾/W/g; s/𝑿/X/g' \
+      -e 's/𝒀/Y/g; s/𝒁/Z/g; s/𝒂/a/g; s/𝒃/b/g; s/𝒄/c/g; s/𝒅/d/g' \
+      -e 's/𝒆/e/g; s/𝒇/f/g; s/𝒈/g/g; s/𝒉/h/g; s/𝒊/i/g; s/𝒋/j/g' \
+      -e 's/𝒌/k/g; s/𝒍/l/g; s/𝒎/m/g; s/𝒏/n/g; s/𝒐/o/g; s/𝒑/p/g' \
+      -e 's/𝒒/q/g; s/𝒓/r/g; s/𝒔/s/g; s/𝒕/t/g; s/𝒖/u/g; s/𝒗/v/g' \
+      -e 's/𝒘/w/g; s/𝒙/x/g; s/𝒚/y/g; s/𝒛/z/g; s/𝒜/A/g; s/𝒞/C/g' \
+      -e 's/𝒟/D/g; s/𝒢/G/g; s/𝒥/J/g; s/𝒦/K/g; s/𝒩/N/g; s/𝒪/O/g' \
+      -e 's/𝒫/P/g; s/𝒬/Q/g; s/𝒮/S/g; s/𝒯/T/g; s/𝒰/U/g; s/𝒱/V/g' \
+      -e 's/𝒲/W/g; s/𝒳/X/g; s/𝒴/Y/g; s/𝒵/Z/g; s/𝒶/a/g; s/𝒷/b/g' \
+      -e 's/𝒸/c/g; s/𝒹/d/g; s/𝒻/f/g; s/𝒽/h/g; s/𝒾/i/g; s/𝒿/j/g' \
+      -e 's/𝓀/k/g; s/𝓁/l/g; s/𝓂/m/g; s/𝓃/n/g; s/𝓅/p/g; s/𝓆/q/g' \
+      -e 's/𝓇/r/g; s/𝓈/s/g; s/𝓉/t/g; s/𝓊/u/g; s/𝓋/v/g; s/𝓌/w/g' \
+      -e 's/𝓍/x/g; s/𝓎/y/g; s/𝓏/z/g; s/𝓐/A/g; s/𝓑/B/g; s/𝓒/C/g' \
+      -e 's/𝓓/D/g; s/𝓔/E/g; s/𝓕/F/g; s/𝓖/G/g; s/𝓗/H/g; s/𝓘/I/g' \
+      -e 's/𝓙/J/g; s/𝓚/K/g; s/𝓛/L/g; s/𝓜/M/g; s/𝓝/N/g; s/𝓞/O/g' \
+      -e 's/𝓟/P/g; s/𝓠/Q/g; s/𝓡/R/g; s/𝓢/S/g; s/𝓣/T/g; s/𝓤/U/g' \
+      -e 's/𝓥/V/g; s/𝓦/W/g; s/𝓧/X/g; s/𝓨/Y/g; s/𝓩/Z/g; s/𝓪/a/g' \
+      -e 's/𝓫/b/g; s/𝓬/c/g; s/𝓭/d/g; s/𝓮/e/g; s/𝓯/f/g; s/𝓰/g/g' \
+      -e 's/𝓱/h/g; s/𝓲/i/g; s/𝓳/j/g; s/𝓴/k/g; s/𝓵/l/g; s/𝓶/m/g' \
+      -e 's/𝓷/n/g; s/𝓸/o/g; s/𝓹/p/g; s/𝓺/q/g; s/𝓻/r/g; s/𝓼/s/g' \
+      -e 's/𝓽/t/g; s/𝓾/u/g; s/𝓿/v/g; s/𝔀/w/g; s/𝔁/x/g; s/𝔂/y/g' \
+      -e 's/𝔃/z/g; s/𝔄/A/g; s/𝔅/B/g; s/𝔇/D/g; s/𝔈/E/g; s/𝔉/F/g' \
+      -e 's/𝔊/G/g; s/𝔍/J/g; s/𝔎/K/g; s/𝔏/L/g; s/𝔐/M/g; s/𝔑/N/g' \
+      -e 's/𝔒/O/g; s/𝔓/P/g; s/𝔔/Q/g; s/𝔖/S/g; s/𝔗/T/g; s/𝔘/U/g' \
+      -e 's/𝔙/V/g; s/𝔚/W/g; s/𝔛/X/g; s/𝔜/Y/g; s/𝔞/a/g; s/𝔟/b/g' \
+      -e 's/𝔠/c/g; s/𝔡/d/g; s/𝔢/e/g; s/𝔣/f/g; s/𝔤/g/g; s/𝔥/h/g' \
+      -e 's/𝔦/i/g; s/𝔧/j/g; s/𝔨/k/g; s/𝔩/l/g; s/𝔪/m/g; s/𝔫/n/g' \
+      -e 's/𝔬/o/g; s/𝔭/p/g; s/𝔮/q/g; s/𝔯/r/g; s/𝔰/s/g; s/𝔱/t/g' \
+      -e 's/𝔲/u/g; s/𝔳/v/g; s/𝔴/w/g; s/𝔵/x/g; s/𝔶/y/g; s/𝔷/z/g' \
+      -e 's/𝔸/A/g; s/𝔹/B/g; s/𝔻/D/g; s/𝔼/E/g; s/𝔽/F/g; s/𝔾/G/g' \
+      -e 's/𝕀/I/g; s/𝕁/J/g; s/𝕂/K/g; s/𝕃/L/g; s/𝕄/M/g; s/𝕆/O/g' \
+      -e 's/𝕊/S/g; s/𝕋/T/g; s/𝕌/U/g; s/𝕍/V/g; s/𝕎/W/g; s/𝕏/X/g' \
+      -e 's/𝕐/Y/g; s/𝕒/a/g; s/𝕓/b/g; s/𝕔/c/g; s/𝕕/d/g; s/𝕖/e/g' \
+      -e 's/𝕗/f/g; s/𝕘/g/g; s/𝕙/h/g; s/𝕚/i/g; s/𝕛/j/g; s/𝕜/k/g' \
+      -e 's/𝕝/l/g; s/𝕞/m/g; s/𝕟/n/g; s/𝕠/o/g; s/𝕡/p/g; s/𝕢/q/g' \
+      -e 's/𝕣/r/g; s/𝕤/s/g; s/𝕥/t/g; s/𝕦/u/g; s/𝕧/v/g; s/𝕨/w/g' \
+      -e 's/𝕩/x/g; s/𝕪/y/g; s/𝕫/z/g; s/𝕬/A/g; s/𝕭/B/g; s/𝕮/C/g' \
+      -e 's/𝕯/D/g; s/𝕰/E/g; s/𝕱/F/g; s/𝕲/G/g; s/𝕳/H/g; s/𝕴/I/g' \
+      -e 's/𝕵/J/g; s/𝕶/K/g; s/𝕷/L/g; s/𝕸/M/g; s/𝕹/N/g; s/𝕺/O/g' \
+      -e 's/𝕻/P/g; s/𝕼/Q/g; s/𝕽/R/g; s/𝕾/S/g; s/𝕿/T/g; s/𝖀/U/g' \
+      -e 's/𝖁/V/g; s/𝖂/W/g; s/𝖃/X/g; s/𝖄/Y/g; s/𝖅/Z/g; s/𝖆/a/g' \
+      -e 's/𝖇/b/g; s/𝖈/c/g; s/𝖉/d/g; s/𝖊/e/g; s/𝖋/f/g; s/𝖌/g/g' \
+      -e 's/𝖍/h/g; s/𝖎/i/g; s/𝖏/j/g; s/𝖐/k/g; s/𝖑/l/g; s/𝖒/m/g' \
+      -e 's/𝖓/n/g; s/𝖔/o/g; s/𝖕/p/g; s/𝖖/q/g; s/𝖗/r/g; s/𝖘/s/g' \
+      -e 's/𝖙/t/g; s/𝖚/u/g; s/𝖛/v/g; s/𝖜/w/g; s/𝖝/x/g; s/𝖞/y/g' \
+      -e 's/𝖟/z/g; s/𝖠/A/g; s/𝖡/B/g; s/𝖢/C/g; s/𝖣/D/g; s/𝖤/E/g' \
+      -e 's/𝖥/F/g; s/𝖦/G/g; s/𝖧/H/g; s/𝖨/I/g; s/𝖩/J/g; s/𝖪/K/g' \
+      -e 's/𝖫/L/g; s/𝖬/M/g; s/𝖭/N/g; s/𝖮/O/g; s/𝖯/P/g; s/𝖰/Q/g' \
+      -e 's/𝖱/R/g; s/𝖲/S/g; s/𝖳/T/g; s/𝖴/U/g; s/𝖵/V/g; s/𝖶/W/g' \
+      -e 's/𝖷/X/g; s/𝖸/Y/g; s/𝖹/Z/g; s/𝖺/a/g; s/𝖻/b/g; s/𝖼/c/g' \
+      -e 's/𝖽/d/g; s/𝖾/e/g; s/𝖿/f/g; s/𝗀/g/g; s/𝗁/h/g; s/𝗂/i/g' \
+      -e 's/𝗃/j/g; s/𝗄/k/g; s/𝗅/l/g; s/𝗆/m/g; s/𝗇/n/g; s/𝗈/o/g' \
+      -e 's/𝗉/p/g; s/𝗊/q/g; s/𝗋/r/g; s/𝗌/s/g; s/𝗍/t/g; s/𝗎/u/g' \
+      -e 's/𝗏/v/g; s/𝗐/w/g; s/𝗑/x/g; s/𝗒/y/g; s/𝗓/z/g; s/𝗔/A/g' \
+      -e 's/𝗕/B/g; s/𝗖/C/g; s/𝗗/D/g; s/𝗘/E/g; s/𝗙/F/g; s/𝗚/G/g' \
+      -e 's/𝗛/H/g; s/𝗜/I/g; s/𝗝/J/g; s/𝗞/K/g; s/𝗟/L/g; s/𝗠/M/g' \
+      -e 's/𝗡/N/g; s/𝗢/O/g; s/𝗣/P/g; s/𝗤/Q/g; s/𝗥/R/g; s/𝗦/S/g' \
+      -e 's/𝗧/T/g; s/𝗨/U/g; s/𝗩/V/g; s/𝗪/W/g; s/𝗫/X/g; s/𝗬/Y/g' \
+      -e 's/𝗭/Z/g; s/𝗮/a/g; s/𝗯/b/g; s/𝗰/c/g; s/𝗱/d/g; s/𝗲/e/g' \
+      -e 's/𝗳/f/g; s/𝗴/g/g; s/𝗵/h/g; s/𝗶/i/g; s/𝗷/j/g; s/𝗸/k/g' \
+      -e 's/𝗹/l/g; s/𝗺/m/g; s/𝗻/n/g; s/𝗼/o/g; s/𝗽/p/g; s/𝗾/q/g' \
+      -e 's/𝗿/r/g; s/𝘀/s/g; s/𝘁/t/g; s/𝘂/u/g; s/𝘃/v/g; s/𝘄/w/g' \
+      -e 's/𝘅/x/g; s/𝘆/y/g; s/𝘇/z/g; s/𝘈/A/g; s/𝘉/B/g; s/𝘊/C/g' \
+      -e 's/𝘋/D/g; s/𝘌/E/g; s/𝘍/F/g; s/𝘎/G/g; s/𝘏/H/g; s/𝘐/I/g' \
+      -e 's/𝘑/J/g; s/𝘒/K/g; s/𝘓/L/g; s/𝘔/M/g; s/𝘕/N/g; s/𝘖/O/g' \
+      -e 's/𝘗/P/g; s/𝘘/Q/g; s/𝘙/R/g; s/𝘚/S/g; s/𝘛/T/g; s/𝘜/U/g' \
+      -e 's/𝘝/V/g; s/𝘞/W/g; s/𝘟/X/g; s/𝘠/Y/g; s/𝘡/Z/g; s/𝘢/a/g' \
+      -e 's/𝘣/b/g; s/𝘤/c/g; s/𝘥/d/g; s/𝘦/e/g; s/𝘧/f/g; s/𝘨/g/g' \
+      -e 's/𝘩/h/g; s/𝘪/i/g; s/𝘫/j/g; s/𝘬/k/g; s/𝘭/l/g; s/𝘮/m/g' \
+      -e 's/𝘯/n/g; s/𝘰/o/g; s/𝘱/p/g; s/𝘲/q/g; s/𝘳/r/g; s/𝘴/s/g' \
+      -e 's/𝘵/t/g; s/𝘶/u/g; s/𝘷/v/g; s/𝘸/w/g; s/𝘹/x/g; s/𝘺/y/g' \
+      -e 's/𝘻/z/g; s/𝘼/A/g; s/𝘽/B/g; s/𝘾/C/g; s/𝘿/D/g; s/𝙀/E/g' \
+      -e 's/𝙁/F/g; s/𝙂/G/g; s/𝙃/H/g; s/𝙄/I/g; s/𝙅/J/g; s/𝙆/K/g' \
+      -e 's/𝙇/L/g; s/𝙈/M/g; s/𝙉/N/g; s/𝙊/O/g; s/𝙋/P/g; s/𝙌/Q/g' \
+      -e 's/𝙍/R/g; s/𝙎/S/g; s/𝙏/T/g; s/𝙐/U/g; s/𝙑/V/g; s/𝙒/W/g' \
+      -e 's/𝙓/X/g; s/𝙔/Y/g; s/𝙕/Z/g; s/𝙖/a/g; s/𝙗/b/g; s/𝙘/c/g' \
+      -e 's/𝙙/d/g; s/𝙚/e/g; s/𝙛/f/g; s/𝙜/g/g; s/𝙝/h/g; s/𝙞/i/g' \
+      -e 's/𝙟/j/g; s/𝙠/k/g; s/𝙡/l/g; s/𝙢/m/g; s/𝙣/n/g; s/𝙤/o/g' \
+      -e 's/𝙥/p/g; s/𝙦/q/g; s/𝙧/r/g; s/𝙨/s/g; s/𝙩/t/g; s/𝙪/u/g' \
+      -e 's/𝙫/v/g; s/𝙬/w/g; s/𝙭/x/g; s/𝙮/y/g; s/𝙯/z/g; s/𝙰/A/g' \
+      -e 's/𝙱/B/g; s/𝙲/C/g; s/𝙳/D/g; s/𝙴/E/g; s/𝙵/F/g; s/𝙶/G/g' \
+      -e 's/𝙷/H/g; s/𝙸/I/g; s/𝙹/J/g; s/𝙺/K/g; s/𝙻/L/g; s/𝙼/M/g' \
+      -e 's/𝙽/N/g; s/𝙾/O/g; s/𝙿/P/g; s/𝚀/Q/g; s/𝚁/R/g; s/𝚂/S/g' \
+      -e 's/𝚃/T/g; s/𝚄/U/g; s/𝚅/V/g; s/𝚆/W/g; s/𝚇/X/g; s/𝚈/Y/g' \
+      -e 's/𝚉/Z/g; s/𝚊/a/g; s/𝚋/b/g; s/𝚌/c/g; s/𝚍/d/g; s/𝚎/e/g' \
+      -e 's/𝚏/f/g; s/𝚐/g/g; s/𝚑/h/g; s/𝚒/i/g; s/𝚓/j/g; s/𝚔/k/g' \
+      -e 's/𝚕/l/g; s/𝚖/m/g; s/𝚗/n/g; s/𝚘/o/g; s/𝚙/p/g; s/𝚚/q/g' \
+      -e 's/𝚛/r/g; s/𝚜/s/g; s/𝚝/t/g; s/𝚞/u/g; s/𝚟/v/g; s/𝚠/w/g' \
+      -e 's/𝚡/x/g; s/𝚢/y/g; s/𝚣/z/g; s/𝟎/0/g; s/𝟏/1/g; s/𝟐/2/g' \
+      -e 's/𝟑/3/g; s/𝟒/4/g; s/𝟓/5/g; s/𝟔/6/g; s/𝟕/7/g; s/𝟖/8/g' \
+      -e 's/𝟗/9/g; s/𝟘/0/g; s/𝟙/1/g; s/𝟚/2/g; s/𝟛/3/g; s/𝟜/4/g' \
+      -e 's/𝟝/5/g; s/𝟞/6/g; s/𝟟/7/g; s/𝟠/8/g; s/𝟡/9/g; s/𝟢/0/g' \
+      -e 's/𝟣/1/g; s/𝟤/2/g; s/𝟥/3/g; s/𝟦/4/g; s/𝟧/5/g; s/𝟨/6/g' \
+      -e 's/𝟩/7/g; s/𝟪/8/g; s/𝟫/9/g; s/𝟬/0/g; s/𝟭/1/g; s/𝟮/2/g' \
+      -e 's/𝟯/3/g; s/𝟰/4/g; s/𝟱/5/g; s/𝟲/6/g; s/𝟳/7/g; s/𝟴/8/g' \
+      -e 's/𝟵/9/g; s/𝟶/0/g; s/𝟷/1/g; s/𝟸/2/g; s/𝟹/3/g; s/𝟺/4/g' \
+      -e 's/𝟻/5/g; s/𝟼/6/g; s/𝟽/7/g; s/𝟾/8/g; s/𝟿/9/g; s/Ⅰ/I/g' \
+      -e 's/Ⅴ/V/g; s/Ⅹ/X/g; s/Ⅼ/L/g; s/Ⅽ/C/g; s/Ⅾ/D/g; s/Ⅿ/M/g' \
+      -e 's/ⁱ/i/g; s/ℓ/l/g; s/ℯ/e/g; s/ℴ/o/g; s/ℭ/C/g; s/ℌ/H/g' \
+      -e 's/ℑ/I/g; s/ℜ/R/g; s/ℨ/Z/g; s/ℂ/C/g; s/ℍ/H/g; s/ℕ/N/g' \
+      -e 's/ℙ/P/g; s/ℚ/Q/g; s/ℝ/R/g; s/ℤ/Z/g; s/ℬ/B/g; s/ℰ/E/g' \
+      -e 's/ℱ/F/g; s/ℋ/H/g; s/ℐ/I/g; s/ℒ/L/g; s/ℳ/M/g; s/ᵃ/a/g' \
+      -e 's/ᵇ/b/g; s/ᶜ/c/g; s/ᵈ/d/g; s/ᵉ/e/g; s/ᶠ/f/g; s/ᵍ/g/g' \
+      -e 's/ʰ/h/g; s/ʲ/j/g; s/ᵏ/k/g; s/ˡ/l/g; s/ᵐ/m/g; s/ⁿ/n/g' \
+      -e 's/ᵒ/o/g; s/ᵖ/p/g; s/ʳ/r/g; s/ˢ/s/g; s/ᵗ/t/g; s/ᵘ/u/g' \
+      -e 's/ᵛ/v/g; s/ʷ/w/g; s/ˣ/x/g; s/ʸ/y/g; s/ᶻ/z/g' \
       -e 's/𝑧/z/g; s/ⅰ/i/g; s/ⅴ/v/g; s/ⅹ/x/g; s/ⅼ/l/g; s/ⅽ/c/g' \
       -e 's/ⅾ/d/g; s/ⅿ/m/g; s/ℊ/g/g; s/ℎ/h/g; s/ℹ/i/g; s/ᵍ/g/g' \
       -e 's/ʰ/h/g; s/ᵢ/i/g; s/ᵗ/t/g; s/ᵘ/u/g; s/ᵇ/b/g; s/ᶜ/c/g' \
@@ -160,7 +286,8 @@ idna_normalize() {
       -e 's/︀//g; s/︁//g; s/︂//g; s/︃//g; s/︄//g; s/︅//g' \
       -e 's/︆//g; s/︇//g; s/︈//g; s/︉//g; s/︊//g; s/︋//g' \
       -e 's/︌//g; s/︍//g; s/︎//g; s/󠄀//g' \
-      -e 's/­//g; s/​//g; s/⁠//g; s/️//g; s/͏//g'
+      -e 's/­//g; s/​//g; s/⁠//g; s/️//g; s/͏//g' | \
+      LC_ALL=C sed "s/$_idna_vs_pat//g"
 }
 
 # Strict IPv4/IPv6 grammar, mirroring docker-entrypoint.sh

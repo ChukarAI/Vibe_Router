@@ -75,7 +75,12 @@ DEMO_KEEP_RUNNING=1 examples/demo/demo.sh
 
 Then open the dashboard at <http://127.0.0.1:20150/>. Press **Ctrl+C**
 in the terminal running the script to stop the demo; that also cleans
-up the mock upstreams and the demo database.
+up the mock upstreams and the demo database. While it is kept
+running, the whole-path proof pass also runs against the demo
+instance itself, with no keys and nothing leaving loopback:
+`VIBE_ROUTER_URL=http://127.0.0.1:20150 scripts/proof.sh demo`
+(the `demo` argument is the demo combo; if you moved the demo with
+`VIBE_DEMO_PORT`, use that port in the URL instead of 20150).
 
 ![Vibe Router dashboard on a phone-width viewport, demo instance](https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/docs/assets/dashboard-portrait.png)
 

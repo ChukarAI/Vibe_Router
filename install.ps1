@@ -229,15 +229,52 @@ function ConvertTo-IdnaNormalized([string]$Value) {
     $Normalized = [regex]::Replace($Normalized, '[\u24D0-\u24E9]', {
         param($Match) [string][char]([int][char]$Match.Value - 0x24D0 + 0x61)
     })
-    $Normalized = [regex]::Replace($Normalized, '\uD83C[\uDD30-\uDD49]|\uD835[\uDC00-\uDC67]', {
+    # Wave 163 batch C (install.sh parity): every
+    # mathematical alphanumeric family, not only
+    # bold/italic - bold italic, script, bold
+    # script, fraktur, double-struck, bold
+    # fraktur, sans, sans bold, sans italic, sans
+    # bold italic, monospace, and their digits.
+    # Each family is a contiguous A/a/0 run; the
+    # reserved holes (letters that live in the
+    # letterlike block instead, handled in the pair
+    # table below) stay unmapped, as in install.sh.
+    $Normalized = [regex]::Replace($Normalized, '\uD83C[\uDD30-\uDD49]|\uD835[\uDC00-\uDFFF]', {
         param($Match)
         $CodePoint = [char]::ConvertToUtf32($Match.Value, 0)
         if ($CodePoint -ge 0x1F130) { return [string][char]($CodePoint - 0x1F130 + 0x41) }
-        if ($CodePoint -ge 0x1D44E) { return [string][char]($CodePoint - 0x1D44E + 0x61) }
-        if ($CodePoint -ge 0x1D434) { return [string][char]($CodePoint - 0x1D434 + 0x41) }
-        if ($CodePoint -ge 0x1D41A) { return [string][char]($CodePoint - 0x1D41A + 0x61) }
-        return [string][char]($CodePoint - 0x1D400 + 0x41)
+        if ($CodePoint -in @(0x1D455, 0x1D49D, 0x1D4A0, 0x1D4A1, 0x1D4A3,
+                0x1D4A4, 0x1D4A7, 0x1D4A8, 0x1D4AD, 0x1D4BA, 0x1D4BC,
+                0x1D4C4, 0x1D506, 0x1D50B, 0x1D50C, 0x1D515, 0x1D51D,
+                0x1D53A, 0x1D53F, 0x1D545, 0x1D547, 0x1D548, 0x1D549,
+                0x1D551)) { return $Match.Value }
+        foreach ($Family in @(
+                @(0x1D400, 0x41, 26), @(0x1D41A, 0x61, 26),
+                @(0x1D434, 0x41, 26), @(0x1D44E, 0x61, 26),
+                @(0x1D468, 0x41, 26), @(0x1D482, 0x61, 26),
+                @(0x1D49C, 0x41, 26), @(0x1D4B6, 0x61, 26),
+                @(0x1D4D0, 0x41, 26), @(0x1D4EA, 0x61, 26),
+                @(0x1D504, 0x41, 26), @(0x1D51E, 0x61, 26),
+                @(0x1D538, 0x41, 26), @(0x1D552, 0x61, 26),
+                @(0x1D56C, 0x41, 26), @(0x1D586, 0x61, 26),
+                @(0x1D5A0, 0x41, 26), @(0x1D5BA, 0x61, 26),
+                @(0x1D5D4, 0x41, 26), @(0x1D5EE, 0x61, 26),
+                @(0x1D608, 0x41, 26), @(0x1D622, 0x61, 26),
+                @(0x1D63C, 0x41, 26), @(0x1D656, 0x61, 26),
+                @(0x1D670, 0x41, 26), @(0x1D68A, 0x61, 26),
+                @(0x1D7CE, 0x30, 10), @(0x1D7D8, 0x30, 10),
+                @(0x1D7E2, 0x30, 10), @(0x1D7EC, 0x30, 10),
+                @(0x1D7F6, 0x30, 10))) {
+            if ($CodePoint -ge $Family[0] -and $CodePoint -lt ($Family[0] + $Family[2])) {
+                return [string][char]($CodePoint - $Family[0] + $Family[1])
+            }
+        }
+        return $Match.Value
     })
+    # Pair table: roman numerals (both cases),
+    # letterlike spellings, modifier letters
+    # (wave 163 batch C added the uppercase roman,
+    # letterlike, and remaining modifier rows).
     foreach ($Pair in @(
             @(0x2170, 'i'), @(0x2174, 'v'), @(0x2179, 'x'),
             @(0x217C, 'l'), @(0x217D, 'c'), @(0x217E, 'd'),
@@ -245,7 +282,22 @@ function ConvertTo-IdnaNormalized([string]$Value) {
             @(0x2139, 'i'), @(0x1D4D, 'g'), @(0x02B0, 'h'),
             @(0x1D62, 'i'), @(0x1D57, 't'), @(0x1D58, 'u'),
             @(0x1D47, 'b'), @(0x1D9C, 'c'), @(0x1D52, 'o'),
-            @(0x1D50, 'm'), @(0x02B7, 'w'))) {
+            @(0x1D50, 'm'), @(0x02B7, 'w'),
+            @(0x2160, 'I'), @(0x2164, 'V'), @(0x2169, 'X'),
+            @(0x216C, 'L'), @(0x216D, 'C'), @(0x216E, 'D'),
+            @(0x216F, 'M'), @(0x2071, 'i'), @(0x2113, 'l'),
+            @(0x212F, 'e'), @(0x2134, 'o'), @(0x212D, 'C'),
+            @(0x210C, 'H'), @(0x2111, 'I'), @(0x211C, 'R'),
+            @(0x2128, 'Z'), @(0x2102, 'C'), @(0x210D, 'H'),
+            @(0x2115, 'N'), @(0x2119, 'P'), @(0x211A, 'Q'),
+            @(0x211D, 'R'), @(0x2124, 'Z'), @(0x212C, 'B'),
+            @(0x2130, 'E'), @(0x2131, 'F'), @(0x210B, 'H'),
+            @(0x2110, 'I'), @(0x2112, 'L'), @(0x2133, 'M'),
+            @(0x1D43, 'a'), @(0x1D48, 'd'), @(0x1D49, 'e'),
+            @(0x1DA0, 'f'), @(0x02B2, 'j'), @(0x1D4F, 'k'),
+            @(0x02E1, 'l'), @(0x207F, 'n'), @(0x1D56, 'p'),
+            @(0x02B3, 'r'), @(0x02E2, 's'), @(0x1D5B, 'v'),
+            @(0x02E3, 'x'), @(0x02B8, 'y'), @(0x1DBB, 'z'))) {
         $Normalized = $Normalized.Replace([string][char]$Pair[0], [string]$Pair[1])
     }
     $Normalized = [regex]::Replace($Normalized, '[\uFE00-\uFE0F]|\uDB40[\uDD00-\uDDEF]', '')

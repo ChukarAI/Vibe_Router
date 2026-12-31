@@ -23755,6 +23755,121 @@ else:
     }
 
     #[test]
+    fn first_touch_wave163_installer_math_idna_readme_demo_proof() {
+        // Wave 163 batch C: the next UTS46 layer
+        // evaded the v0.1.0 by-name refusal the same
+        // way wave 162's did - the remaining
+        // mathematical alphanumeric families (bold
+        // italic, script, bold script, fraktur,
+        // double-struck, bold fraktur, sans, sans
+        // bold, sans italic, sans bold italic,
+        // monospace, and their digits), uppercase
+        // roman numerals, letterlike spellings, the
+        // remaining modifier letters, and the
+        // supplementary variation selectors past
+        // U+E0100 inside github.com all map to the
+        // same GitHub asset under curl/IDNA, yet
+        // died as a malformed authority instead of
+        // refusing by name; mirror bases in the
+        // same spellings died the same way instead
+        // of installing. README twin: the demo
+        // instance proof command a stranger would
+        // otherwise have to guess.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave163");
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_installer = |base: &str| {
+            std::fs::remove_file(&log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        ibin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            (
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                log.exists(),
+            )
+        };
+        let gh = "/ChukarAI/Vibe_Router/releases/download/v0.1.0";
+        for base in [
+            format!("https://\u{1D488}ithub.com{gh}"),
+            format!("https://g\u{1D4BE}thub.com{gh}"),
+            format!("https://\u{1D4F0}ithub.com{gh}"),
+            format!("https://\u{1D524}ithub.com{gh}"),
+            format!("https://\u{1D558}ithub.com{gh}"),
+            format!("https://\u{1D58C}ithub.com{gh}"),
+            format!("https://\u{1D5C0}ithub.com{gh}"),
+            format!("https://\u{1D5F4}ithub.com{gh}"),
+            format!("https://\u{1D628}ithub.com{gh}"),
+            format!("https://\u{1D65C}ithub.com{gh}"),
+            format!("https://\u{1D690}ithub.com{gh}"),
+            format!("https://github.co\u{216F}{gh}"),
+            format!("https://g\u{2071}thub.com{gh}"),
+            format!("https://git\u{E0101}hub.com{gh}"),
+            format!("https://git\u{E01EF}hub.com{gh}"),
+        ] {
+            let (text, downloaded) = run_installer(&base);
+            assert!(
+                text.contains("v0.1.0 predates the installer assets") && !downloaded,
+                "installer base {base} must refuse v0.1.0 pre-download: {text}"
+            );
+        }
+        for base in [
+            format!("https://\u{1D5C6}irror.example{gh}"),
+            format!("https://mir\u{E0101}ror.example{gh}"),
+            format!("https://mirror\u{1D7EC}.example{gh}"),
+        ] {
+            let (text, downloaded) = run_installer(&base);
+            assert!(
+                downloaded && !text.contains("predates the installer assets"),
+                "mirror base {base} still installs: {text}"
+            );
+        }
+        // install.ps1 twin (static: no PowerShell here).
+        let ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            ps1.contains("0x1D468") && ps1.contains("0x1D670") && ps1.contains("0x216F"),
+            "install.ps1 normalizes the remaining mathematical/roman class"
+        );
+        // README twin (static): the demo-instance
+        // proof command cannot silently leave.
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert!(
+            readme.contains("VIBE_ROUTER_URL=http://127.0.0.1:20150 scripts/proof.sh demo"),
+            "README lost the demo-instance proof command"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn docker_fresh_start_entrypoint_creates_open_default_config() {
         // Wave 80 batch C: the documented fresh Docker run
         // exited — the image passed an explicit
