@@ -681,6 +681,17 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "reset_after: ",
         "reset_after=",
         "reset_after ",
+        // Wave 164 batch A: the resets-after /
+        // waitFor / sleep field spellings beside
+        // their body-field twins stated no window.
+        "resets_after: ",
+        "resets_after=",
+        "resets_after ",
+        "waitfor: ",
+        "waitfor=",
+        "waitfor ",
+        "sleep: ",
+        "sleep=",
         "reset-after: ",
         "reset-after=",
         "reset-after ",
@@ -1695,6 +1706,20 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "usage policy violation",
         "violates our usage policy",
         "violates the usage policy",
+        // Wave 164 batch A: the usage-policies
+        // plural and against/breaches forms beside
+        // violates-our-usage-policy stated no
+        // content verdict, so a pacing envelope
+        // cooled/rotated healthy keys. Bare policy
+        // violation stays unjudged.
+        "violates our usage policies",
+        "violates the usage policies",
+        "against our usage policy",
+        "against our usage policies",
+        "breaches our usage policy",
+        "breaches our usage policies",
+        "content violates our policies",
+        "content violates our policy",
         "blocked by guardrail",
         "guardrail intervention",
         "prompt was blocked",
@@ -3035,12 +3060,25 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
         "members",
         "subscriber",
         "subscribers",
+        // Wave 164 batch A: people/person/client
+        // subjects beside user/customer (`other
+        // people's accounts are suspended` booked
+        // the clear-account verdict on this healthy
+        // candidate).
+        "people",
+        "person",
+        "persons",
+        "client",
+        "clients",
     ];
     let is_subject = |word: &str| {
-        SUBJECTS.contains(&word)
-            || word
-                .strip_suffix("'s")
-                .is_some_and(|stem| SUBJECTS.contains(&stem))
+        // Wave 164 batch A: the plural possessive
+        // (`other accounts' credits`) beside the
+        // singular (`another account's credits`).
+        let stem = word
+            .strip_suffix("'s")
+            .unwrap_or_else(|| word.trim_end_matches('\''));
+        SUBJECTS.contains(&word) || SUBJECTS.contains(&stem)
     };
     let before = &lower[..start];
     let clause = before
@@ -5016,6 +5054,14 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "maximum_input_length",
         "too many tokens in prompt",
         "too_many_tokens_in_prompt",
+        // Wave 164 batch A: too-many-tokens in the
+        // request beside in-prompt/in-input stated
+        // no context verdict, so a pacing envelope
+        // cooled a healthy key.
+        "too many tokens in request",
+        "too_many_tokens_in_request",
+        "too many tokens in the request",
+        "too many tokens in your request",
         "too many tokens in input",
         "too_many_tokens_in_input",
         "prompt has too many tokens",
@@ -7914,7 +7960,10 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
             || value.as_str().is_some_and(|raw| {
                 matches!(
                     raw.trim().to_ascii_lowercase().as_str(),
-                    "true" | "1" | "yes"
+                    // Wave 164 batch A: the on/t/y
+                    // boolean string encodings beside
+                    // yes were dropped by both readers.
+                    "true" | "1" | "yes" | "on" | "t" | "y"
                 )
             })
     }
@@ -12541,6 +12590,28 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "balance exhausted",
     "insufficient funds",
     "billing disabled",
+    // Wave 164 batch A: payments-disabled and
+    // recharge/top-up-failed beside billing-
+    // disabled / payment-failed stated no account
+    // verdict (typed payments_disabled already
+    // booked 402 in-stream), so siblings re-burned
+    // the account that cannot pay.
+    "payments disabled",
+    "payments are disabled",
+    "payment disabled",
+    "payment is disabled",
+    "payments_disabled",
+    "payment_disabled",
+    "recharge failed",
+    "auto recharge failed",
+    "auto-recharge failed",
+    "automatic recharge failed",
+    "top up failed",
+    "top-up failed",
+    "auto top-up failed",
+    "recharge_failed",
+    "auto_recharge_failed",
+    "top_up_failed",
     // Wave 105 batch A: the underscore machine-code
     // spellings of the same account verdicts
     // (`insufficient_balance`, `credits_exhausted`
@@ -29412,6 +29483,20 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "highdemand",
         "server is busy",
         "model is unavailable",
+        // Wave 164 batch A: deployment/endpoint/
+        // alias-is-unavailable beside model-is-
+        // unavailable stopped terminal on a client
+        // envelope and booked a generic 502
+        // in-stream.
+        "deployment unavailable",
+        "deployment is unavailable",
+        "deployment_unavailable",
+        "endpoint unavailable",
+        "endpoint is unavailable",
+        "endpoint_unavailable",
+        "alias unavailable",
+        "alias is unavailable",
+        "alias_unavailable",
         "experiencing high demand",
         "temporarily unable to process your request",
         // Wave 116 batch A: standard typed codes
@@ -31807,6 +31892,15 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "enginedeaderror",
         "service degraded",
         "service is degraded",
+        // Wave 164 batch A: degraded-service /
+        // experiencing-an-outage / platform-is-down
+        // beside service-is-degraded / partial
+        // outage / system-is-down stopped terminal
+        // on a client envelope.
+        "degraded service",
+        "experiencing an outage",
+        "experiencing outage",
+        "platform is down",
         "service_degraded",
         "service-degraded",
         "service.degraded",
@@ -36974,6 +37068,18 @@ pub fn is_permission_wording(text: &str) -> bool {
         "allowlistdenied",
         "not in allowlist",
         "not_in_allowlist",
+        // Wave 164 batch A: the possessive/article
+        // allowlist forms beside not-in-allowlist
+        // stated no permission verdict, so the
+        // chain stopped terminal / booked a generic
+        // 502 in-stream.
+        "not in your allowlist",
+        "not in the allowlist",
+        "not on your allowlist",
+        "not on the allowlist",
+        "not in allow list",
+        "not in your allow list",
+        "not on your allow list",
         "not-in-allowlist",
         "not.in.allowlist",
         "notinallowlist",
@@ -38361,6 +38467,31 @@ fn dead_model_sentence(lower: &str) -> bool {
             "model" | "deployment" | "endpoint" | "engine" | "version" | "alias"
         ) {
             continue;
+        }
+        // Wave 164 batch A: the model-you-requested/
+        // specified/asked-for does-not-exist form
+        // beside requested-model booked a generic
+        // 502 in-stream, cooling the dead candidate
+        // on the transient scale.
+        if words.get(i + 1) == Some(&"you") {
+            let mut k = i + 2;
+            if matches!(
+                words.get(k),
+                Some(&"requested") | Some(&"specified") | Some(&"selected")
+            ) {
+                k += 1;
+            } else if words.get(k) == Some(&"asked") && words.get(k + 1) == Some(&"for") {
+                k += 2;
+            }
+            if k > i + 2
+                && ((words.get(k) == Some(&"does")
+                    && words.get(k + 1) == Some(&"not")
+                    && words.get(k + 2) == Some(&"exist"))
+                    || (words.get(k) == Some(&"doesn't") && words.get(k + 1) == Some(&"exist"))
+                    || (words.get(k) == Some(&"not") && words.get(k + 1) == Some(&"found")))
+            {
+                return true;
+            }
         }
         // Bounded bridge of auxiliaries/adverbs/nouns
         // between the container and its dead state.
@@ -40548,7 +40679,29 @@ fn paid_plan_sentence(lower: &str) -> bool {
                 break;
             }
         }
-        if i < words.len() && matches!(words[i], "higher" | "paid" | "pro" | "premium") {
+        // Wave 164 batch A: the business/team/
+        // organization/enterprise/corporate plan
+        // adjectives beside higher/paid/pro
+        // (`requires a business plan`, `only
+        // available on enterprise plans` stated no
+        // verdict).
+        if i < words.len()
+            && matches!(
+                words[i],
+                "higher"
+                    | "paid"
+                    | "pro"
+                    | "premium"
+                    | "business"
+                    | "team"
+                    | "teams"
+                    | "organization"
+                    | "organisation"
+                    | "enterprise"
+                    | "corporate"
+                    | "commercial"
+            )
+        {
             i += 1;
             if i < words.len() && is_plan(words[i]) {
                 return true;
@@ -40562,17 +40715,46 @@ fn paid_plan_sentence(lower: &str) -> bool {
     // enterprise with an optional audience noun, or
     // bare subscribers/members (wave 162).
     let audience_end = |i: usize| -> Option<usize> {
+        // Wave 164 batch A: the paying-customers,
+        // enterprise-clients, and business/
+        // corporate/commercial audience beside
+        // paid-users / enterprise-customers stated
+        // no verdict, so siblings re-burned the
+        // account that cannot serve.
+        let audience_noun = |word: Option<&&str>| {
+            matches!(
+                word,
+                Some(
+                    &"subscribers"
+                        | &"members"
+                        | &"users"
+                        | &"customers"
+                        | &"accounts"
+                        | &"clients"
+                )
+            )
+        };
         match words.get(i) {
-            Some(&"paid") => match words.get(i + 1) {
-                Some(&"subscribers" | &"members" | &"users" | &"customers" | &"accounts") => {
+            Some(&"paid") | Some(&"paying") => {
+                if audience_noun(words.get(i + 1)) {
                     Some(i + 2)
+                } else {
+                    None
                 }
-                _ => None,
-            },
+            }
             Some(&"enterprise") => match words.get(i + 1) {
-                Some(&"customers" | &"users" | &"accounts" | &"teams" | &"members") => Some(i + 2),
+                Some(
+                    &"customers" | &"users" | &"accounts" | &"teams" | &"members" | &"clients",
+                ) => Some(i + 2),
                 _ => Some(i + 1),
             },
+            Some(&"business") | Some(&"corporate") | Some(&"commercial") => {
+                if audience_noun(words.get(i + 1)) {
+                    Some(i + 2)
+                } else {
+                    None
+                }
+            }
             Some(&"subscribers") | Some(&"members") => Some(i + 1),
             _ => None,
         }
@@ -40638,6 +40820,50 @@ fn paid_plan_sentence(lower: &str) -> bool {
                 }
             }
         }
+        // Wave 164 batch A: the bare audience-only
+        // suffix (`paying customers only`,
+        // `enterprise clients only`, `business
+        // accounts only`), the exclusively-for
+        // audience, and available-on-<plan>-only
+        // beside their only-for / available-only-to
+        // twins stated no verdict.
+        if let Some(end) = audience_end(i) {
+            if words.get(end) == Some(&"only") {
+                return true;
+            }
+        }
+        if words[i] == "exclusively"
+            && matches!(words.get(i + 1), Some(&"for") | Some(&"to"))
+            && audience_at(i + 2)
+        {
+            return true;
+        }
+        if words[i] == "available"
+            && matches!(
+                words.get(i + 1),
+                Some(&"on") | Some(&"with") | Some(&"under")
+            )
+            && paid_plan_at(i + 2)
+        {
+            // `available on enterprise plans only`:
+            // the plan phrase ends in only (the
+            // adjective+plan pair sits within the
+            // next four words).
+            if words[i + 2..(i + 6).min(words.len())].contains(&"only") {
+                return true;
+            }
+        }
+        // Wave 164 batch A: the plans-only suffix
+        // (`enterprise plans only`, `paid plans
+        // only`) beside available-only-on-paid-plans.
+        if matches!(
+            words[i],
+            "enterprise" | "business" | "paid" | "corporate" | "commercial" | "team" | "teams"
+        ) && is_plan(words.get(i + 1).copied().unwrap_or(""))
+            && words.get(i + 2) == Some(&"only")
+        {
+            return true;
+        }
         // Wave 163 batch A: the bare requires-pro/
         // premium and pro-required forms beside their
         // requires-a-pro-plan / premium-required twins
@@ -40664,9 +40890,21 @@ fn paid_plan_sentence(lower: &str) -> bool {
             if words.get(j) == Some(&"tier") {
                 j += 1;
             }
-            if words.get(j) == Some(&"users")
+            // Wave 164 batch A: free accounts beside
+            // free users, and not-available-to/for
+            // free accounts/users beside the needle
+            // twin.
+            if matches!(words.get(j), Some(&"users") | Some(&"accounts"))
                 && matches!(words.get(j + 1), Some(&"cannot") | Some(&"can't"))
                 && words.get(j + 2) == Some(&"access")
+            {
+                return true;
+            }
+            if matches!(words.get(j), Some(&"users") | Some(&"accounts"))
+                && i >= 3
+                && words[i - 3] == "not"
+                && words[i - 2] == "available"
+                && matches!(words[i - 1], "to" | "for")
             {
                 return true;
             }
@@ -40802,6 +41040,42 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "allowancedepleted",
         "payment failed",
         "payment_failed",
+        // Wave 164 batch A: payments-disabled and
+        // recharge/top-up-failed engage the sibling
+        // skip as payment-failed / billing-disabled
+        // do; without this the 402 booked and every
+        // sibling re-burned the stated-dead account.
+        "payments disabled",
+        "payments are disabled",
+        "payment disabled",
+        "payment is disabled",
+        "payments_disabled",
+        "payment_disabled",
+        "payments-disabled",
+        "payment-disabled",
+        "payments.disabled",
+        "payment.disabled",
+        "paymentsdisabled",
+        "paymentdisabled",
+        "recharge failed",
+        "auto recharge failed",
+        "auto-recharge failed",
+        "automatic recharge failed",
+        "top up failed",
+        "top-up failed",
+        "auto top-up failed",
+        "recharge_failed",
+        "auto_recharge_failed",
+        "top_up_failed",
+        "recharge-failed",
+        "auto-recharge-failed",
+        "top-up-failed",
+        "recharge.failed",
+        "auto.recharge.failed",
+        "top.up.failed",
+        "rechargefailed",
+        "autorechargefailed",
+        "topupfailed",
         "payment-failed",
         "payment.failed",
         "paymentfailed",
@@ -66573,6 +66847,287 @@ mod in_stream_error_status_tests {
             "password, incorrect",
         ] {
             assert_eq!(super::scrub_upstream_error_message(text), text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn paying_customers_business_plan_and_friends_wave164() {
+        // Wave 164 batch A: the next hostile layer past
+        // wave 163, each shape proven failing pre-fix by
+        // differential probe. A suspension stated for
+        // other people / other accounts' (plural
+        // possessive) booked the clear-account 402 on
+        // this healthy candidate, engaging the sibling
+        // skip. The paying-customers, enterprise/
+        // business-client, business/team-plan, and
+        // plans-only audience stated nothing beside
+        // their paid-users / enterprise-customers /
+        // requires-a-pro-plan twins, as did free
+        // accounts beside free users. Payments-disabled
+        // and recharge/top-up-failed stated nothing
+        // beside billing-disabled / payment-failed
+        // (typed payments_disabled already booked 402
+        // in-stream). Model-not-in-your-allowlist
+        // stated nothing beside not-in-allowlist. The
+        // model-you-requested/specified/asked-for
+        // does-not-exist form booked a generic 502
+        // in-stream beside requested-model. Deployment/
+        // endpoint/alias-is-unavailable stopped
+        // terminal beside model-is-unavailable, and
+        // degraded-service / experiencing-an-outage /
+        // platform-is-down beside service-is-degraded.
+        // Usage-policies (plural) and against/breaches
+        // our usage policy stated no content verdict
+        // beside violates-our-usage-policy, so a 429
+        // envelope cooled/rotated healthy keys. Too
+        // many tokens in the/your request stated no
+        // context verdict beside in-prompt. Typed
+        // on/t/y truthy boolean values were dropped
+        // beside yes. Resets-after/waitFor/sleep field
+        // stated waits stated no window beside their
+        // body-field twins. Settled intact:
+        // insufficient credit(s) ambiguous, bare
+        // upgrade required / policy violation /
+        // token limit exceeded unjudged, generic prose
+        // unjudged.
+        for message in [
+            "other people's accounts are suspended",
+            "other persons' accounts are suspended",
+            "other accounts' credits are exhausted",
+            "credits exhausted for other people",
+            "another client's account is suspended",
+            "other clients' accounts are suspended",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                400,
+                "other {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                502,
+                "other in-stream {message}"
+            );
+            assert!(
+                !super::is_clear_account_wording(message),
+                "other clear {message}"
+            );
+        }
+        for (message, want) in [
+            ("your account is suspended", 402),
+            ("only for paying customers", 402),
+            ("paying customers only", 402),
+            ("available only to paying customers", 402),
+            ("restricted to paying customers", 402),
+            ("only paying subscribers", 402),
+            ("exclusively for enterprise clients", 402),
+            ("enterprise clients only", 402),
+            ("business customers only", 402),
+            ("only for business customers", 402),
+            ("business users only", 402),
+            ("business accounts only", 402),
+            ("corporate customers only", 402),
+            ("commercial customers only", 402),
+            ("requires a business plan", 402),
+            ("requires a team plan", 402),
+            ("requires a teams plan", 402),
+            ("requires an organization plan", 402),
+            ("available on enterprise plans only", 402),
+            ("available on business plans only", 402),
+            ("only available on enterprise plans", 402),
+            ("enterprise plans only", 402),
+            ("business plans only", 402),
+            ("paid plans only", 402),
+            ("free accounts cannot access this model", 402),
+            ("not available for free accounts", 402),
+            ("payments are disabled", 402),
+            ("payments disabled", 402),
+            ("payment is disabled", 402),
+            ("billing payments are disabled", 402),
+            ("auto-recharge failed", 402),
+            ("auto recharge failed", 402),
+            ("automatic recharge failed", 402),
+            ("recharge failed", 402),
+            ("top-up failed", 402),
+            ("top up failed", 402),
+            ("auto top-up failed", 402),
+            ("model not in your allowlist", 403),
+            ("model is not in the allowlist", 403),
+            ("model not on your allowlist", 403),
+            ("model not in allow list", 403),
+            ("deployment not in your allowlist", 403),
+            ("endpoint not in your allowlist", 403),
+            ("deployment is unavailable", 529),
+            ("endpoint is unavailable", 529),
+            ("alias is unavailable", 529),
+            ("degraded service", 502),
+            ("experiencing an outage", 502),
+            ("platform is down", 502),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                want,
+                "{message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+        }
+        for message in [
+            "only for paying customers",
+            "enterprise clients only",
+            "requires a business plan",
+            "payments are disabled",
+            "auto-recharge failed",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        // Dead-model requested forms: candidate verdict
+        // on every envelope, not a pacing/auth booking.
+        for message in [
+            "the model you requested does not exist",
+            "model you requested does not exist",
+            "the deployment you requested does not exist",
+            "the model you specified does not exist",
+            "model you asked for does not exist",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(429, message),
+                400,
+                "dead {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "dead in-stream {message}"
+            );
+        }
+        // Content usage-policy forms: failover without
+        // cooldown on a pacing envelope.
+        for message in [
+            "violates our usage policies",
+            "against our usage policy",
+            "breaches our usage policy",
+            "content violates our policies",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(429, message),
+                403,
+                "content {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                403,
+                "content in-stream {message}"
+            );
+        }
+        // Context request forms: candidate verdict on
+        // a pacing envelope.
+        for message in [
+            "too many tokens in request",
+            "too many tokens in the request",
+            "too many tokens in your request",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(429, message),
+                400,
+                "context {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "context in-stream {message}"
+            );
+        }
+        for (body, want) in [
+            (
+                json!({"error": {"message": "request failed", "quota_exceeded": "on"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "quota_exceeded": "On"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "rate_limited": "t"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "quota_exceeded": "y"}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "code": "payments_disabled"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "code": "payment_disabled"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "code": "auto_recharge_failed"}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "code": "paying_customers_only"}}),
+                402,
+            ),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, want, "{body}");
+        }
+        for body in [
+            json!({"error": {"message": "request failed", "quota_exceeded": "off"}}),
+            json!({"error": {"message": "request failed", "quota_exceeded": "n"}}),
+            json!({"error": {"message": "request failed", "quota_exceeded": "f"}}),
+            json!({"error": {"message": "request failed", "code": "policy_violation"}}),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                400,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, 502, "{body}");
+        }
+        for message in [
+            "insufficient credits",
+            "upgrade required",
+            "policy violation",
+            "token limit exceeded",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                !super::is_clear_account_wording(message),
+                "not clear {message}"
+            );
+        }
+        for text in [
+            "resets_after: 45",
+            "resets_after=45",
+            "resets_after 45",
+            "waitFor: 45",
+            "waitfor=45",
+            "sleep: 45",
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(text),
+                Some(std::time::Duration::from_secs(45)),
+                "{text}"
+            );
         }
     }
 }
