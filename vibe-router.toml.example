@@ -175,7 +175,8 @@ auto_combos = true
 # the gate above: the count cap alone admits 32 x 32 MiB =
 # 1 GiB of bodies on the VPS profile). Each request is
 # charged its Content-Length (64 KiB rounding, capped at the
-# 32 MiB body limit; no usable length = charged 4 MiB)
+# 32 MiB body limit; no usable length = charged the full
+# 32 MiB, since a chunked body may be max-size)
 # before its body is read, held until the response stream
 # ends. Small requests stay count-bound: the profile budgets
 # hold the full request count at a 2 MiB average body. A

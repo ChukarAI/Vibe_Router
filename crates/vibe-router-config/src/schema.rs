@@ -2469,8 +2469,9 @@ pub struct ServerConfig {
     /// bytes. Each request is charged its `Content-Length`
     /// (rounded up to 64 KiB units, capped at the 32 MiB body
     /// limit) before its body is read; a request without a
-    /// usable `Content-Length` (chunked transfer) is charged a
-    /// fixed 4 MiB. Small requests stay count-bound exactly as
+    /// usable `Content-Length` (chunked transfer) is charged
+    /// the full 32 MiB body limit (it may be max-size).
+    /// Small requests stay count-bound exactly as
     /// before: the profile budgets (VPS 64, Portable 256,
     /// Workstation 512 MiB) hold the full profile request count
     /// at a 2 MiB average body. A lone request is always

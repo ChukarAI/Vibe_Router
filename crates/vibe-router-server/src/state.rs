@@ -484,14 +484,15 @@ pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const BODY_WEIGHT_UNIT_BYTES: usize = 64 * 1024;
 
 /// Charge for a request with no usable `Content-Length`
-/// (chunked transfer, or an unparsable header): 4 MiB, well
-/// above a typical prompt and well below the body limit.
-/// Residual, stated plainly: a chunked body larger than this
-/// is under-charged, so the byte budget bounds declared-length
-/// traffic exactly and chunked traffic only at this assumed
-/// size — the count cap and the 32 MiB body limit still bound
-/// the chunked worst case.
-pub(crate) const UNKNOWN_BODY_WEIGHT_BYTES: usize = 4 * 1024 * 1024;
+/// (chunked transfer, or an unparsable header): the full
+/// body limit. Wave 160 batch B: the assumed 4 MiB charge
+/// let 16 concurrent chunked requests on the VPS byte
+/// budget (64 MiB) each hold a max-size 32 MiB body —
+/// 512 MiB held against a 64 MiB budget. With no declared
+/// length the body may be max-size, so it is charged so;
+/// the lone-request rule still admits one against any
+/// budget, and declared-length traffic is unchanged.
+pub(crate) const UNKNOWN_BODY_WEIGHT_BYTES: usize = MAX_REQUEST_BODY_BYTES;
 
 /// Byte-gate charge, in [`BODY_WEIGHT_UNIT_BYTES`] units, for a
 /// request whose `Content-Length` header value is `declared`
@@ -1084,8 +1085,8 @@ const STORAGE_WAITER_BOUND: Duration = Duration::from_secs(2);
 /// stale evidence never refreshed, and the budget
 /// gate stayed fail-closed, even after the store
 /// recovered. Past this cap the supervisor abandons
-/// the scan as a flight error: stale re-stamps / the
-/// error backoff arms exactly as for a failed scan,
+/// the scan as a flight error: stale stands at its
+/// landed stamp and the error backoff arms as for a failed scan,
 /// and a later poll re-claims. The abandoned blocking
 /// scan itself cannot be cancelled and may still hold
 /// the connection mutex; the cap bounds flight
@@ -1108,8 +1109,8 @@ const STORAGE_FLIGHT_CAP: Duration = Duration::from_secs(60);
 /// completes (a watcher counts it down and wakes
 /// waiters), so the pile is bounded per cache.
 const MAX_ABANDONED_FLIGHT_SCANS: usize = 2;
-/// Error backoff a failed flight arms even with no
-/// snapshot to re-stamp: callers inside it share the
+/// Error backoff a failed flight arms with no
+/// snapshot standing: callers inside it share the
 /// failure instead of each re-entering a wedged store.
 const STORAGE_ERROR_BACKOFF: Duration = Duration::from_secs(5);
 /// Shared cold-evidence bound for request-path reads
@@ -1487,7 +1488,7 @@ impl DailyCaches {
                 None => break,
             }
         }
-        let cache = FlightCache::new();
+        let cache = FlightCache::with_max_stale_age(Duration::from_secs(600));
         self.entries
             .insert((days, today_start_ts), (cache.clone(), seq));
         cache
@@ -1601,7 +1602,7 @@ pub(crate) fn storage_read_error_from_message(message: String) -> StorageReadErr
 /// named in-flight error — never an unbounded queue and
 /// never a serial re-fetch. A completed flight wakes
 /// every waiter to the same verdict: fresh snapshot,
-/// re-stamped stale on error, or the shared failure
+/// stale inside its age cap on error, or the shared failure
 /// under [`STORAGE_ERROR_BACKOFF`] when no snapshot
 /// stands. `K` keys the snapshot/error (`()` for
 /// aggregates/costs/totals, `(days, today)` for the daily
@@ -1619,7 +1620,7 @@ pub(crate) fn storage_read_error_from_message(message: String) -> StorageReadErr
 /// next caller pile an obsolete duplicate scan behind
 /// the connection mutex. No second fetch starts until
 /// the owned work actually completes; its completion
-/// stores the snapshot / re-stamps stale / arms the
+/// stores the snapshot / keeps stale at its stamp / arms the
 /// error backoff and wakes waiters. The trade, stated
 /// plainly: a fetch that never completes holds the
 /// flight forever, and callers keep degrading to stale
@@ -1635,6 +1636,17 @@ struct FlightCache<T, K> {
     /// [`STORAGE_FLIGHT_CAP`]); a field so tests can
     /// shrink it without waiting out the production cap.
     flight_cap: Duration,
+    /// Age cap on the stale answer (wave 160 batch B):
+    /// a failed refresh used to re-stamp the snapshot,
+    /// resetting its age every TTL, so evidence from
+    /// arbitrarily long ago served as current while
+    /// storage stayed wedged. The stamp is the landed
+    /// (or seed-saved) time and never moves on error;
+    /// past this age the snapshot stops answering and
+    /// the storage verdict surfaces. Per cache: the
+    /// aggregates/proven caps match their seed age caps,
+    /// costs/totals/daily are dashboard figures.
+    max_stale_age: Duration,
 }
 
 struct FlightShared<T, K> {
@@ -1650,7 +1662,12 @@ struct FlightInner<T, K> {
     /// timestamp) while the refresh flight runs, and is
     /// never re-persisted as fresh evidence.
     snapshot: Option<(Instant, K, T, bool)>,
-    error: Option<(Instant, K, StorageReadError)>,
+    /// Armed error verdict: landed-at, key, verdict, and
+    /// how long it answers before a re-claim (the TTL
+    /// when a stale snapshot stands, so a wedged store
+    /// is retried at most once per TTL as the re-stamp
+    /// used to ensure; [`STORAGE_ERROR_BACKOFF`] cold).
+    error: Option<(Instant, K, StorageReadError, Duration)>,
     /// The flight that currently owns the fetch work, by
     /// id; cleared only by that flight's completion (or
     /// its supervisor dying), never by a caller timeout.
@@ -1669,6 +1686,7 @@ impl<T, K> Clone for FlightCache<T, K> {
         Self {
             shared: self.shared.clone(),
             flight_cap: self.flight_cap,
+            max_stale_age: self.max_stale_age,
         }
     }
 }
@@ -1688,6 +1706,14 @@ impl<T, K> FlightCache<T, K> {
                 done: tokio::sync::Notify::new(),
             }),
             flight_cap: STORAGE_FLIGHT_CAP,
+            max_stale_age: Duration::from_secs(3600),
+        }
+    }
+
+    fn with_max_stale_age(max_stale_age: Duration) -> Self {
+        Self {
+            max_stale_age,
+            ..Self::new()
         }
     }
 
@@ -1732,10 +1758,15 @@ impl<T, K> FlightCache<T, K> {
     /// scans, instead of paying the cold bound or
     /// flipping to `evidence_unavailable`. Only seeds an
     /// empty cache; a landed fetch always wins.
-    fn seed_stale(&self, key: K, value: T) {
+    fn seed_stale(&self, key: K, value: T, age: Duration) {
         let mut inner = self.shared.inner.lock();
         if inner.snapshot.is_none() {
-            inner.snapshot = Some((Instant::now(), key, value, true));
+            // Stamp the seed at its saved time (wave 160
+            // batch B), so the stale age cap measures
+            // from when the evidence was true, not from
+            // this restart.
+            let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+            inner.snapshot = Some((at, key, value, true));
         }
     }
 
@@ -1772,7 +1803,7 @@ where
         let waiter_deadline = Instant::now() + waiter_bound;
         let mut fetch = Some(fetch);
         let mut waited = false;
-        let (stale, stale_seeded, epoch, flight_id) = loop {
+        let (stale, epoch, flight_id) = loop {
             let notified = self.shared.done.notified();
             tokio::pin!(notified);
             {
@@ -1789,17 +1820,22 @@ where
                 // refreshes it off the caller's path. Only
                 // a cold cache waits the bound.
                 let stale_snapshot = match &inner.snapshot {
-                    Some((_, snapshot_key, value, _)) if *snapshot_key == key => {
+                    Some((at, snapshot_key, value, _))
+                        if *snapshot_key == key && at.elapsed() <= self.max_stale_age =>
+                    {
                         Some(value.clone())
                     }
                     _ => None,
                 };
-                if let Some((at, error_key, error)) = &inner.error {
-                    if *error_key == key && at.elapsed() < STORAGE_ERROR_BACKOFF {
-                        if stale_while_revalidate {
-                            if let Some(stale) = stale_snapshot {
-                                return Ok(stale);
-                            }
+                if let Some((at, error_key, error, backoff)) = &inner.error {
+                    if *error_key == key && at.elapsed() < *backoff {
+                        // Stale inside its age cap answers
+                        // through the backoff on every
+                        // surface (the re-stamp used to
+                        // serve it as fresh for one TTL);
+                        // past the cap the verdict stands.
+                        if let Some(stale) = stale_snapshot {
+                            return Ok(stale);
                         }
                         return Err(error.clone());
                     }
@@ -1810,8 +1846,8 @@ where
                     // the bound). Stale stands when one
                     // exists under this key — a waiter
                     // never 500s over a usable snapshot.
-                    if let Some((_, snapshot_key, value, _)) = &inner.snapshot {
-                        if *snapshot_key == key {
+                    if let Some((at, snapshot_key, value, _)) = &inner.snapshot {
+                        if *snapshot_key == key && at.elapsed() <= self.max_stale_age {
                             return Ok(value.clone());
                         }
                     }
@@ -1829,13 +1865,15 @@ where
                     inner.next_flight = inner.next_flight.wrapping_add(1);
                     let flight_id = inner.next_flight;
                     inner.flight = Some(flight_id);
-                    let (stale, stale_seeded) = match &inner.snapshot {
-                        Some((_, snapshot_key, value, seeded)) if *snapshot_key == key => {
-                            (Some(value.clone()), *seeded)
+                    let stale = match &inner.snapshot {
+                        Some((at, snapshot_key, value, _))
+                            if *snapshot_key == key && at.elapsed() <= self.max_stale_age =>
+                        {
+                            Some(value.clone())
                         }
-                        _ => (None, false),
+                        _ => None,
                     };
-                    break (stale, stale_seeded, inner.epoch, flight_id);
+                    break (stale, inner.epoch, flight_id);
                 }
                 if stale_while_revalidate {
                     if let Some(stale) = stale_snapshot {
@@ -1929,42 +1967,33 @@ where
                                 Some((Instant::now(), key.clone(), value.clone(), false));
                             inner.error = None;
                         }
-                        Err(e) => match &supervisor_stale {
-                            Some(stale) => {
-                                // Stale stands, re-stamped for
-                                // one more TTL as the error
-                                // backoff (wave 88 batch C).
+                        Err(e) => {
+                            // Stale stands at its landed
+                            // stamp (wave 160 batch B: the
+                            // re-stamp reset its age every
+                            // TTL, serving ancient evidence
+                            // as current while storage stayed
+                            // wedged). The error backoff arms
+                            // beside it for one TTL — the
+                            // retry cadence the re-stamp used
+                            // to give, seeded snapshots
+                            // included (wave 100 batch B) —
+                            // and stale answers through it
+                            // inside its age cap. Cold, the
+                            // shared backoff stands (wave 90
+                            // batch D).
+                            if supervisor_stale.is_some() {
                                 tracing::warn!(
                                     "bounded storage read failed, serving stale snapshot: {e}"
                                 );
-                                inner.snapshot = Some((
-                                    Instant::now(),
-                                    key.clone(),
-                                    stale.clone(),
-                                    stale_seeded,
-                                ));
-                                // Wave 100 batch B: a seeded
-                                // snapshot never satisfies the
-                                // fresh TTL, so re-stamping it
-                                // alone armed no backoff and
-                                // every sequential poll rescanned
-                                // a failing store. Arm the error
-                                // backoff beside the seed; SWR
-                                // callers still answer the seed.
-                                inner.error = if stale_seeded {
-                                    Some((Instant::now(), key.clone(), e.clone()))
-                                } else {
-                                    None
-                                };
                             }
-                            None => {
-                                // No snapshot: arm the error
-                                // backoff so the next callers
-                                // share this failure instead of
-                                // re-fetching (wave 90 batch D).
-                                inner.error = Some((Instant::now(), key.clone(), e.clone()));
-                            }
-                        },
+                            let backoff = if supervisor_stale.is_some() {
+                                ttl
+                            } else {
+                                STORAGE_ERROR_BACKOFF
+                            };
+                            inner.error = Some((Instant::now(), key.clone(), e.clone(), backoff));
+                        }
                     }
                 }
                 match (result, supervisor_stale) {
@@ -2173,6 +2202,15 @@ const PAYLOAD_FLIGHT_CAP: Duration = STORAGE_FLIGHT_CAP;
 /// at this bound no new claim starts until an abandoned
 /// compute actually completes.
 const MAX_ABANDONED_PAYLOAD_COMPUTES: usize = 2;
+/// Age cap on the bounded stale answer (wave 160 batch
+/// B): the landed payload answered stale past the wait
+/// bound whatever its age, so a wedged/panicking compute
+/// served an assignment/models/admin payload from
+/// arbitrarily long ago forever. Two flight caps: one
+/// wedged compute abandoned at the cap plus one
+/// re-claim beside it; past that the poll is cold and
+/// the caller's cold bound answers retryable 503.
+const PAYLOAD_STALE_MAX_AGE: Duration = Duration::from_secs(120);
 
 /// Single-flight payload computation (assignment wave
 /// 93 batch B, TTL wave 94 batch B; models listing and
@@ -2664,13 +2702,17 @@ impl<T> PayloadFlight<T> {
                     }
                     _ => None,
                 };
-                // The landed payload, whatever its age or
-                // generation: the bounded stale answer
-                // past the wait bound (wave 96 batch B).
+                // The landed payload, whatever its
+                // generation but inside the stale age cap
+                // (wave 160 batch B): the bounded stale
+                // answer past the wait bound (wave 96
+                // batch B).
                 let stale = inner
                     .last
                     .as_ref()
-                    .filter(|(_, _, _, payload)| payload.stale_usable())
+                    .filter(|(landed, _, _, payload)| {
+                        payload.stale_usable() && landed.elapsed() <= PAYLOAD_STALE_MAX_AGE
+                    })
                     .map(|(_, _, _, payload)| payload.clone());
                 match cached {
                     Some(payload) => Role::Cached(payload),
@@ -3416,7 +3458,7 @@ const BUDGET_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 /// On expiry the caller degrades — stale snapshot when one
 /// stands, a named timeout error otherwise — while the
 /// flight keeps owning the scan; its completion stores
-/// the fresh snapshot, re-stamps stale on error, or arms
+/// the fresh snapshot, keeps stale on error, or arms
 /// the error backoff.
 pub(crate) const STORAGE_READ_TIMEOUT: Duration = BUDGET_REFRESH_TIMEOUT;
 
@@ -4141,11 +4183,20 @@ impl Auth {
     /// identity/slot), but timing does not reveal which
     /// position matched.
     pub fn identify(&self, presented: Option<&str>) -> Option<Option<usize>> {
-        use sha2::{Digest, Sha256};
+        self.identify_digest(digest_presented_key(presented))
+    }
+
+    /// [`Self::identify`] on a pre-computed presented-key
+    /// digest (wave 160 batch B): callers holding the
+    /// auth-pair lock digest before taking it, so a
+    /// header-sized presented key hashes on the caller's
+    /// own task instead of serializing every auth check
+    /// (and the reload swap) behind it under the lock.
+    pub fn identify_digest(&self, presented: Option<[u8; 32]>) -> Option<Option<usize>> {
         let Auth::Keys(keys) = self else {
             return Some(None); // open mode
         };
-        let presented: [u8; 32] = Sha256::digest(presented?.as_bytes()).into();
+        let presented = presented?;
         let mut matched: Option<usize> = None;
         for (idx, key) in keys.iter().enumerate() {
             if ct_eq(key, &presented) && matched.is_none() {
@@ -4201,6 +4252,13 @@ pub(crate) fn bind_is_loopback(bind_addr: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Digest a presented key once, outside any lock (wave
+/// 160 batch B; see [`Auth::identify_digest`]).
+fn digest_presented_key(presented: Option<&str>) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    presented.map(|p| Sha256::digest(p.as_bytes()).into())
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -4660,10 +4718,14 @@ impl AppState {
             started_at_unix: now_unix_secs().max(0) as u64,
             draining: AtomicBool::new(false),
             readiness_cache: ReadinessCache::new(),
-            aggregates_cache: FlightCache::new(),
-            proven_cache: FlightCache::new(),
-            costs_cache: FlightCache::new(),
-            totals_cache: FlightCache::new(),
+            aggregates_cache: FlightCache::with_max_stale_age(Duration::from_secs(
+                EVIDENCE_SEED_AGGREGATES_MAX_AGE_SECS as u64,
+            )),
+            proven_cache: FlightCache::with_max_stale_age(Duration::from_secs(
+                EVIDENCE_SEED_PROVEN_MAX_AGE_SECS as u64,
+            )),
+            costs_cache: FlightCache::with_max_stale_age(Duration::from_secs(600)),
+            totals_cache: FlightCache::with_max_stale_age(Duration::from_secs(600)),
             daily_caches: Mutex::new(DailyCaches::new()),
             usage_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             provider_list_gate: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -4877,7 +4939,12 @@ impl AppState {
 
     /// Inference-surface verdict for a presented key.
     pub fn verify_inference_auth(&self, presented: Option<&str>) -> bool {
-        self.auth_pair.lock().inference.verify(presented)
+        let digest = digest_presented_key(presented);
+        self.auth_pair
+            .lock()
+            .inference
+            .identify_digest(digest)
+            .is_some()
     }
 
     /// Inference identity for a presented key, with the
@@ -4895,20 +4962,25 @@ impl AppState {
         &self,
         presented: Option<&str>,
     ) -> Option<(InferenceIdentity, Arc<PerKeyGate>)> {
-        let pair = self.auth_pair.lock();
-        pair.inference.identify(presented).map(|slot| {
-            let affinity_salt = match (slot, presented) {
-                (Some(_), Some(key)) => Some(vibe_router_cache::affinity_client_salt(key)),
-                _ => None,
-            };
-            (
-                InferenceIdentity {
-                    slot,
-                    affinity_salt,
-                },
-                pair.per_key.clone(),
-            )
-        })
+        // Digest (and, after a match, the affinity salt
+        // hash) outside the pair lock (wave 160 batch B).
+        let digest = digest_presented_key(presented);
+        let (slot, per_key) = {
+            let pair = self.auth_pair.lock();
+            let slot = pair.inference.identify_digest(digest)?;
+            (slot, pair.per_key.clone())
+        };
+        let affinity_salt = match (slot, presented) {
+            (Some(_), Some(key)) => Some(vibe_router_cache::affinity_client_salt(key)),
+            _ => None,
+        };
+        Some((
+            InferenceIdentity {
+                slot,
+                affinity_salt,
+            },
+            per_key,
+        ))
     }
 
     /// `(caps, aggregate rejected_total)` for
@@ -4925,22 +4997,27 @@ impl AppState {
     /// config's absent admin keys would briefly grant admin
     /// access to an inference-only key.
     pub fn verify_admin_auth(&self, presented: Option<&str>) -> bool {
+        let digest = digest_presented_key(presented);
         let pair = self.auth_pair.lock();
         match &pair.admin {
-            Some(admin) => admin.verify(presented),
-            None => pair.inference.verify(presented),
+            Some(admin) => admin.identify_digest(digest).is_some(),
+            None => pair.inference.identify_digest(digest).is_some(),
         }
     }
 
     /// Read-only-surface verdict: either key set, from one
     /// auth-pair snapshot.
     pub fn verify_readonly_auth(&self, presented: Option<&str>) -> bool {
+        // One digest for both key sets, computed before
+        // the lock (wave 160 batch B: it hashed twice
+        // under the lock).
+        let digest = digest_presented_key(presented);
         let pair = self.auth_pair.lock();
-        pair.inference.verify(presented)
+        pair.inference.identify_digest(digest).is_some()
             || pair
                 .admin
                 .as_ref()
-                .is_some_and(|admin| admin.verify(presented))
+                .is_some_and(|admin| admin.identify_digest(digest).is_some())
     }
 
     pub fn allow_local_upstreams(&self) -> bool {
@@ -5542,8 +5619,9 @@ impl AppState {
     /// failed flight arms an error backoff even with no
     /// snapshot (wave 90 incident batch D, [`FlightCache`]):
     /// on a storage error or timeout a stale snapshot
-    /// stands (re-stamped as an error backoff, so a wedged
-    /// store is retried at most once per TTL); with no
+    /// stands at its landed stamp inside its age cap
+    /// (error backoff one TTL, so a wedged store is
+    /// retried at most once per TTL); with no
     /// stale snapshot the shared error surfaces.
     /// Stale-while-revalidate (wave 91 live note): with a
     /// snapshot present, however old, it answers
@@ -5720,11 +5798,19 @@ impl AppState {
         };
         let mut seeded = Vec::new();
         if age <= EVIDENCE_SEED_AGGREGATES_MAX_AGE_SECS {
-            self.aggregates_cache.seed_stale((), Arc::new(aggregates));
+            self.aggregates_cache.seed_stale(
+                (),
+                Arc::new(aggregates),
+                Duration::from_secs(age.max(0) as u64),
+            );
             seeded.push("aggregates");
         }
         if age <= EVIDENCE_SEED_PROVEN_MAX_AGE_SECS {
-            self.proven_cache.seed_stale((), Arc::new(proven));
+            self.proven_cache.seed_stale(
+                (),
+                Arc::new(proven),
+                Duration::from_secs(age.max(0) as u64),
+            );
             seeded.push("proven");
         }
         if !seeded.is_empty() {
@@ -6445,7 +6531,22 @@ impl AppState {
     /// deadlock; the cost is a reload delayed by an in-flight
     /// admin mutation (bounded by its DNS/storage awaits).
     pub async fn swap_config_serialized(&self, cfg: &AppConfig) -> Result<(), String> {
-        let _mutation = self.admin_mutations.lock().await;
+        // Bounded wait (wave 160 batch B): holders are
+        // bounded (shared deadline plus grace) and queued
+        // admin waiters time out and drop, so a healthy
+        // queue drains far inside six admin bounds; past
+        // it the holder is wedged and an unbounded wait
+        // parked the watcher (no later reload, no
+        // secret-mode poll) forever. Answer an error; the
+        // watcher retries next tick and re-queues.
+        let bound = self.admin_store_timeout.saturating_mul(6);
+        let _mutation = tokio::time::timeout(bound, self.admin_mutations.lock())
+            .await
+            .map_err(|_| {
+                format!(
+                    "config reload deferred: an admin mutation still holds                      the lock after {bound:?}; retrying next poll"
+                )
+            })?;
         self.swap_config(cfg)
     }
 
@@ -8001,10 +8102,11 @@ mod tests {
     #[test]
     fn declared_body_weight_caps_rounds_and_defaults() {
         // No usable Content-Length (chunked / unparsable):
-        // the fixed 4 MiB assumed charge = 64 units.
-        assert_eq!(declared_body_weight_units(None), 64);
-        assert_eq!(declared_body_weight_units(Some("chunked")), 64);
-        assert_eq!(declared_body_weight_units(Some("-5")), 64);
+        // charged the full 32 MiB body limit = 512 units
+        // (wave 160 batch B).
+        assert_eq!(declared_body_weight_units(None), 512);
+        assert_eq!(declared_body_weight_units(Some("chunked")), 512);
+        assert_eq!(declared_body_weight_units(Some("-5")), 512);
         // Floor of one unit; exact units do not round up, one
         // byte over does.
         assert_eq!(declared_body_weight_units(Some("0")), 1);
@@ -8021,6 +8123,230 @@ mod tests {
             declared_body_weight_units(Some("18446744073709551615")),
             512
         );
+    }
+
+    #[test]
+    fn chunked_unknown_body_charged_at_body_limit_wave160() {
+        // Wave 160 batch B: a chunked body was charged an
+        // assumed 4 MiB, so 16 concurrent chunked requests
+        // on the VPS byte budget (64 MiB) could each hold
+        // the full 32 MiB body limit — 512 MiB held against
+        // a 64 MiB budget, 8x the stated bound. No usable
+        // Content-Length means the body may be max-size;
+        // charge it so (the lone-request rule still admits
+        // one against any budget).
+        assert_eq!(declared_body_weight_units(None), 512);
+        assert_eq!(declared_body_weight_units(Some("chunked")), 512);
+        let gate = ConcurrencyGate::with_byte_limit(32, Some(1024));
+        let weight = declared_body_weight_units(None);
+        let _a = gate.try_acquire_weighted(weight).expect("first chunked");
+        let _b = gate.try_acquire_weighted(weight).expect("second chunked");
+        assert!(
+            gate.try_acquire_weighted(weight).is_err(),
+            "third max-size chunked body exceeds the 64 MiB budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn payload_flight_stale_age_capped_wave160() {
+        // Wave 160 batch B: the landed payload answered
+        // stale past the wait bound whatever its age, so
+        // a wedged/panicking compute served an assignment
+        // from arbitrarily long ago (dead providers,
+        // revoked keys, swapped config) forever instead
+        // of degrading to the cold retryable verdict.
+        let flight = Arc::new(
+            PayloadFlight::<Arc<serde_json::Value>>::with_ttl_wait_bound_cap(
+                Duration::ZERO,
+                Duration::from_millis(50),
+                Duration::from_secs(60),
+            ),
+        );
+        let first = flight
+            .get_or_compute(|| async { Arc::new(serde_json::json!({ "n": 1 })) })
+            .await;
+        assert_eq!(first["n"], 1);
+        // Age the landed payload past the stale cap.
+        flight.shared.inner.lock().last.as_mut().expect("landed").0 =
+            Instant::now() - Duration::from_secs(121);
+        let released = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let flight = flight.clone();
+            let released = released.clone();
+            tokio::spawn(async move {
+                flight
+                    .get_or_compute(move || {
+                        let released = released.clone();
+                        async move {
+                            while !released.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Arc::new(serde_json::json!({ "n": 2 }))
+                        }
+                    })
+                    .await
+            })
+        };
+        // The ancient payload must not answer at the wait
+        // bound; the poll stays cold behind the flight
+        // (the caller's cold bound answers retryable).
+        let early = tokio::time::timeout(Duration::from_millis(400), async {
+            loop {
+                if poller.is_finished() {
+                    break poller.await.expect("poll task");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        released.store(true, Ordering::Relaxed);
+        assert!(
+            early.is_err(),
+            "stale payload past the age cap answered instead of cold-waiting: {:?}",
+            early.map(|p| p["n"].clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn flight_cache_stale_age_capped_and_not_restamped_wave160() {
+        // Wave 160 batch B: a failed refresh re-stamped
+        // the stale snapshot, resetting its age every
+        // TTL, so aggregates/proven evidence from
+        // arbitrarily long ago served as current while
+        // storage stayed wedged. The stamp is the landed
+        // time and never moves on error; past the age
+        // cap the snapshot stops answering and the
+        // storage verdict surfaces honestly.
+        let cache = Arc::new(FlightCache::<u64, ()>::new());
+        let ancient = Instant::now() - Duration::from_secs(7200);
+        cache.shared.inner.lock().snapshot = Some((ancient, (), 7, false));
+        let err = cache
+            .get_or_fetch(
+                (),
+                Duration::from_secs(10),
+                Duration::from_secs(2),
+                "timed out".to_string(),
+                true,
+                || async { Err(StorageReadError::Failed("store down".to_string())) },
+            )
+            .await
+            .expect_err("ancient snapshot must not answer stale");
+        assert!(matches!(err, StorageReadError::Failed(_)), "{err:?}");
+
+        // Inside the cap stale still stands on error, and
+        // its landed stamp does not move.
+        let cache = Arc::new(FlightCache::<u64, ()>::new());
+        let landed = Instant::now() - Duration::from_secs(60);
+        cache.shared.inner.lock().snapshot = Some((landed, (), 7, false));
+        let value = cache
+            .get_or_fetch(
+                (),
+                Duration::from_millis(10),
+                Duration::from_secs(2),
+                "timed out".to_string(),
+                false,
+                || async { Err(StorageReadError::Failed("store down".to_string())) },
+            )
+            .await
+            .expect("stale inside the cap stands");
+        assert_eq!(value, 7);
+        // The supervisor lands the error verdict async.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stamp = cache
+            .shared
+            .inner
+            .lock()
+            .snapshot
+            .as_ref()
+            .expect("snapshot stands")
+            .0;
+        assert_eq!(stamp, landed, "error must not re-stamp the snapshot age");
+    }
+
+    #[tokio::test]
+    async fn auth_digest_outside_pair_lock_wave160() {
+        // Wave 160 batch B: identify digested the
+        // presented key under the auth-pair lock (twice
+        // on the read-only surface: inference + admin),
+        // so one herd member presenting a header-sized
+        // key serialized every other auth check and the
+        // reload swap behind its hashing. The digest is
+        // computed before the lock; the lock only
+        // compares fixed-width digests.
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        c.server.api_keys = vec!["sk-infer".to_string()];
+        c.server.admin_keys = vec!["sk-admin".to_string()];
+        let state = Arc::new(
+            AppState::build(&c, Some(RuntimeProfile::Vps))
+                .await
+                .unwrap(),
+        );
+        assert!(state.verify_readonly_auth(Some("sk-admin")));
+        assert!(state.verify_readonly_auth(Some("sk-infer")));
+        assert!(!state.verify_readonly_auth(Some("sk-nope")));
+        let presented = "x".repeat(32 * 1024 * 1024);
+        let verifier = {
+            let state = state.clone();
+            std::thread::spawn(move || state.verify_readonly_auth(Some(&presented)))
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let started = Instant::now();
+        let _ = state.auth_flags();
+        let waited = started.elapsed();
+        assert!(!verifier.join().expect("verifier thread"));
+        assert!(
+            waited < Duration::from_millis(100),
+            "auth_flags queued {waited:?} behind presented-key hashing under the pair lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn swap_config_serialized_wait_bounded_wave160() {
+        // Wave 160 batch B: the hot-reload swap waited
+        // on `admin_mutations` unbounded, so one wedged
+        // admin holder parked the watcher forever (no
+        // later reload, no secret-mode poll). The wait
+        // is bounded; past it the swap answers an error
+        // and the watcher retries next tick.
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        c.server.allow_local_upstreams = true;
+        let mut state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        state.admin_store_timeout = Duration::from_millis(20);
+        let state = Arc::new(state);
+        let mut tightened = c.clone();
+        tightened.server.allow_local_upstreams = false;
+        let mutation = state.admin_mutations.lock().await;
+        let swap = {
+            let state = state.clone();
+            let tightened = tightened.clone();
+            tokio::spawn(async move { state.swap_config_serialized(&tightened).await })
+        };
+        let verdict = tokio::time::timeout(Duration::from_secs(2), swap)
+            .await
+            .expect("swap wait must be bounded, not parked on a wedged holder")
+            .expect("swap task");
+        assert!(
+            verdict.is_err(),
+            "bounded swap wait answers an error for the watcher to retry"
+        );
+        assert!(
+            state.allow_local_upstreams(),
+            "no partial swap on the bounded-out wait"
+        );
+        drop(mutation);
+        state
+            .swap_config_serialized(&tightened)
+            .await
+            .expect("swap applies once the holder releases");
+        assert!(!state.allow_local_upstreams());
     }
 
     #[test]
@@ -11770,7 +12096,7 @@ mod tests {
         // the error, so every sequential poll claimed a
         // fresh scan of a failing store with no backoff.
         let cache = Arc::new(FlightCache::<u64, ()>::new());
-        cache.seed_stale((), 7);
+        cache.seed_stale((), 7, Duration::ZERO);
         let calls = Arc::new(AtomicUsize::new(0));
         for _ in 0..3 {
             let calls = calls.clone();
@@ -12538,6 +12864,7 @@ mod tests {
             Instant::now(),
             (),
             StorageReadError::Failed("wedged totals".to_string()),
+            STORAGE_ERROR_BACKOFF,
         ));
         let hit = UsageRecord {
             requested_model: "good/m".into(),

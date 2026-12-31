@@ -322,9 +322,8 @@ body limit — 32 x 32 MiB = 1 GiB of bodies on the VPS profile,
 before JSON-parse expansion. Each permit is charged its
 request's `Content-Length` (rounded up to 64 KiB units,
 capped at the 32 MiB body limit; no usable length — chunked
-transfer — is charged a fixed 4 MiB, so chunked bodies larger
-than that are under-charged and only the count cap plus body
-limit bound that worst case) in the same extractor, before
+transfer — is charged the full 32 MiB body limit, since a
+chunked body may be max-size) in the same extractor, before
 the body is read, and the charge is held and released with
 the permit: completion, error return, stream end, and client
 disconnect all drop it. Small requests stay count-bound
