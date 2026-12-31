@@ -6094,4 +6094,54 @@ mod tests {
             "revoked account keeps its verdict: {outcome:?}"
         );
     }
+    #[test]
+    fn other_account_enterprise_and_friends_wave163() {
+        // Wave 163 batch A: the enterprise/paid-users
+        // audience and allowance-of-account statements
+        // matched no default text needle, so a 400
+        // envelope stopped terminal and a 401/403/429/
+        // 5xx envelope booked generic auth/pacing at
+        // model scope, where their subscribers-only
+        // twin books the provider-scope account
+        // verdict and engages the sibling skip. A
+        // verdict stated for another account states
+        // nothing on this candidate; your own account
+        // keeps its verdict.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "available only to enterprise customers",
+                "restricted to paid users",
+                "allowance of your account is exhausted",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "another account is suspended",
+            "credits exhausted for another account",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "your account is suspended", 0);
+        assert_eq!(
+            fb(&outcome).scope,
+            CooldownScope::Provider,
+            "own account keeps its verdict: {outcome:?}"
+        );
+    }
 }
