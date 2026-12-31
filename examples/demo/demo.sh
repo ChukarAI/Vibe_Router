@@ -1947,9 +1947,13 @@ assert isinstance(finish, str) and finish.strip().lower() in (
 assert choice.get("_vibe_finish_locked") is None, resp
 assert choice.get("logprobs") is None, resp
 message = choice["message"]
-assert finish.strip().lower() == "stop" \
-    or message.get("tool_calls") \
-    or message.get("function_call"), resp
+# Wave 166 batch C (proof.sh twin): the converse
+# of wave 144 - a stop finish beside a stated
+# tool call completed the demo; the router
+# promotes that ending to tool_calls.
+assert (finish.strip().lower() == "stop") != bool(
+    message.get("tool_calls")
+    or message.get("function_call")), resp
 # Wave 125 batch C: a user-role echo beside the
 # exact expected content completed the demo.
 assert message.get("role") == "assistant", resp
@@ -2004,10 +2008,10 @@ for other in resp["choices"][1:]:
     assert other.get("_vibe_finish_locked") is None, resp
     assert other.get("logprobs") is None, resp
     other_message = other.get("message")
-    assert other_finish.strip().lower() == "stop" \
-        or (isinstance(other_message, dict)
-            and (other_message.get("tool_calls")
-                 or other_message.get("function_call"))), resp
+    assert (other_finish.strip().lower() == "stop") != bool(
+        isinstance(other_message, dict)
+        and (other_message.get("tool_calls")
+             or other_message.get("function_call"))), resp
     assert isinstance(other_message, dict) \
         and other_message.get("role") == "assistant" \
         and (other_message.get("content") is None
@@ -2449,11 +2453,14 @@ for event_type, payload in events:
         if finish is not None:
             # Wave 144 batch C (proof.sh twin): a
             # tool finish beside no tool delta
-            # completed the demo.
-            assert finish.strip().lower() == "stop" or (
+            # completed the demo. Wave 166 batch C
+            # (proof.sh twin): the converse, a stop
+            # finish beside a stated tool delta,
+            # completed it too.
+            assert (finish.strip().lower() == "stop") != ((
                 choice["index"]
                 if type(choice.get("index")) is int
-                else position) in tool_indexes, frame
+                else position) in tool_indexes), frame
             assert not finished, frame
             finished = True
 # Wave 134 batch C: a choice stating index 5 for a
@@ -2582,6 +2589,13 @@ assert stop is None or stop.strip().lower() != "tool_use" \
     or any(isinstance(b, dict)
            and b.get("type") == "tool_use"
            for b in resp.get("content", [])), resp
+# Wave 166 batch C (proof.sh twin): the converse -
+# end_turn beside a tool_use block completed the
+# demo; server_tool_use beside end_turn is honest.
+assert stop is None or stop.strip().lower() == "tool_use" \
+    or not any(isinstance(b, dict)
+               and b.get("type") == "tool_use"
+               for b in resp.get("content", [])), resp
 assert stop is None or stop.strip().lower() != "stop_sequence" \
     or resp.get("stop_sequence"), resp
 assert not isinstance(usage, dict) \

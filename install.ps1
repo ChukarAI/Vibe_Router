@@ -390,16 +390,26 @@ if ($env:VIBE_ROUTER_BASE_URL) {
     # normalize before the query/fragment split
     # and percent-decode too, so a fullwidth
     # question/hash/percent states what it spells.
-    $BaseNorm = (ConvertTo-IdnaNormalized $BaseNorm).ToLowerInvariant()
-    $BaseNorm = ($BaseNorm -split '[?#]')[0]
-    try { $BaseNorm = [uri]::UnescapeDataString($BaseNorm).ToLowerInvariant() } catch { }
-    # Wave 160/161 batch C (install.sh parity): IDNA
-    # maps the Unicode dots, fullwidth host letters,
-    # and ignored chars to the same GitHub asset;
-    # normalize for judgement, lowering again after
-    # (a fullwidth uppercase letter states its case
-    # only once normalized).
-    $BaseNorm = (ConvertTo-IdnaNormalized $BaseNorm).ToLowerInvariant()
+    # Wave 166 batch C (install.sh parity): one
+    # pass was not enough - the percent-encoded
+    # fullwidth percent (%EF%BC%8567ithub.com)
+    # decoded to a fullwidth percent only after
+    # the split/decode had run and died as a
+    # malformed authority instead of refusing by
+    # name (the plain %2567ithub double encoding
+    # and a percent-encoded query/fragment/slash
+    # evaded the same way). Judge to a fixed
+    # point, bounded, lowering again each round
+    # (a decoded or normalized letter states its
+    # case only once it appears).
+    for ($BaseRound = 0; $BaseRound -lt 8; $BaseRound++) {
+        $BasePrev = $BaseNorm
+        $BaseNorm = (ConvertTo-IdnaNormalized $BaseNorm).ToLowerInvariant().Replace('\', '/')
+        $BaseNorm = ($BaseNorm -split '[?#]')[0]
+        try { $BaseNorm = [uri]::UnescapeDataString($BaseNorm) } catch { }
+        $BaseNorm = (ConvertTo-IdnaNormalized $BaseNorm).ToLowerInvariant().Replace('\', '/')
+        if ($BaseNorm -eq $BasePrev) { break }
+    }
     # Wave 162 batch C (install.sh parity): curl
     # resolves a single or tripled scheme slash to
     # the same host; collapse for judgement, and
@@ -463,6 +473,40 @@ $BaseUrl = if ($env:VIBE_ROUTER_BASE_URL) { $env:VIBE_ROUTER_BASE_URL }
 # a malformed authority.
 $BaseUrl = ConvertTo-IdnaNormalized $BaseUrl
 $BaseUrl = $BaseUrl -replace '^(?i)(https?)://*', '$1://'
+# Wave 166 batch C (install.sh parity): a mirror
+# host spelled through the double layer
+# (%EF%BC%856Dirror.example, %256Dirror.example)
+# died as a malformed authority instead of
+# installing. Decode the host[:port] alone to
+# the same fixed point - never the userinfo
+# (credential data) and never the path (the
+# mirror's own encoding) - and only when the
+# decoded form is a plain host[:port].
+if ($BaseUrl -match '^(?i)(https?)://([^/]*)(/.*)?$') {
+    $MirrorScheme = $Matches[1]
+    $MirrorAuthority = $Matches[2]
+    $MirrorSuffix = $Matches[3]
+    $MirrorUserinfo = ''
+    $MirrorHostPort = $MirrorAuthority
+    if ($MirrorAuthority.Contains('@')) {
+        $MirrorAt = $MirrorAuthority.LastIndexOf('@')
+        $MirrorUserinfo = $MirrorAuthority.Substring(0, $MirrorAt + 1)
+        $MirrorHostPort = $MirrorAuthority.Substring($MirrorAt + 1)
+    }
+    if ($MirrorHostPort.Contains('%')) {
+        $MirrorDecoded = $MirrorHostPort
+        for ($MirrorRound = 0; $MirrorRound -lt 8; $MirrorRound++) {
+            $MirrorPrev = $MirrorDecoded
+            $MirrorDecoded = ConvertTo-IdnaNormalized $MirrorDecoded
+            try { $MirrorDecoded = [uri]::UnescapeDataString($MirrorDecoded) } catch { }
+            $MirrorDecoded = ConvertTo-IdnaNormalized $MirrorDecoded
+            if ($MirrorDecoded -eq $MirrorPrev) { break }
+        }
+        if ($MirrorDecoded -match '^[A-Za-z0-9._-]+(:[0-9]*)?$') {
+            $BaseUrl = $MirrorScheme + '://' + $MirrorUserinfo + $MirrorDecoded + $MirrorSuffix
+        }
+    }
+}
 # A mirror base URL pasted with a trailing slash doubled
 # the separator in every download URL, which strict
 # static hosts 404 (wave 101 batch C). Strip trailing

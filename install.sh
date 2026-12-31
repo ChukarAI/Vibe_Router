@@ -332,6 +332,28 @@ idna_normalize() {
       LC_ALL=C sed "s/$_idna_vs_pat//g"
 }
 
+# One percent-decode pass (wave 166 batch C): the
+# v0.1.0 judgement below and the mirror host
+# normalization share it, so a spelling one side
+# judges is the spelling the other side installs.
+percent_decode() {
+  _pct_decoded=""
+  _pct_rest=$1
+  while case "$_pct_rest" in *%*) true ;; *) false ;; esac; do
+    _pct_decoded="$_pct_decoded${_pct_rest%%\%*}"
+    _pct_rest="${_pct_rest#*%}"
+    _pct_hex="$(printf '%.2s' "$_pct_rest")"
+    case "$_pct_hex" in
+      [0-9a-fA-F][0-9a-fA-F])
+        _pct_decoded="$_pct_decoded$(printf "\\$(printf '%03o' "0x$_pct_hex")")"
+        _pct_rest="${_pct_rest#??}"
+        ;;
+      *) _pct_decoded="$_pct_decoded%" ;;
+    esac
+  done
+  printf '%s' "$_pct_decoded$_pct_rest"
+}
+
 # Strict IPv4/IPv6 grammar, mirroring docker-entrypoint.sh
 # (wave 115 batch C): the mirror authority check below was
 # charset/balance-level for bracketed IPv6, so `[1:2:3]`, a
@@ -1037,34 +1059,31 @@ if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
   # it spells and a fullwidth percent states the
   # encoding it spells (the post-decode pass
   # below still judges percent-encoded letters).
-  base_norm="$(idna_normalize "$base_norm" | tr '[:upper:]' '[:lower:]')"
-  base_norm="${base_norm%%[?#]*}"
-  base_decoded=""
-  base_rest="$base_norm"
-  while case "$base_rest" in *%*) true ;; *) false ;; esac; do
-    base_decoded="$base_decoded${base_rest%%\%*}"
-    base_rest="${base_rest#*%}"
-    base_hex="$(printf '%.2s' "$base_rest")"
-    case "$base_hex" in
-      [0-9a-f][0-9a-f])
-        base_decoded="$base_decoded$(printf "\\$(printf '%03o' "0x$base_hex")")"
-        base_rest="${base_rest#??}"
-        ;;
-      *) base_decoded="$base_decoded%" ;;
-    esac
+  # Wave 166 batch C: one pass was not enough -
+  # the percent-encoded fullwidth percent
+  # (%EF%BC%8567ithub.com) decoded to a fullwidth
+  # percent only after the strip/decode had run,
+  # so it stated %67ithub.com to nobody and died
+  # as a malformed authority instead of refusing
+  # by name (the plain %2567ithub double encoding
+  # and a percent-encoded query/fragment/slash
+  # evaded the same way, and downloaded). Judge
+  # to a fixed point, bounded: each round
+  # normalizes, drops the query/fragment it now
+  # states, percent-decodes, and lowers again (a
+  # decoded or normalized letter states its case
+  # only once it appears), until a round changes
+  # nothing.
+  base_round=0
+  while [ "$base_round" -lt 8 ]; do
+    base_prev="$base_norm"
+    base_norm="$(idna_normalize "$base_norm" | tr '[:upper:]\\' '[:lower:]/')"
+    base_norm="${base_norm%%[?#]*}"
+    base_norm="$(percent_decode "$base_norm")"
+    base_norm="$(idna_normalize "$base_norm" | tr '[:upper:]\\' '[:lower:]/')"
+    [ "$base_norm" = "$base_prev" ] && break
+    base_round=$((base_round + 1))
   done
-  # A percent-decoded letter (%43 = C) states its
-  # case after the first lowering; lower again.
-  base_norm="$(printf '%s' "$base_decoded$base_rest" | tr '[:upper:]' '[:lower:]')"
-  # Wave 160/161 batch C: curl/IDNA maps the Unicode
-  # dots, fullwidth host letters, and ignored chars
-  # to the same GitHub asset (see idna_normalize);
-  # normalize for judgement here (the mirror base
-  # below gets the same normalization to install).
-  # A fullwidth uppercase letter states its case
-  # after the first lowering; lower again (the
-  # percent-decode twin above).
-  base_norm="$(idna_normalize "$base_norm" | tr '[:upper:]' '[:lower:]')"
   # Wave 162 batch C: curl resolves a single or
   # tripled scheme slash to the same host
   # (https:/github.com/... and
@@ -1160,6 +1179,64 @@ base_url="$(idna_normalize "$base_url")"
 # above, for the mirror base alike (a single- or
 # triple-slash mirror is the same host to curl).
 base_url="$(printf '%s' "$base_url" | sed -e 's|^\([Hh][Tt][Tt][Pp][Ss]\)://*|\1://|' -e 's|^\([Hh][Tt][Tt][Pp]\)://*|\1://|')"
+# Wave 166 batch C (judgement twin above): a
+# mirror host spelled through the double layer
+# (%EF%BC%856Dirror.example, %256Dirror.example)
+# died as a malformed authority instead of
+# installing. Decode the host[:port] alone to the
+# same fixed point - never the userinfo (its
+# percent-encoding is credential data) and never
+# the path (its encoding is the mirror's own) -
+# and only when the decoded form is a plain
+# host[:port]; anything else keeps the spelling
+# it arrived in and the authority judge below
+# refuses it by name as before.
+case "$base_url" in
+  *://*%*)
+    _mirror_scheme="${base_url%%://*}"
+    _mirror_rest="${base_url#*://}"
+    case "$_mirror_rest" in
+      */*)
+        _mirror_authority="${_mirror_rest%%/*}"
+        _mirror_suffix="/${_mirror_rest#*/}"
+        ;;
+      *)
+        _mirror_authority="$_mirror_rest"
+        _mirror_suffix=""
+        ;;
+    esac
+    case "$_mirror_authority" in
+      *@*)
+        _mirror_userinfo="${_mirror_authority%@*}@"
+        _mirror_hostport="${_mirror_authority##*@}"
+        ;;
+      *)
+        _mirror_userinfo=""
+        _mirror_hostport="$_mirror_authority"
+        ;;
+    esac
+    case "$_mirror_hostport" in
+      *%*)
+        _mirror_decoded="$_mirror_hostport"
+        _mirror_round=0
+        while [ "$_mirror_round" -lt 8 ]; do
+          _mirror_prev="$_mirror_decoded"
+          _mirror_decoded="$(idna_normalize "$_mirror_decoded")"
+          _mirror_decoded="$(percent_decode "$_mirror_decoded")"
+          _mirror_decoded="$(idna_normalize "$_mirror_decoded")"
+          [ "$_mirror_decoded" = "$_mirror_prev" ] && break
+          _mirror_round=$((_mirror_round + 1))
+        done
+        case "$_mirror_decoded" in
+          ''|*[!A-Za-z0-9._:-]*|*:*:*) ;;
+          *)
+            base_url="$_mirror_scheme://$_mirror_userinfo$_mirror_decoded$_mirror_suffix"
+            ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
 # A mirror base URL pasted with a trailing slash (the
 # natural spelling) doubled the separator in every
 # download URL (`...//vibe-router-...tar.gz`), which
