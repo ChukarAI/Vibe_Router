@@ -2507,16 +2507,50 @@ async fn apply_catalog_doc(
     // retained snapshot all stay at last-good). A feed that was
     // always empty has no last-good to keep and applies as
     // empty; a shrink to a non-empty set still delists normally.
-    let present_collections = [
-        "providers",
-        "daily_free_chain",
-        "provider_models",
-        "keyless_endpoints",
-        "providers_catalog",
-    ]
-    .into_iter()
-    .filter_map(|key| doc.get(key).and_then(|v| v.as_array()));
-    if present_collections.clone().all(|arr| arr.is_empty()) && tracked.has_contribution() {
+    // Wave 166 batch B: emptiness is judged after parsing,
+    // not on the raw arrays. A publish whose every entry
+    // was malformed with no readable id (providers
+    // [null, 42, {}], a chain of non-strings, an empty-id
+    // entry) is non-empty raw yet carries nothing usable,
+    // and applying it stale-cleanup delisted every
+    // last-good registration and the chain exactly like
+    // the all-empty feed above. One usable entry in any
+    // present collection (a named entry, a chain string)
+    // makes the feed a real shrink and it applies.
+    let (mut providers, malformed_legacy): (Vec<CatalogProvider>, _) =
+        parse_entries(doc, "providers", &["id"]);
+    let (mut provider_models, malformed_provider_models): (Vec<RadarProviderModel>, _) =
+        parse_entries(doc, "provider_models", &["id"]);
+    let (mut keyless_endpoints, malformed_keyless): (Vec<RadarKeylessEndpoint>, _) =
+        parse_entries(doc, "keyless_endpoints", &["name"]);
+    let (mut providers_catalog, malformed_catalog): (Vec<RadarCatalogProvider>, _) =
+        parse_entries(doc, "providers_catalog", &["provider_id"]);
+    let mut daily_free_chain: Vec<String> = doc
+        .get("daily_free_chain")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    // A malformed entry with a readable id still states
+    // that provider (its registration is protected below,
+    // a parse error is not a delisting), so it counts as
+    // stated content; only a feed stating nothing at all
+    // is effectively empty.
+    let any_usable = !malformed_legacy.is_empty()
+        || !malformed_provider_models.is_empty()
+        || !malformed_keyless.is_empty()
+        || !malformed_catalog.is_empty()
+        || providers.iter().any(|p| !p.id.trim().is_empty())
+        || provider_models.iter().any(|m| !m.id.trim().is_empty())
+        || keyless_endpoints.iter().any(|e| !e.name.trim().is_empty())
+        || providers_catalog
+            .iter()
+            .any(|p| !p.provider_id.trim().is_empty())
+        || daily_free_chain.iter().any(|id| !id.trim().is_empty());
+    if !any_usable && tracked.has_contribution() {
         tracing::warn!(
             "catalog feed is valid but empty after a non-empty feed; \
              keeping last-good catalog state"
@@ -2530,13 +2564,6 @@ async fn apply_catalog_doc(
     // This feed will be applied: advance the sync counter the
     // retention last-seen stamps are taken from.
     tracked.sync_counter = tracked.sync_counter.wrapping_add(1);
-    let (mut providers, malformed_legacy) = parse_entries(doc, "providers", &["id"]);
-    let (mut provider_models, malformed_provider_models) =
-        parse_entries(doc, "provider_models", &["id"]);
-    let (mut keyless_endpoints, malformed_keyless) =
-        parse_entries(doc, "keyless_endpoints", &["name"]);
-    let (mut providers_catalog, malformed_catalog) =
-        parse_entries(doc, "providers_catalog", &["provider_id"]);
     // Truncation is recorded per collection: a truncated
     // collection is present for additions/refresh but absent
     // for deletions, so its tail entries are retained rather
@@ -2578,15 +2605,6 @@ async fn apply_catalog_doc(
         "keyless_endpoints",
         |e: &mut RadarKeylessEndpoint| &mut e.models,
     );
-    let mut daily_free_chain: Vec<String> = doc
-        .get("daily_free_chain")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
     let chain_truncated =
         truncate_logged(&mut daily_free_chain, MAX_FEED_CHAIN, "daily_free_chain");
     let catalog = RemoteCatalog {

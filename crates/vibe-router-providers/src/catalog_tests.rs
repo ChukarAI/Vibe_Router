@@ -445,6 +445,82 @@ async fn always_empty_feed_syncs_as_empty() {
 }
 
 #[tokio::test]
+async fn all_malformed_feed_keeps_last_good_wave166() {
+    // Wave 166 batch B: the keep-last-good guard judged the
+    // raw arrays, so a publish whose every entry was
+    // malformed with no readable id (providers [null, 42,
+    // {}], a chain of non-strings) was non-empty raw yet
+    // parsed to nothing usable — and applied, stale-cleanup
+    // delisting every last-good registration and the chain.
+    // Effectively-empty is empty: same Err/fast-retry, same
+    // retained state; a recovered feed still syncs and a
+    // non-empty shrink still delists.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("catpub").is_some());
+    assert!(registry.combo("daily-free").is_some());
+
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        &serde_json::json!({
+            "providers": [null, 42, {}, {"id": "", "base_url": ""}],
+            "providers_catalog": ["junk"],
+            "keyless_endpoints": [true],
+            "provider_models": [[]],
+            "daily_free_chain": [null, 7]
+        })
+        .to_string(),
+    )
+    .await;
+    let err = sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect_err("all-malformed feed after a non-empty feed is a sync error");
+    assert!(err.contains("empty"), "{err}");
+    assert!(
+        registry.provider("catpub").is_some(),
+        "last-good registration kept"
+    );
+    assert!(registry.combo("daily-free").is_some(), "chain kept");
+    assert!(!tracked.is_empty(), "ownership state kept");
+
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"otherpub","base_url":"https://93.184.216.11/v1/chat/completions",
+                 "models":[{"id":"m2"}]}
+            ],
+            "daily_free_chain": ["otherpub/m2"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("otherpub").is_some());
+    assert!(
+        registry.provider("catpub").is_none(),
+        "non-empty shrink still delists"
+    );
+}
+
+#[tokio::test]
 async fn disabled_runtime_provider_is_not_reregistered_by_catalog_refresh() {
     // M-4: an operator-disabled runtime provider (enabled:false —
     // deregistered, disable remembered) must stay deregistered
