@@ -22996,6 +22996,322 @@ if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status
     }
 
     #[test]
+    fn first_touch_wave161_proof_stated_nulls_messages_cache_demo_exact_installer_idna() {
+        // Wave 161 batch C: the stated figures met
+        // each other (waves 154-160), but a figure
+        // stated null read as absent at every meet,
+        // so hostile modes scored fake 9/9: health
+        // started_at_unix null; the router-injected
+        // cost/cost_micros null on completion,
+        // responses, messages, and stream; a total
+        // null beside both stated sides (the
+        // normalizer recomputes a stated total); the
+        // converter-stated completed_at/output_text/
+        // stop_reason/input_tokens null; the model
+        // null on every surface (the router rewrites
+        // or states it); and the usage-row record
+        // figures null (provider / served_model /
+        // operation / requested_model / prompt /
+        // completion / cost_micros) beside the
+        // completion that stated them all. The
+        // messages twin: the Anthropic input side
+        // excludes the cache sides, so the wave-160
+        // context fit judged input+output while the
+        // stated prompt (input + cache_read) served
+        // past the catalog context. The demo twin:
+        // exact token sides rode beside an unasserted
+        // body cost, and the stream/messages/
+        // embeddings beats never asserted their exact
+        // mock figures. The installer twin: partial
+        // fullwidth, fullwidth uppercase, a fullwidth
+        // .com/www, and IDNA-ignored chars (soft
+        // hyphen, zero-width space, word joiner,
+        // variation selector) inside github.com
+        // evaded the v0.1.0 by-name refusal.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave161");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; wfmt=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; -w) wfmt=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+now=$(date +%s); start=$((now - 60))
+boss='{"model":"m","status":"ready","class":"flagship","context_window":128000,"context_window_defaulted":false,"readiness":{"basis":"observed_success"}}'
+code='{"model":"m","status":"ready","class":"coder","context_window":128000,"context_window_defaulted":false,"recommended_ticket_size":"M","readiness":{"basis":"observed_success"}}'
+role='{"model":"m","status":"ready","class":"fast","context_window":128000,"context_window_defaulted":false,"readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$boss,\"code\":$code,\"debug\":$role,\"chat\":$role}}"
+limits='"context_length":128000,"max_output":4096,'
+limits_served=$limits
+mcache=""
+case "$PROOF_STUB_MODE" in
+  messages_cache_context)
+    limits_served='"context_length":6,"max_output":1,'
+    mcache=',"cache_read_input_tokens":1' ;;
+esac
+price='"free":false,"price_micros":{"prompt":1000000,"completion":2000000}'
+models="{\"object\":\"list\",\"data\":[{\"id\":\"m\",\"object\":\"model\",\"tier\":\"strong\",\"latency_p50_ms\":1,$limits$price},{\"id\":\"stub/m\",\"object\":\"model\",\"tier\":\"strong\",\"latency_p50_ms\":1,$limits_served$price}]}"
+ccost=7; rcost=7; mcost=7; scost=7
+cmodel='"m"'; rmodel='"m"'; mmodel='"m"'; smodel='"m"'
+ctotal=6; rtotal=6; stotal=6
+completed=$now; output_text='"OK"'; stop_reason='"end_turn"'; mp=5
+health_ready="{\"status\":\"ok\",\"started_at_unix\":$start}"
+urow_provider='"stub"'; urow_served='"stub/m"'; urow_operation='"chat"'
+urow_requested='"m"'; urow_prompt=5; urow_completion=1; urow_cost=7
+case "$PROOF_STUB_MODE" in
+  health_started_null) health_ready='{"status":"ok","started_at_unix":null}' ;;
+  completion_cost_null) ccost=null_cost ;;
+  completion_cost_micros_null) ccost=null_micros ;;
+  completion_total_null) ctotal=null ;;
+  completion_model_null) cmodel=null ;;
+  responses_cost_micros_null) rcost=null_micros ;;
+  responses_total_null) rtotal=null ;;
+  responses_completed_null) completed=null ;;
+  responses_output_text_null) output_text=null ;;
+  responses_model_null) rmodel=null ;;
+  messages_stop_null) stop_reason=null ;;
+  messages_cost_micros_null) mcost=null_micros ;;
+  messages_input_null) mp=null ;;
+  messages_model_null) mmodel=null ;;
+  stream_cost_micros_null) scost=null_micros ;;
+  stream_total_null) stotal=null ;;
+  stream_model_null) smodel=null ;;
+  usage_provider_null) urow_provider=null ;;
+  usage_served_null) urow_served=null ;;
+  usage_operation_null) urow_operation=null ;;
+  usage_requested_null) urow_requested=null ;;
+  usage_prompt_null) urow_prompt=null ;;
+  usage_completion_null) urow_completion=null ;;
+  usage_cost_null) urow_cost=null ;;
+esac
+cost_block() {
+  case "$1" in
+    null_cost) printf ',"cost_micros":7,"cost":null' ;;
+    null_micros) printf ',"cost_micros":null,"cost":0.000007' ;;
+    *) printf ',"cost_micros":%s,"cost":0.00000%s' "$1" "$1" ;;
+  esac
+}
+completion="{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":$now,\"model\":$cmodel,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":$ctotal$(cost_block $ccost)}}"
+responses="{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":$now,\"completed_at\":$completed,\"model\":$rmodel,\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\",\"annotations\":[],\"logprobs\":[]}]}],\"output_text\":$output_text,\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":$rtotal$(cost_block $rcost)}}"
+messages="{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":$mmodel,\"stop_reason\":$stop_reason,\"stop_sequence\":null,\"content\":[{\"type\":\"text\",\"text\":\"OK\"}],\"usage\":{\"input_tokens\":$mp,\"output_tokens\":1$mcache$(cost_block $mcost)}}"
+health_live='{"status":"ok"}'
+usage="{\"rows\":[{\"request_id\":\"req-1\",\"status\":200,\"error_code\":null,\"requested_model\":$urow_requested,\"served_model\":$urow_served,\"operation\":$urow_operation,\"provider\":$urow_provider,\"prompt_tokens\":$urow_prompt,\"completion_tokens\":$urow_completion,\"cost_micros\":$urow_cost}]}"
+stream="data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":$now,\"model\":$smodel,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":$stotal$(cost_block $scost)}}
+
+data: [DONE]
+
+"
+rid="req-1"; surface=plain; cost_hdr=""
+case "$url" in
+  */v1/responses) rid="req-2"; surface=responses; cost_hdr=$rcost ;;
+  */v1/messages) rid="req-3"; surface=messages; cost_hdr=$mcost ;;
+  */v1/chat/completions) case "$body" in *stream*) rid="req-4"; surface=stream ;; *) surface=chat; cost_hdr=$ccost ;; esac ;;
+esac
+ctype='application/json'
+[ "$surface" = stream ] && ctype='text/event-stream'
+extra=""
+if [ "$surface" != plain ]; then
+  extra="x-vibe-router-served-model: stub/m\r\nx-vr-served-model: stub/m\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\nx-vibe-router-cache: MISS\r\nx-vr-cache: MISS\r\nx-vibe-router-latency-ms: 1\r\nx-vr-latency-ms: 1\r\n"
+  case "$cost_hdr" in
+    null_cost|null_micros) cost_hdr=7 ;;
+  esac
+  if [ -n "$cost_hdr" ]; then
+    extra="${extra}x-vibe-router-cost-micros: $cost_hdr\r\nx-vr-cost-micros: $cost_hdr\r\n"
+  fi
+fi
+if [ -n "$hdrs" ]; then
+  printf "HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: %s\r\nx-request-id: %s\r\nx-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n$extra\r\n" "$ctype" "$rid" "$rid" > "$hdrs"
+fi
+case "$url" in
+  */health/live) out=$health_live;;
+  */health/ready) out=$health_ready;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+status_out='200'
+case "$wfmt" in *time_total*) status_out='200 0.001';; esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '%s' "$status_out"; else printf '%s\n%s' "$out" "$status_out"; fi
+"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest_stated");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest stated-figure proof still passes 9/9: {text}"
+        );
+        for (mode, fail) in [
+            ("health_started_null", "FAIL health/ready"),
+            ("completion_cost_null", "FAIL completion"),
+            ("completion_cost_micros_null", "FAIL completion"),
+            ("completion_total_null", "FAIL completion"),
+            ("completion_model_null", "FAIL completion"),
+            ("responses_cost_micros_null", "FAIL responses"),
+            ("responses_total_null", "FAIL responses"),
+            ("responses_completed_null", "FAIL responses"),
+            ("responses_output_text_null", "FAIL responses"),
+            ("responses_model_null", "FAIL responses"),
+            ("messages_stop_null", "FAIL messages"),
+            ("messages_cost_micros_null", "FAIL messages"),
+            ("messages_input_null", "FAIL messages"),
+            ("messages_model_null", "FAIL messages"),
+            ("messages_cache_context", "FAIL messages"),
+            ("stream_cost_micros_null", "FAIL stream"),
+            ("stream_total_null", "FAIL stream"),
+            ("stream_model_null", "FAIL stream"),
+            ("usage_provider_null", "FAIL usage row"),
+            ("usage_served_null", "FAIL usage row"),
+            ("usage_operation_null", "FAIL usage row"),
+            ("usage_requested_null", "FAIL usage row"),
+            ("usage_prompt_null", "FAIL usage row"),
+            ("usage_completion_null", "FAIL usage row"),
+            ("usage_cost_null", "FAIL usage row"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(fail),
+                "{mode} must fail with \"{fail}\": {text}"
+            );
+        }
+        // Installer twin: partial fullwidth,
+        // fullwidth uppercase / .com / www, and
+        // IDNA-ignored chars inside github.com are
+        // the same GitHub asset and refuse by name
+        // pre-download.
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_installer = |base: &str| {
+            std::fs::remove_file(&log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        ibin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            (
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                log.exists(),
+            )
+        };
+        for base in [
+            "https://\u{ff47}ithub.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.\u{ff43}\u{ff4f}\u{ff4d}/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://\u{ff27}\u{ff29}\u{ff34}\u{ff28}\u{ff35}\u{ff22}.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://\u{ff57}\u{ff57}\u{ff57}.github.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://git\u{00ad}hub.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github\u{200b}.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://git\u{2060}hub.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github\u{fe0f}.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://git\u{034f}hub.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+        ] {
+            let (text, downloaded) = run_installer(base);
+            assert!(
+                text.contains("v0.1.0 predates the installer assets") && !downloaded,
+                "installer base {base} must refuse v0.1.0 pre-download: {text}"
+            );
+        }
+        // Genuine mirror bases still download, the
+        // IDNA spellings included.
+        for base in [
+            "https://\u{ff4d}\u{ff49}\u{ff52}\u{ff52}\u{ff4f}\u{ff52}.example/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://mir\u{00ad}ror.example/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+        ] {
+            let (text, downloaded) = run_installer(base);
+            assert!(
+                downloaded && !text.contains("predates the installer assets"),
+                "mirror base {base} still installs: {text}"
+            );
+        }
+        // install.ps1 twin (static: no PowerShell here).
+        let ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            ps1.contains("ConvertTo-IdnaNormalized")
+                && ps1.contains("\\uFF10")
+                && ps1.contains("0x00AD")
+                && ps1.contains("$BaseUrl = ConvertTo-IdnaNormalized $BaseUrl"),
+            "install.ps1 normalizes the IDNA spelling class for judgement and mirror"
+        );
+        // demo.sh twin (static): exact figures on
+        // every inference surface, body cost included.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.contains("priced-free cost 0")
+                && demo.contains("(12, 9, 21), frame")
+                && demo.contains("== (12, 9), resp")
+                && demo.contains("== (3, 3), resp"),
+            "demo beats assert exact mock figures on every surface"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn docker_fresh_start_entrypoint_creates_open_default_config() {
         // Wave 80 batch C: the documented fresh Docker run
         // exited — the image passed an explicit

@@ -198,6 +198,30 @@ if ($Version -eq '0.1.0' -and -not $env:VIBE_ROUTER_BASE_URL) {
     throw "install: release v0.1.0 predates the installer assets (the first release with them is 1.0.0) and cannot be installed by this script from GitHub; nothing was downloaded or installed. Build from source instead (see README Install)"
 }
 
+# Wave 161 batch C (install.sh parity): IDNA/UTS46
+# maps every fullwidth alphanumeric to ASCII and
+# ignores the soft hyphen / zero-width space / word
+# joiner / variation selector / combining grapheme
+# joiner in a host, so github.com spelled with any
+# of them (partial fullwidth, fullwidth uppercase,
+# a fullwidth .com, an ignored char inside the
+# name) is the same GitHub asset. Wave 160
+# normalized only the exact fullwidth "github"
+# sequence and the Unicode dots (\u3002 \uff0e
+# \uff61); normalize the whole spelling class in
+# one place, for judgement and for the mirror base
+# alike (an IDNA-spelled mirror still installs).
+function ConvertTo-IdnaNormalized([string]$Value) {
+    $Normalized = [regex]::Replace($Value, '[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]', {
+        param($Match) [string][char]([int][char]$Match.Value - 0xFEE0)
+    })
+    $Normalized = $Normalized.Replace("。", ".").Replace("．", ".").Replace("｡", ".").Replace("－", "-")
+    foreach ($Ignored in @([char]0x00AD, [char]0x200B, [char]0x2060, [char]0xFE0F, [char]0x034F)) {
+        $Normalized = $Normalized.Replace([string]$Ignored, "")
+    }
+    return $Normalized
+}
+
 # Wave 155 batch C (install.sh parity): spelling that
 # same default GitHub v0.1.0 download base explicitly
 # in VIBE_ROUTER_BASE_URL evaded the refusal above and
@@ -215,11 +239,13 @@ if ($env:VIBE_ROUTER_BASE_URL) {
     $BaseNorm = $env:VIBE_ROUTER_BASE_URL.ToLowerInvariant().Replace('\', '/')
     $BaseNorm = ($BaseNorm -split '[?#]')[0]
     try { $BaseNorm = [uri]::UnescapeDataString($BaseNorm).ToLowerInvariant() } catch { }
-    # Wave 160 batch C (install.sh parity): IDNA maps
-    # the Unicode dots and fullwidth host letters to
-    # the same GitHub asset; normalize for judgement.
-    # (\u3002 \uff0e \uff61 dots, fullwidth github)
-    $BaseNorm = $BaseNorm.Replace("。", ".").Replace("．", ".").Replace("｡", ".").Replace("ｇｉｔｈｕｂ", "github")
+    # Wave 160/161 batch C (install.sh parity): IDNA
+    # maps the Unicode dots, fullwidth host letters,
+    # and ignored chars to the same GitHub asset;
+    # normalize for judgement, lowering again after
+    # (a fullwidth uppercase letter states its case
+    # only once normalized).
+    $BaseNorm = (ConvertTo-IdnaNormalized $BaseNorm).ToLowerInvariant()
     if ($BaseNorm -match '^(https?)://([^/]*)(/.*)?$') {
         $BaseScheme = $Matches[1]
         $BaseAuthority = $Matches[2]
@@ -272,6 +298,11 @@ if ($env:VIBE_ROUTER_BASE_URL) {
 
 $BaseUrl = if ($env:VIBE_ROUTER_BASE_URL) { $env:VIBE_ROUTER_BASE_URL }
            else { "https://github.com/$Repo/releases/download/v$Version" }
+# Wave 160/161 batch C (install.sh parity): an
+# IDNA-spelled mirror base is the same host;
+# normalize it so it installs instead of dying as
+# a malformed authority.
+$BaseUrl = ConvertTo-IdnaNormalized $BaseUrl
 # A mirror base URL pasted with a trailing slash doubled
 # the separator in every download URL, which strict
 # static hosts 404 (wave 101 batch C). Strip trailing

@@ -83,6 +83,38 @@ fi
 
 fail() { echo "install: $*" >&2; exit 1; }
 
+# Wave 161 batch C: curl/IDNA (UTS46) maps every
+# fullwidth alphanumeric to ASCII and ignores the
+# soft hyphen / zero-width space / word joiner /
+# variation selector / combining grapheme joiner
+# in a host, so github.com spelled with any of
+# them (a partial fullwidth host, fullwidth
+# uppercase, a fullwidth .com, an ignored char
+# inside the name) is the same GitHub asset.
+# Wave 160 normalized only the exact fullwidth
+# "github" sequence and the Unicode dots; the
+# next spellings evaded the v0.1.0 by-name refusal
+# below and then died as a malformed authority
+# instead of refusing by name. Normalize the whole
+# spelling class in one place, for judgement and
+# for the mirror base alike (an IDNA-spelled
+# mirror still installs).
+idna_normalize() {
+  printf '%s' "$1" | sed \
+      -e 's/０/0/g; s/１/1/g; s/２/2/g; s/３/3/g; s/４/4/g; s/５/5/g' \
+      -e 's/６/6/g; s/７/7/g; s/８/8/g; s/９/9/g; s/Ａ/A/g; s/Ｂ/B/g' \
+      -e 's/Ｃ/C/g; s/Ｄ/D/g; s/Ｅ/E/g; s/Ｆ/F/g; s/Ｇ/G/g; s/Ｈ/H/g' \
+      -e 's/Ｉ/I/g; s/Ｊ/J/g; s/Ｋ/K/g; s/Ｌ/L/g; s/Ｍ/M/g; s/Ｎ/N/g' \
+      -e 's/Ｏ/O/g; s/Ｐ/P/g; s/Ｑ/Q/g; s/Ｒ/R/g; s/Ｓ/S/g; s/Ｔ/T/g' \
+      -e 's/Ｕ/U/g; s/Ｖ/V/g; s/Ｗ/W/g; s/Ｘ/X/g; s/Ｙ/Y/g; s/Ｚ/Z/g' \
+      -e 's/ａ/a/g; s/ｂ/b/g; s/ｃ/c/g; s/ｄ/d/g; s/ｅ/e/g; s/ｆ/f/g' \
+      -e 's/ｇ/g/g; s/ｈ/h/g; s/ｉ/i/g; s/ｊ/j/g; s/ｋ/k/g; s/ｌ/l/g' \
+      -e 's/ｍ/m/g; s/ｎ/n/g; s/ｏ/o/g; s/ｐ/p/g; s/ｑ/q/g; s/ｒ/r/g' \
+      -e 's/ｓ/s/g; s/ｔ/t/g; s/ｕ/u/g; s/ｖ/v/g; s/ｗ/w/g; s/ｘ/x/g' \
+      -e 's/ｙ/y/g; s/ｚ/z/g; s/－/-/g; s/。/./g; s/．/./g; s/｡/./g' \
+      -e 's/­//g; s/​//g; s/⁠//g; s/️//g; s/͏//g'
+}
+
 # Strict IPv4/IPv6 grammar, mirroring docker-entrypoint.sh
 # (wave 115 batch C): the mirror authority check below was
 # charset/balance-level for bracketed IPv6, so `[1:2:3]`, a
@@ -800,13 +832,15 @@ if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
   # A percent-decoded letter (%43 = C) states its
   # case after the first lowering; lower again.
   base_norm="$(printf '%s' "$base_decoded$base_rest" | tr '[:upper:]' '[:lower:]')"
-  # Wave 160 batch C: curl/IDNA maps the Unicode dots
-  # U+3002/U+FF0E/U+FF61 to "." and fullwidth host
-  # letters to ASCII, so github<dot>com spelled with
-  # them is the same GitHub asset and evaded the
-  # refusal; normalize for judgement only (the real
-  # base_url is untouched, a mirror still downloads).
-  base_norm="$(printf '%s' "$base_norm" | sed -e 's/。/./g' -e 's/．/./g' -e 's/｡/./g' -e 's/ｇｉｔｈｕｂ/github/g')"
+  # Wave 160/161 batch C: curl/IDNA maps the Unicode
+  # dots, fullwidth host letters, and ignored chars
+  # to the same GitHub asset (see idna_normalize);
+  # normalize for judgement here (the mirror base
+  # below gets the same normalization to install).
+  # A fullwidth uppercase letter states its case
+  # after the first lowering; lower again (the
+  # percent-decode twin above).
+  base_norm="$(idna_normalize "$base_norm" | tr '[:upper:]' '[:lower:]')"
   case "$base_norm" in
     http://*|https://*)
       base_scheme="${base_norm%%://*}"
@@ -883,11 +917,12 @@ if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
 fi
 
 base_url="${VIBE_ROUTER_BASE_URL:-https://github.com/${REPO}/releases/download/v${version}}"
-# Wave 160 batch C: an IDNA-spelled mirror base
-# (Unicode dots / fullwidth host) is the same host
-# to curl; normalize it so it installs instead of
-# dying as a malformed authority.
-base_url="$(printf '%s' "$base_url" | sed -e 's/。/./g' -e 's/．/./g' -e 's/｡/./g' -e 's/ｇｉｔｈｕｂ/github/g')"
+# Wave 160/161 batch C: an IDNA-spelled mirror base
+# (Unicode dots / fullwidth host / ignored chars)
+# is the same host to curl; normalize it so it
+# installs instead of dying as a malformed
+# authority.
+base_url="$(idna_normalize "$base_url")"
 # A mirror base URL pasted with a trailing slash (the
 # natural spelling) doubled the separator in every
 # download URL (`...//vibe-router-...tar.gz`), which

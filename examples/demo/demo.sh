@@ -1975,7 +1975,16 @@ print(content)'
 # Wave 160 batch C: the mock usage is exact
 # (prompt 12, completion 9 words, total 21) but no
 # beat asserted it, so inflated usage completed
-# the demo beside the exact content.
+# the demo beside the exact content. Wave 161
+# batch C: the exact token sides rode beside a
+# body cost nobody asserted - the mock models are
+# declared free, so the recorded cost is a priced
+# true 0 in the body too, yet a body stating
+# cost_micros 999999 beside the exact-zero cost
+# header completed the demo. The stream,
+# messages, and embeddings beats state the same
+# exact figures on their surfaces and assert
+# them there (the twins below).
 assert_exact_mock_usage() { # $1 = body
     printf '%s' "$1" | python3 -c '
 import json, sys
@@ -1983,7 +1992,12 @@ usage = json.load(sys.stdin).get("usage") or {}
 assert (usage.get("prompt_tokens"),
         usage.get("completion_tokens"),
         usage.get("total_tokens")) == (12, 9, 21), usage
-' || fail "completion usage is not the exact mock usage (12/9/21)"
+assert type(usage.get("cost_micros")) is int \
+    and usage["cost_micros"] == 0, usage
+_cost = usage.get("cost")
+assert _cost is None or (type(_cost) in (int, float)
+                         and _cost == 0), usage
+' || fail "completion usage is not the exact mock usage (12/9/21, priced-free cost 0)"
 }
 
 assert_content() { # $1 = body, $2 = expected substring, $3 = requested model
@@ -2228,6 +2242,13 @@ for event_type, payload in events:
         assert usage.get("cost_micros") is None \
             or usage["cost_micros"] <= 1000000000000, frame
         assert usage.get("cost_micros") in (None, 0), frame
+        # Wave 161 batch C: the terminal frame usage
+        # is the exact mock usage (12/9/21, the chat
+        # twin); a frame stating 5/1/6 beside the
+        # exact text completed the demo.
+        assert (usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+                usage.get("total_tokens")) == (12, 9, 21), frame
         assert not (type(usage.get("cost_micros")) is int
                     and type(usage.get("cost")) in (int, float)
                     and abs(usage["cost"] * 1000000
@@ -2557,6 +2578,21 @@ if isinstance(usage, dict):
                 for b in resp.get("content", [])), resp
 assert not resp.get("stop_sequence") \
     or resp.get("stop_reason") == "stop_sequence", resp
+# Wave 161 batch C: the messages usage is the
+# exact mock usage on this surface (input 12,
+# output 9, priced-free cost 0, the chat twin);
+# inflated input/output or a nonzero body cost
+# beside the exact-zero cost header completed
+# the demo.
+assert isinstance(usage, dict), resp
+assert (usage.get("input_tokens"),
+        usage.get("output_tokens")) == (12, 9), resp
+assert type(usage.get("cost_micros")) is int \
+    and usage["cost_micros"] == 0, resp
+_msg_cost = usage.get("cost")
+assert _msg_cost is None or (
+    type(_msg_cost) in (int, float)
+    and _msg_cost == 0), resp
 assert "mock-backup" in text, text
 '
 assert_ctype application/json
@@ -2680,6 +2716,12 @@ entry_indexes = [e.get("index") for e in resp["data"]
 assert len(set(entry_indexes)) == len(entry_indexes), resp
 assert type(resp["usage"]["cost_micros"]) is int, resp
 assert resp["usage"]["cost_micros"] == 0, resp
+# Wave 161 batch C: the mock embedding usage is
+# exact (prompt 3, total 3); a stated 999/999
+# beside the exact embedding and priced zero
+# completed the demo.
+assert (resp["usage"].get("prompt_tokens"),
+        resp["usage"].get("total_tokens")) == (3, 3), resp
 _cost = resp["usage"].get("cost")
 assert _cost is None or (
     type(_cost) in (int, float) and 0 <= _cost < float("inf")
