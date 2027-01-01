@@ -2031,6 +2031,7 @@ if _total is not None and len(_sides) == 1 \
 # or an unlisted catalog stays tolerated.
 CATALOG_IDS="[]"
 CATALOG_PRICES="{}"
+ASSIGN_CONTEXTS="{}"
 CATALOG_LIMITS="{}"
 CATALOG_CREATED=""
 served_in_catalog() { # headers in $HDRS
@@ -2156,16 +2157,18 @@ PYEOF
 # cost, and an absent limit/token figure stays
 # tolerated like every absent figure.
 context_fit_ok() { # $1 prompt $2 completion
-  CATALOG_LIMITS_VALUE="$CATALOG_LIMITS" PROOF_MODEL_VALUE="$MODEL" python3 - "$HDRS" "$1" "$2" <<'PYEOF'
+  CATALOG_LIMITS_VALUE="$CATALOG_LIMITS" ASSIGN_CONTEXTS_VALUE="$ASSIGN_CONTEXTS" PROOF_MODEL_VALUE="$MODEL" python3 - "$HDRS" "$1" "$2" <<'PYEOF'
 import json, os, sys
 try:
     limits = json.loads(os.environ.get(
         "CATALOG_LIMITS_VALUE") or "{}")
+    assign_contexts = json.loads(os.environ.get(
+        "ASSIGN_CONTEXTS_VALUE") or "{}")
     raw = open(sys.argv[1], encoding="utf-8",
                errors="replace").read()
 except Exception:
     sys.exit(0)
-if not limits:
+if not limits and not assign_contexts:
     sys.exit(0)
 served = None
 cache = None
@@ -2184,10 +2187,33 @@ if cache == "HIT":
 key = served if served and served != "cache" \
     else os.environ.get("PROOF_MODEL_VALUE")
 entry = limits.get(key)
-if not (isinstance(entry, list) and len(entry) == 2):
-    sys.exit(0)
-context, max_output = entry
+if isinstance(entry, list) and len(entry) == 2:
+    context, max_output = entry
+else:
+    context, max_output = None, None
 prompt, completion = sys.argv[2], sys.argv[3]
+# Wave 168 batch C: the catalog limit judged the
+# usage, but the assignment's own stated
+# context_window for the requested (or served)
+# model never met it, so roles stating a context
+# of 4 beside a 5-token prompt served for that
+# model scored 9/9. A stated assignment context
+# bounds the same prompt+completion; a role
+# model the proof did not request or get served
+# by states nothing here, and a differing
+# assignment/catalog figure alone stays
+# tolerated (combo-declared vs member).
+for _assign_key in {key, os.environ.get(
+        "PROOF_MODEL_VALUE")}:
+    _assign_ctx = assign_contexts.get(_assign_key)
+    if type(_assign_ctx) is int and prompt.isdigit() \
+            and int(prompt) > _assign_ctx:
+        sys.exit(1)
+    if type(_assign_ctx) is int and prompt.isdigit() \
+            and completion.isdigit() \
+            and int(prompt) + int(completion) \
+            > _assign_ctx:
+        sys.exit(1)
 # Wave 162 batch C: the context fit needed both
 # sides stated, so a prompt side alone past the
 # stated context (completion unstated) scored
@@ -2867,7 +2893,14 @@ print(all(ready.get(k) is None or ready.get(k) == v
 if [ -z "${HEALTH_STARTED:-}" ]; then
   HEALTH_STARTED="$(printf '%s' "$BODY" | json_get "d.get('started_at_unix') if isinstance(d,dict) and type(d.get('started_at_unix')) in (int,float) else (calendar.timegm((int(d['started_at'][:4]),int(d['started_at'][5:7]),int(d['started_at'][8:10]),int(d['started_at'][11:13]),int(d['started_at'][14:16]),int(d['started_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('started_at'),str) and len(d.get('started_at'))==20 and (d['started_at'][:4]+d['started_at'][5:7]+d['started_at'][8:10]+d['started_at'][11:13]+d['started_at'][14:16]+d['started_at'][17:19]).isdigit() else (time.time() - (d.get('uptime_secs') if type(d.get('uptime_secs')) in (int,float) else d.get('uptime')) if isinstance(d,dict) and (type(d.get('uptime_secs')) in (int,float) or type(d.get('uptime')) in (int,float)) else ''))")"
 fi
-if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && [ "$HEALTH_SAME" = True ] && printf '%s' "$BODY" | health_keys_ok && headers_ok application/json health-ready "$(printf '%s' "$BODY" | wc -c)"; then
+# Wave 168 batch C: a ready probe stating
+# ready_count 0 beside status ok scored 9/9; the
+# ready verdict and a stated zero ready count
+# contradict each other on this probe (the live
+# probe stating zero stays honest: alive with
+# nothing ready yet).
+READY_COUNT_OK="$(printf '%s' "$BODY" | json_get "not isinstance(d,dict) or d.get('ready_count') is None or (type(d.get('ready_count')) is int and d.get('ready_count') >= 1)")"
+if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ] && [ "$HEALTH_SAME" = True ] && [ "$READY_COUNT_OK" = True ] && printf '%s' "$BODY" | health_keys_ok && headers_ok application/json health-ready "$(printf '%s' "$BODY" | wc -c)"; then
   pass "health/ready 200"
 else
   fail "health/ready status=$STATUS body=$(sanitize_display "$BODY")"
@@ -2876,6 +2909,7 @@ fi
 # 2. Assignment: every role named and ready, readiness basis stated.
 ASSIGN_MODELS=""
 ASSIGN_ROLES="{}"
+ASSIGN_CONTEXTS="{}"
 ASSIGN_REFRESHED=""
 BODY="$(req GET /v1/assignment)"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" != 200 ]; then
@@ -2951,6 +2985,11 @@ else
   # entry for the model being proved) scored 9/9.
   ASSIGN_MODELS="$(printf '%s' "$BODY" | json_get "'\\n'.join(sorted({v.get('model') for v in d.get('roles',{}).values() if isinstance(v,dict) and isinstance(v.get('model'),str)})) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else ''")"
   ASSIGN_ROLES="$(printf '%s' "$BODY" | json_get "json.dumps({k: {f: v[f] for f in ('model', 'name', 'tier', 'quality_score', 'offer', 'status', 'readiness') if f in v} for k, v in d.get('roles', {}).items() if isinstance(v, dict)}) if isinstance(d, dict) and isinstance(d.get('roles'), dict) else '{}'")"
+  # Wave 168 batch C: capture each role model's
+  # stated context_window for the context fit
+  # below (the assignment figure beside the
+  # catalog limit, judged where usage meets it).
+  ASSIGN_CONTEXTS="$(printf '%s' "$BODY" | json_get "json.dumps({v['model']: v['context_window'] for v in d.get('roles',{}).values() if isinstance(v,dict) and isinstance(v.get('model'),str) and type(v.get('context_window')) is int}) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else '{}'")"
   ASSIGN_REFRESHED="$(printf '%s' "$BODY" | json_get "calendar.timegm((int(d['refreshed_at'][:4]),int(d['refreshed_at'][5:7]),int(d['refreshed_at'][8:10]),int(d['refreshed_at'][11:13]),int(d['refreshed_at'][14:16]),int(d['refreshed_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('refreshed_at'),str) and len(d.get('refreshed_at'))==20 and (d['refreshed_at'][:4]+d['refreshed_at'][5:7]+d['refreshed_at'][8:10]+d['refreshed_at'][11:13]+d['refreshed_at'][14:16]+d['refreshed_at'][17:19]).isdigit() else ''")"
   # Wave 151 batch C: refreshed_at is this process's
   # catalog refresh, so it cannot precede the process

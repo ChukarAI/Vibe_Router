@@ -148,7 +148,20 @@ fail() { echo "install: $*" >&2; exit 1; }
 # installing, and the structural spellings in the
 # path (v0.1.0 with a double-question query, a
 # two-dot dot segment) downloaded instead of
-# refusing by name.
+# refusing by name. Wave 168 batch C: the last
+# NFKC-to-ASCII layer (159 codepoints:
+# parenthesized letters/digits U+2474-24B5 and
+# U+1F110-1F129, remaining fullwidth punctuation,
+# small/vertical forms U+FE10-FE69,
+# superscript/subscript + = ( ), U+203C/2048/2049,
+# U+037E, digit-comma U+1F101-1F10A, doubled
+# equals U+2A74-2A76, NFKC spaces) evaded it
+# again: v0.1.0 with a U+2049 query downloaded
+# instead of refusing by name, and a mirror
+# spelled with fullwidth IPv6 brackets died as a
+# malformed authority instead of installing.
+# With this layer every codepoint whose NFKC is
+# plain ASCII is normalized.
 idna_normalize() {
   # Supplementary variation selectors U+E0100-E01EF
   # are the UTF-8 bytes F3 A0 84-87 80-BF; strip
@@ -378,6 +391,34 @@ idna_normalize() {
       -e 's|ﬅ|st|g; s|ﬆ|st|g; s|︙|...|g; s|︰|..|g; s|🄭|CD|g; s|🄮|WZ|g' \
       -e 's|🅊|HV|g; s|🅋|MV|g; s|🅌|SD|g; s|🅍|SS|g; s|🅎|PPV|g; s|🅏|WC|g' \
       -e 's|🅪|MC|g; s|🅫|MD|g; s|🅬|MR|g; s|🆐|DJ|g' \
+      -e 's| | |g; s|;|;|g; s|`|`|g; s| | |g; s| | |g; s| | |g' \
+      -e 's| | |g; s| | |g; s| | |g; s| | |g; s| | |g; s| | |g' \
+      -e 's| | |g; s| | |g; s| | |g; s|‼|!!|g; s|⁈|?!|g; s|⁉|!?|g' \
+      -e 's| | |g; s|⁺|+|g; s|⁼|=|g; s|⁽|(|g; s|⁾|)|g; s|₊|+|g' \
+      -e 's|₌|=|g; s|₍|(|g; s|₎|)|g; s|⑴|(1)|g; s|⑵|(2)|g; s|⑶|(3)|g' \
+      -e 's|⑷|(4)|g; s|⑸|(5)|g; s|⑹|(6)|g; s|⑺|(7)|g; s|⑻|(8)|g; s|⑼|(9)|g' \
+      -e 's|⑽|(10)|g; s|⑾|(11)|g; s|⑿|(12)|g; s|⒀|(13)|g; s|⒁|(14)|g; s|⒂|(15)|g' \
+      -e 's|⒃|(16)|g; s|⒄|(17)|g; s|⒅|(18)|g; s|⒆|(19)|g; s|⒇|(20)|g; s|⒜|(a)|g' \
+      -e 's|⒝|(b)|g; s|⒞|(c)|g; s|⒟|(d)|g; s|⒠|(e)|g; s|⒡|(f)|g; s|⒢|(g)|g' \
+      -e 's|⒣|(h)|g; s|⒤|(i)|g; s|⒥|(j)|g; s|⒦|(k)|g; s|⒧|(l)|g; s|⒨|(m)|g' \
+      -e 's|⒩|(n)|g; s|⒪|(o)|g; s|⒫|(p)|g; s|⒬|(q)|g; s|⒭|(r)|g; s|⒮|(s)|g' \
+      -e 's|⒯|(t)|g; s|⒰|(u)|g; s|⒱|(v)|g; s|⒲|(w)|g; s|⒳|(x)|g; s|⒴|(y)|g' \
+      -e 's|⒵|(z)|g; s|⩴|::=|g; s|⩵|==|g; s|⩶|===|g; s|　| |g; s|﬩|+|g' \
+      -e 's|︐|,|g; s|︔|;|g; s|︕|!|g; s|︵|(|g; s|︶|)|g; s|︷|{|g' \
+      -e 's|︸|}|g; s|﹇|[|g; s|﹈|]|g; s|﹐|,|g; s|﹔|;|g; s|﹗|!|g' \
+      -e 's|﹙|(|g; s|﹚|)|g; s|﹛|{|g; s|﹜|}|g; s|﹠|\&|g; s|﹡|*|g' \
+      -e 's|﹢|+|g; s|﹤|<|g; s|﹥|>|g; s|﹦|=|g; s|﹩|$|g; s|！|!|g' \
+      -e 's|＂|"|g; s|＄|$|g; s|＆|\&|g; s|（|(|g; s|）|)|g; s|＊|*|g' \
+      -e 's|＋|+|g; s|，|,|g; s|；|;|g; s|＜|<|g; s|＝|=|g; s|＞|>|g' \
+      -e 's|［|[|g; s|］|]|g; s|＾|^|g; s|｀|`|g; s|｛|{|g; s/｜/|/g' \
+      -e 's|｝|}|g; s|～|~|g; s|🄁|0,|g; s|🄂|1,|g; s|🄃|2,|g; s|🄄|3,|g' \
+      -e 's|🄅|4,|g; s|🄆|5,|g; s|🄇|6,|g; s|🄈|7,|g; s|🄉|8,|g; s|🄊|9,|g' \
+      -e 's|🄐|(A)|g; s|🄑|(B)|g; s|🄒|(C)|g; s|🄓|(D)|g; s|🄔|(E)|g; s|🄕|(F)|g' \
+      -e 's|🄖|(G)|g; s|🄗|(H)|g; s|🄘|(I)|g; s|🄙|(J)|g; s|🄚|(K)|g; s|🄛|(L)|g' \
+      -e 's|🄜|(M)|g; s|🄝|(N)|g; s|🄞|(O)|g; s|🄟|(P)|g; s|🄠|(Q)|g; s|🄡|(R)|g' \
+      -e 's|🄢|(S)|g; s|🄣|(T)|g; s|🄤|(U)|g; s|🄥|(V)|g; s|🄦|(W)|g; s|🄧|(X)|g' \
+      -e 's|🄨|(Y)|g; s|🄩|(Z)|g' \
+      -e "s|＇|'|g" \
       -e 's/‌//g; s/‍//g' \
       -e 's/᠋//g; s/᠌//g; s/᠍//g; s/᠏//g; s/⁤//g; s/﻿//g' \
       -e 's/︀//g; s/︁//g; s/︂//g; s/︃//g; s/︄//g; s/︅//g' \

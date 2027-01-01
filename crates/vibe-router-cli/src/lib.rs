@@ -24999,6 +24999,289 @@ else:
     }
 
     #[test]
+    fn first_touch_wave168_installer_last_nfkc_proof_assign_ctx_ready_count() {
+        // Wave 168 batch C: the last NFKC-to-ASCII
+        // layer (159 codepoints: parenthesized
+        // letters/digits, remaining fullwidth
+        // punctuation, small/vertical forms,
+        // superscript/subscript + = ( ), U+203C/
+        // 2048/2049, U+037E, digit-comma, doubled
+        // equals, NFKC spaces) evaded the installer
+        // judgement: v0.1.0 with a U+2049 query
+        // downloaded instead of refusing
+        // pre-download, and a fullwidth-bracket
+        // IPv6 mirror died as a malformed authority
+        // instead of installing. With this layer
+        // every codepoint whose NFKC is plain ASCII
+        // is normalized (exhaustively diffed).
+        // Proof twins: assignment roles stating a
+        // context_window of 4 beside a 5-token
+        // prompt served for that model, and a ready
+        // probe stating ready_count 0 beside status
+        // ok, each scored fake 9/9. Honest-unknown
+        // swept and left tolerated: messages cache
+        // tokens past input_tokens (Anthropic input
+        // excludes cache), route chain_len past
+        // attempts (chain is combo size, first
+        // serve stops), weak catalog tier beside
+        // flagship boss class (class defaults
+        // flagship), ready_count 0 on live only.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave168");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let curl = bin.join("curl");
+        std::fs::write(&curl, r##"#!/usr/bin/env python3
+import os, sys, time, json
+args = sys.argv[1:]
+hdrs = body = outfile = wfmt = ""
+url = ""; prev = ""
+for a in args:
+    if prev == "-D": hdrs = a
+    elif prev == "-d": body = a
+    elif prev == "-o": outfile = a
+    elif prev == "-w": wfmt = a
+    prev = a; url = a
+sys.stdin.read()
+mode = os.environ.get("PROBE_MODE", "honest")
+now = int(time.time()); start = now - 7200
+boss = {"model":"m","status":"ready","class":"flagship","context_window":128000,"context_window_defaulted":False,"readiness":{"basis":"observed_success"}}
+code = {"model":"m","status":"ready","class":"coder","context_window":128000,"context_window_defaulted":False,"recommended_ticket_size":"M","readiness":{"basis":"observed_success"}}
+role = {"model":"m","status":"ready","class":"fast","context_window":128000,"context_window_defaulted":False,"readiness":{"basis":"observed_success"}}
+assign = {"roles":{"boss":boss,"code":code,"debug":role,"chat":role}}
+def entry(i):
+    return {"id":i,"object":"model","tier":"strong","latency_p50_ms":1,"context_length":128000,"max_output":4096,
+            "free":False,"price_micros":{"prompt":1000000,"completion":2000000}}
+models = {"object":"list","data":[entry("m"), entry("stub/m")]}
+def usage(p=5,c=1,cost=7):
+    return {"prompt_tokens":p,"completion_tokens":c,"total_tokens":p+c,"cost_micros":cost,"cost":cost/1e6}
+completion = {"id":"chatcmpl-1","object":"chat.completion","created":now,"model":"m",
+  "choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":usage()}
+responses = {"id":"resp_1","object":"response","created_at":now,"completed_at":now,"model":"m","status":"completed",
+  "incomplete_details":None,
+  "output":[{"id":"msg_0","type":"message","role":"assistant","status":"completed",
+             "content":[{"type":"output_text","text":"OK","annotations":[],"logprobs":[]}]}],
+  "output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6,"cost_micros":7,"cost":0.000007}}
+messages = {"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":None,
+  "content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1,"cost_micros":7,"cost":0.000007}}
+health_live = {"status":"ok"}
+health_ready = {"status":"ok","started_at_unix":start}
+urow = {"request_id":"req-1","status":200,"error_code":None,"requested_model":"m","served_model":"stub/m",
+        "operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1,"cost_micros":7}
+usage_body = {"rows":[urow]}
+stream_frame = {"id":"chatcmpl-2","object":"chat.completion.chunk","created":now,"model":"m",
+  "choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":usage()}
+call = [{"index":0,"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]
+if mode == "assign_ctx_small":
+    for r in assign["roles"].values(): r["context_window"] = 4
+elif mode == "ready_count0":
+    health_ready["ready_count"] = 0
+elif mode == "ready_count0_live":
+    health_live["ready_count"] = 0
+elif mode == "msg_cache_past":
+    messages["usage"]["cache_read_input_tokens"] = 99
+elif mode == "route_chain_vs_attempts":
+    urow["route"] = {"v":1,"combo":"m","chain_len":5,"served":"stub/m",
+                     "failovers":0,"truncated":False,
+                     "attempts":[{"candidate":"stub/m","provider":"stub","model":"m","index":0,"outcome":"served","contacted":True,"sends":1}]}
+elif mode == "weak_tier_flagship":
+    for e in models["data"]: e["tier"] = "weak"
+surface = "plain"; rid = "req-0"
+if url.endswith("/v1/responses"): surface,rid = "responses","req-2"
+elif url.endswith("/v1/messages"): surface,rid = "messages","req-3"
+elif url.endswith("/v1/chat/completions"):
+    if '"stream": true' in body: surface,rid = "stream","req-4"
+    else: surface,rid = "chat","req-1"
+elif "/health/" in url: surface = "health"
+ctype = "text/event-stream" if surface == "stream" else "application/json"
+extra = ""
+if surface in ("chat","responses","messages","stream"):
+    extra = ("x-vibe-router-served-model: stub/m\r\nx-vr-served-model: stub/m\r\n"
+             "x-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\n"
+             "x-vibe-router-cache: MISS\r\nx-vr-cache: MISS\r\n"
+             "x-vibe-router-latency-ms: 1\r\nx-vr-latency-ms: 1\r\n")
+    if surface != "stream":
+        extra += "x-vibe-router-cost-micros: 7\r\nx-vr-cost-micros: 7\r\n"
+if hdrs:
+    with open(hdrs,"w") as f:
+        f.write(f"HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\nx-vibe-request-id: {rid}\r\nx-request-id: {rid}\r\n"
+                f"x-vibe-router-provider: stub\r\nx-vr-provider: stub\r\n{extra}\r\n")
+if url.endswith("/health/live"): out = json.dumps(health_live)
+elif url.endswith("/health/ready"): out = json.dumps(health_ready)
+elif url.endswith("/v1/assignment"): out = json.dumps(assign)
+elif url.endswith("/v1/models"): out = json.dumps(models)
+elif url.endswith("/v1/responses"): out = json.dumps(responses)
+elif url.endswith("/v1/messages"): out = json.dumps(messages)
+elif "/api/usage/recent" in url: out = json.dumps(usage_body)
+elif url.endswith("/v1/chat/completions"):
+    out = f"data: {json.dumps(stream_frame)}\n\ndata: [DONE]\n\n" if '"stream": true' in body else json.dumps(completion)
+else: out = "{}"
+status_out = "200 0.001" if "time_total" in wfmt else "200"
+if outfile:
+    with open(outfile,"w") as f: f.write(out)
+    sys.stdout.write(status_out)
+else:
+    sys.stdout.write(out + "\n" + status_out)
+"##).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROBE_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        for mode in [
+            "honest",
+            "ready_count0_live",
+            "msg_cache_past",
+            "route_chain_vs_attempts",
+            "weak_tier_flagship",
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                ok && text.contains("9 pass, 0 fail"),
+                "{mode} proof still passes 9/9: {text}"
+            );
+        }
+        let (ok, text) = run_proof("assign_ctx_small");
+        assert!(
+            !ok && text.contains("FAIL completion"),
+            "assign_ctx_small must fail the completion: {text}"
+        );
+        let (ok, text) = run_proof("ready_count0");
+        assert!(
+            !ok && text.contains("FAIL health/ready"),
+            "ready_count0 must fail the ready probe: {text}"
+        );
+        // Installer twin: the last NFKC spellings
+        // state what they spell; mirrors in the
+        // same spellings still download.
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_installer = |base: &str| {
+            std::fs::remove_file(&log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        ibin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                log.exists(),
+            )
+        };
+        let gh = "/ChukarAI/Vibe_Router/releases/download/v0.1.0";
+        // U+2048 spells ?! so the query strip leaves
+        // the exact v0.1.0 base: refuse by name.
+        let (text, downloaded) = run_installer(&format!("https://github.com{gh}\u{2048}x=1"));
+        assert!(
+            text.contains("v0.1.0 predates the installer assets") && !downloaded,
+            "U+2048 spelling must refuse v0.1.0 by name: {text}"
+        );
+        // U+2049 spells !? - the plain-ASCII twin
+        // v0.1.0!?x=1 refuses as a query base, so
+        // the spelling refuses pre-download too
+        // (it downloaded before this layer).
+        let (text, downloaded) = run_installer(&format!("https://github.com{gh}\u{2049}x=1"));
+        assert!(
+            text.contains("must not contain a query string") && !downloaded,
+            "U+2049 spelling must refuse pre-download: {text}"
+        );
+        // An NFKC space states whitespace.
+        let (text, downloaded) = run_installer(&format!("https://github.com{gh}\u{a0}"));
+        assert!(
+            !downloaded && !text.contains("Downloading"),
+            "NBSP spelling must refuse pre-download: {text}"
+        );
+        for base in [
+            "https://\u{ff3b}::1\u{ff3d}/dist".to_string(),
+            "https://mirror.example/\u{ff08}dist\u{ff09}".to_string(),
+            "https://mirror.example/\u{24b6}dist".to_string(),
+            "https://mirror.example/dist".to_string(),
+        ] {
+            let (text, downloaded) = run_installer(&base);
+            assert!(
+                downloaded && !text.contains("predates the installer assets"),
+                "mirror base {base} still installs: {text}"
+            );
+        }
+        // install.ps1 twin (static: no PowerShell here).
+        let ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            ps1.contains("Wave 168 batch C (install.sh parity)")
+                && ps1.contains("0x2049")
+                && ps1.contains("0xFF3B")
+                && ps1.contains("0x1F110"),
+            "install.ps1 normalizes the last NFKC layer"
+        );
+        // README twin (static): the instability
+        // labelling cannot silently leave.
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert!(
+            readme.contains("Free upstreams are unstable by nature")
+                && readme.contains("best-effort failover chain"),
+            "README lost the free-upstream instability labelling"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn docker_fresh_start_entrypoint_creates_open_default_config() {
         // Wave 80 batch C: the documented fresh Docker run
         // exited — the image passed an explicit
