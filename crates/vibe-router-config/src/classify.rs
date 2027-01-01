@@ -6645,4 +6645,55 @@ mod tests {
             "at other times keeps its verdict: {outcome:?}"
         );
     }
+
+    #[test]
+    fn seat_removed_deprovisioned_and_friends_wave173() {
+        // Wave 173 batch A: the seat-removed and
+        // removed-from-workspace forms matched no
+        // default text needle, so a 400 envelope
+        // stopped terminal where their role-removed
+        // twin books its verdict. A verdict stated
+        // inside another workspace, under a
+        // colleague's possessive, and a formerly
+        // suspended account state nothing on this
+        // candidate; your own account keeps its
+        // verdict, as does the except-another quota
+        // form.
+        let c = classifier(default_error_rules());
+        for body in [
+            "seat removed",
+            "removed from the workspace",
+            "account deprovisioned",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                !matches!(outcome, Outcome::ClientError { .. }),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "quota exceeded inside another workspace",
+            "a colleague's account is suspended",
+            "formerly suspended account",
+            "account_suspended: freed",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "your account is suspended", 0);
+        assert_eq!(
+            fb(&outcome).scope,
+            CooldownScope::Provider,
+            "own account keeps its verdict: {outcome:?}"
+        );
+        let outcome = c.classify(400, "quota exceeded except another account", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "except another keeps its verdict: {outcome:?}"
+        );
+    }
 }
