@@ -819,6 +819,192 @@ async fn unusable_id_collection_keeps_last_good_wave168() {
 }
 
 #[tokio::test]
+async fn control_and_whitespace_id_collection_keeps_last_good_wave169() {
+    // Wave 169 batch B: the wave-168 id rule, one spelling
+    // over. Config rejects provider ids carrying control or
+    // bidi/zero-width format characters and model ids
+    // carrying whitespace or control characters anywhere
+    // (such names echo raw into logs/dashboard, lose the
+    // provider header, and resolve nowhere: the request
+    // surface rejects control characters and trims the
+    // model string), and discovery drops whitespace/control
+    // model ids for the same reason. The catalog helpers
+    // judged less: a control/bidi provider id registered
+    // and counted as stated content, delisting last-good
+    // beside usable collections, and a whitespace/control
+    // model id registered as an unaddressable model (a
+    // provider_models or chain entry reduced to one stated
+    // a shrink and dropped the last-good member).
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "openrouter",
+        "https://93.184.216.19/v1/chat/completions",
+        "env:OPENROUTER_API_KEY",
+        vec!["vendor/m1"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    let usable_providers = serde_json::json!([
+        {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+         "models":[{"id":"m1"}]}
+    ]);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": usable_providers,
+            "providers_catalog": [
+                catalog_entry("freeprov", "truly_free", false, "openai_compat")
+            ],
+            "provider_models": [{"id": "vendor/m1"}],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    let combo_has = |member: &str| {
+        registry
+            .combo("daily-free")
+            .is_some_and(|c| c.models.iter().any(|m| m == member))
+    };
+    assert!(registry.provider("catpub").is_some());
+    assert!(registry.provider("freeprov").is_some());
+    assert!(combo_has("catpub/m1"), "chain member seeded");
+    assert!(combo_has("openrouter/vendor/m1"), "overlay member seeded");
+
+    // Whole feed reduced to a control-id entry: states
+    // nothing, errors for fast-retry, last-good stands.
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"cat\u{1}pub","base_url":"https://93.184.216.10/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    assert!(
+        sync_remote_catalog(
+            &reqwest::Client::new(),
+            &registry,
+            &mock.url(),
+            &mut tracked
+        )
+        .await
+        .is_err(),
+        "control-id-only feed states nothing"
+    );
+    assert!(registry.provider("catpub").is_some(), "last-good kept");
+
+    // Control and bidi legacy ids beside a usable chain:
+    // collection kept, garbage never registered.
+    for id in ["cat\u{1}pub", "cat\u{202e}pub", "cat\u{feff}pub"] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": [
+                    {"id": id,
+                     "base_url":"https://93.184.216.10/v1/chat/completions",
+                     "models":[{"id":"m1"}]}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("catpub").is_some(),
+            "control/bidi-id providers keeps last-good registration"
+        );
+        assert!(registry.provider(id).is_none(), "garbage id not registered");
+    }
+
+    // Control providers_catalog id beside usable providers.
+    let mut entry = catalog_entry("freeprov", "truly_free", false, "openai_compat");
+    entry["provider_id"] = serde_json::json!("free\u{1}prov");
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": usable_providers,
+            "providers_catalog": [entry],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_some(),
+        "control-id providers_catalog keeps last-good registration"
+    );
+
+    // Whitespace/control model segment in the chain beside
+    // usable providers: chain members kept.
+    for chain in [
+        serde_json::json!(["catpub/m 1"]),
+        serde_json::json!(["catpub/ m1"]),
+        serde_json::json!(["catpub/m1\u{1}"]),
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": usable_providers,
+                "daily_free_chain": chain
+            }),
+        )
+        .await;
+        assert!(combo_has("catpub/m1"), "unusable chain keeps members");
+    }
+
+    // provider_models reduced to padded/control model ids,
+    // parsed and malformed-readable alike, beside usable
+    // providers: overlay member kept.
+    for provider_models in [
+        serde_json::json!([{"id": " vendor/m1 "}, {"id": "vendor/m\u{1}1"}]),
+        serde_json::json!([{"id": " vendor/m1 ", "context_length": "wide"}]),
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": usable_providers,
+                "provider_models": provider_models,
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            combo_has("openrouter/vendor/m1"),
+            "unusable-id provider_models keeps last-good member"
+        );
+    }
+
+    // A usable provider whose only models carry whitespace
+    // or control characters states a delisting (no usable
+    // models), but the garbage ids themselves never
+    // register or advertise.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub",
+                 "base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":" m1 "},{"id":"m 1"},{"id":"m1\u{202e}"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry
+            .list()
+            .iter()
+            .all(|m| !m.id.chars().any(|c| c.is_whitespace() || c.is_control())),
+        "no whitespace/control model id advertised: {:?}",
+        registry.list().iter().map(|m| &m.id).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn disabled_runtime_provider_is_not_reregistered_by_catalog_refresh() {
     // M-4: an operator-disabled runtime provider (enabled:false —
     // deregistered, disable remembered) must stay deregistered

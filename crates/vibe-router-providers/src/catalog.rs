@@ -257,40 +257,70 @@ pub struct RadarCatalogModel {
     pub capabilities: Vec<String>,
 }
 
-/// A catalog model id that can be addressed as `provider/model`:
-/// empty or whitespace-only ids are dropped in every feed shape
-/// instead of registering a model no request can name (or, when
-/// they were a provider's only "models", a model-less passthrough).
+/// True when an id-like name carries a control or
+/// bidi/zero-width format character: the config schema's
+/// `id_has_control` class (wave 122 batch C), mirrored
+/// here so a feed id is judged exactly as an operator id
+/// — such a name echoes raw into logs and the dashboard,
+/// and a provider id with one silently loses its
+/// `x-vibe-router-provider` header.
+fn id_has_control(name: &str) -> bool {
+    name.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    })
+}
+
+/// A catalog model id that can be addressed as
+/// `provider/model`: empty ids, and ids carrying
+/// whitespace or control/format characters anywhere, are
+/// dropped in every feed shape instead of registering a
+/// model no request can name (or, when they were a
+/// provider's only "models", a model-less passthrough).
+/// Wave 169 batch B: only the blank spelling was judged;
+/// the config schema rejects whitespace/control model ids
+/// because `provider/model` strings that look right
+/// resolve nowhere (the request surface rejects control
+/// characters and trims the model string), and discovery
+/// drops the same class — yet the feed registered padded,
+/// internal-whitespace, and control model ids, and a
+/// provider_models/chain entry reduced to one counted as
+/// stated content and dropped the last-good member.
 fn usable_model_id(id: &str) -> bool {
-    !id.trim().is_empty()
+    !id.is_empty() && !id.chars().any(char::is_whitespace) && !id_has_control(id)
 }
 
 /// A catalog provider id that can own a registration: empty,
-/// padded, or `/`-carrying ids break the provider/model
-/// namespace and are skipped at every registration site.
-/// Wave 168 batch B: the stated-content judgment below uses
-/// this same rule — a collection reduced to entries whose
-/// ids this rejects registers and protects nothing, so
-/// counting it as stated authorized stale cleanup to delist
-/// the last-good contribution (the wave-167 whitespace-id
-/// shape, one spelling over).
+/// padded, `/`-carrying, or control/format-carrying ids
+/// break the provider/model namespace and are skipped at
+/// every registration site. Wave 168 batch B: the
+/// stated-content judgment below uses this same rule — a
+/// collection reduced to entries whose ids this rejects
+/// registers and protects nothing, so counting it as
+/// stated authorized stale cleanup to delist the last-good
+/// contribution (the wave-167 whitespace-id shape, one
+/// spelling over). Wave 169 batch B: the control/format
+/// class config rejects was missing here, so a
+/// control/bidi provider id registered and delisted
+/// last-good the same way.
 fn usable_provider_id(id: &str) -> bool {
-    !id.trim().is_empty() && id == id.trim() && !id.contains('/')
+    !id.trim().is_empty() && id == id.trim() && !id.contains('/') && !id_has_control(id)
 }
 
 /// A daily-free chain string stating a concrete member:
 /// unpadded, with a usable provider id before the first
-/// `/` and a non-blank model id after it. A padded or
-/// slashless string can never resolve as a member, so it
-/// states nothing (wave 168 batch B, as above). Whether
-/// the named provider exists is not judged here: a stated
-/// chain naming an unknown provider is a real shrink.
+/// `/` and a usable model id after it. A padded,
+/// slashless, or whitespace/control-model string can
+/// never resolve as a member, so it states nothing
+/// (waves 168-169 batch B, as above). Whether the named
+/// provider exists is not judged here: a stated chain
+/// naming an unknown provider is a real shrink.
 fn stated_chain_entry(entry: &str) -> bool {
     entry == entry.trim()
         && entry
             .split_once('/')
             .is_some_and(|(provider_id, model_id)| {
-                usable_provider_id(provider_id) && !model_id.trim().is_empty()
+                usable_provider_id(provider_id) && usable_model_id(model_id)
             })
 }
 
@@ -2548,7 +2578,7 @@ async fn apply_catalog_doc(
     // makes the feed a real shrink and it applies.
     let (mut providers, mut malformed_legacy): (Vec<CatalogProvider>, _) =
         parse_entries(doc, "providers", &["id"]);
-    let (mut provider_models, malformed_provider_models): (Vec<RadarProviderModel>, _) =
+    let (mut provider_models, mut malformed_provider_models): (Vec<RadarProviderModel>, _) =
         parse_entries(doc, "provider_models", &["id"]);
     let (mut keyless_endpoints, mut malformed_keyless): (Vec<RadarKeylessEndpoint>, _) =
         parse_entries(doc, "keyless_endpoints", &["name"]);
@@ -2561,6 +2591,10 @@ async fn apply_catalog_doc(
     malformed_legacy.retain(|id| usable_provider_id(id));
     malformed_catalog.retain(|id| usable_provider_id(id));
     malformed_keyless.retain(|name| radar_provider_slug(name).is_some());
+    // Wave 169 batch B: same for a malformed provider_models
+    // entry whose readable model id carries whitespace or
+    // control/format characters.
+    malformed_provider_models.retain(|id| usable_model_id(id));
     let mut daily_free_chain: Vec<String> = doc
         .get("daily_free_chain")
         .and_then(|v| v.as_array())
@@ -4177,7 +4211,7 @@ async fn apply_catalog_doc(
             let Some((provider_id, model_id)) = entry.split_once('/') else {
                 return false;
             };
-            if !usable_provider_id(provider_id) || model_id.trim().is_empty() {
+            if !usable_provider_id(provider_id) || !usable_model_id(model_id) {
                 return false;
             }
             registry.combo(entry).is_none()
