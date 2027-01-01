@@ -685,7 +685,14 @@ if ($HostPort -match '^\[([0-9A-Fa-f:.]+)\](?::([0-9]*))?$') {
         $AuthorityOk = $true
         $BasePort = $Ipv6Port
     }
-} elseif ($HostPort -match '^([A-Za-z0-9._-]+)(?::([0-9]*))?$') {
+# Wave 169 batch C (install.sh parity): a genuine
+# IDN mirror host (münchen.example) died as a
+# malformed authority instead of installing;
+# Unicode letters/marks/numbers are host
+# characters, ASCII garbage beside them still
+# fails the shape checks below. Static only: no
+# PowerShell here to run it.
+} elseif ($HostPort -match '^([\p{L}\p{M}\p{N}._-]+)(?::([0-9]*))?$') {
     $BaseHost = $Matches[1]
     $CapturedPort = $Matches[2]
     if ($BaseHost -notmatch '^\.' -and $BaseHost -notmatch '\.\.' -and

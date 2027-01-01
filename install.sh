@@ -537,6 +537,48 @@ valid_ipv6() {
     [ "$_ipv6_groups" -eq 8 ]
   fi
 }
+# Wave 169 batch C: a genuine IDN mirror host
+# (münchen.example, straße.example) died as a
+# malformed authority instead of installing,
+# although curl/IDNA resolves it and only its
+# punycode spelling installed - a defect named
+# that does not exist (the wave-109 scheme-case
+# class). No non-ASCII spelling maps to
+# github.com outside the NFKC layer normalized
+# above (checked exhaustively against nameprep),
+# so an IDN host is never the v0.1.0 base in
+# disguise. The authority judge below shapes the
+# host by its ASCII skeleton (each non-ASCII
+# byte read as a letter) and this check keeps
+# invalid UTF-8 (overlong, surrogate, truncated)
+# a named malformed authority instead of a
+# curl rejection blaming unpublished assets.
+valid_utf8() {
+  printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN { for (i = 128; i < 256; i++) B[sprintf("%c", i)] = i }
+    {
+      s = $0; n = length(s); i = 1
+      while (i <= n) {
+        c = substr(s, i, 1); b = (c in B) ? B[c] : 0
+        if (b == 0) { i++; continue }
+        if (b >= 194 && b <= 223) need = 1
+        else if (b >= 224 && b <= 239) need = 2
+        else if (b >= 240 && b <= 244) need = 3
+        else exit 1
+        if (i + need > n) exit 1
+        for (j = 1; j <= need; j++) {
+          d = substr(s, i + j, 1); db = (d in B) ? B[d] : 0
+          if (db < 128 || db > 191) exit 1
+        }
+        db1 = B[substr(s, i + 1, 1)]
+        if (b == 224 && db1 < 160) exit 1
+        if (b == 237 && db1 > 159) exit 1
+        if (b == 240 && db1 < 144) exit 1
+        if (b == 244 && db1 > 143) exit 1
+        i += need + 1
+      }
+    }'
+}
 # An all-numeric dotted host is judged as a URL IPv4
 # spelling, mirroring the binary's --endpoint validation
 # (wave 116 batch C): `999.1.1.1`, `1.2.3.4.5`,
@@ -1427,6 +1469,12 @@ case "$base_url_lower" in
         base_host="$host_port"
         ;;
     esac
+    # Wave 169 batch C: judge the host shape by
+    # its ASCII skeleton, so a genuine IDN mirror
+    # host installs (valid_utf8 above); ASCII
+    # garbage beside the IDN letters still fails
+    # the same charset/shape checks.
+    host_skeleton="$(printf '%s' "$base_host" | LC_ALL=C tr '\200-\377' 'a')"
     case "$base_host" in
       \[*\])
         host_inner="${base_host#\[}"
@@ -1434,13 +1482,18 @@ case "$base_url_lower" in
         valid_ipv6 "$host_inner" \
           || fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})"
         ;;
-      ''|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
-        fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
       *)
-        # All-numeric dotted host: judge the URL IPv4
-        # spelling itself (wave 116 batch C; hex
-        # labels wave 125 batch C).
-        if is_numeric_host_spelling "$base_host"; then
+        case "$host_skeleton" in
+          ''|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
+            fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+        esac
+        if [ "$host_skeleton" != "$base_host" ]; then
+          valid_utf8 "$base_host" \
+            || fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})"
+        elif is_numeric_host_spelling "$base_host"; then
+          # All-numeric dotted host: judge the URL
+          # IPv4 spelling itself (wave 116 batch C;
+          # hex labels wave 125 batch C).
           valid_numeric_host "$base_host" \
             || fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})"
         fi

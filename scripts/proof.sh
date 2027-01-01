@@ -272,6 +272,39 @@ valid_ipv6() {
     [ "$groups" -eq 8 ]
   fi
 }
+# Wave 169 batch C (install.sh parity): a genuine
+# IDN base host (münchen.example) was refused as
+# not a valid base URL although curl/IDNA
+# resolves it; only its punycode spelling ran.
+# The host judge below shapes the host by its
+# ASCII skeleton and this check keeps invalid
+# UTF-8 a named setup error.
+valid_utf8() {
+  printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN { for (i = 128; i < 256; i++) B[sprintf("%c", i)] = i }
+    {
+      s = $0; n = length(s); i = 1
+      while (i <= n) {
+        c = substr(s, i, 1); b = (c in B) ? B[c] : 0
+        if (b == 0) { i++; continue }
+        if (b >= 194 && b <= 223) need = 1
+        else if (b >= 224 && b <= 239) need = 2
+        else if (b >= 240 && b <= 244) need = 3
+        else exit 1
+        if (i + need > n) exit 1
+        for (j = 1; j <= need; j++) {
+          d = substr(s, i + j, 1); db = (d in B) ? B[d] : 0
+          if (db < 128 || db > 191) exit 1
+        }
+        db1 = B[substr(s, i + 1, 1)]
+        if (b == 224 && db1 < 160) exit 1
+        if (b == 237 && db1 > 159) exit 1
+        if (b == 240 && db1 < 144) exit 1
+        if (b == 244 && db1 > 143) exit 1
+        i += need + 1
+      }
+    }'
+}
 # An all-numeric dotted host is judged as a URL IPv4
 # spelling, mirroring the binary's --endpoint validation
 # (wave 116 batch C, install.sh parity): `999.1.1.1`,
@@ -381,6 +414,11 @@ valid_numeric_host() {
   done
   return 0
 }
+# Wave 169 batch C: shape the host by its ASCII
+# skeleton, so a genuine IDN base host runs
+# (valid_utf8 above); ASCII garbage beside the
+# IDN letters still fails the same checks.
+host_skeleton="$(printf '%s' "$host_part" | LC_ALL=C tr '\200-\377' 'a')"
 case "$host_part" in
   \[*\])
     host_inner="${host_part#\[}"
@@ -390,15 +428,22 @@ case "$host_part" in
       exit 1
     fi
     ;;
-  *\[*|*\]*|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
-    echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
-    exit 1
-    ;;
   *)
+    case "$host_skeleton" in
+      *\[*|*\]*|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
+        echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
+        exit 1
+        ;;
+    esac
+    if [ "$host_skeleton" != "$host_part" ]; then
+      if ! valid_utf8 "$host_part"; then
+        echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
+        exit 1
+      fi
     # Hex labels too (wave 125 batch C, install.sh
     # parity): 0x100000000 read as a hostname and
     # every step failed status=000.
-    if is_numeric_host_spelling "$host_part" && ! valid_numeric_host "$host_part"; then
+    elif is_numeric_host_spelling "$host_part" && ! valid_numeric_host "$host_part"; then
       echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
       exit 1
     fi
@@ -2989,7 +3034,16 @@ else
   # stated context_window for the context fit
   # below (the assignment figure beside the
   # catalog limit, judged where usage meets it).
-  ASSIGN_CONTEXTS="$(printf '%s' "$BODY" | json_get "json.dumps({v['model']: v['context_window'] for v in d.get('roles',{}).values() if isinstance(v,dict) and isinstance(v.get('model'),str) and type(v.get('context_window')) is int}) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else '{}'")"
+  # Wave 169 batch C: the capture was a dict by
+  # model, so when several roles named the same
+  # model the last role's figure silently won -
+  # boss/code stating a context of 4 beside
+  # debug/chat stating 128000 for the same model
+  # scored 9/9 against a 5-token prompt, while
+  # the same figure on debug/chat failed. The
+  # smallest stated figure for a model is the
+  # one usage must fit, whichever role states it.
+  ASSIGN_CONTEXTS="$(printf '%s' "$BODY" | json_get "json.dumps((lambda pairs: {m: min(c for mm, c in pairs if mm == m) for m in {mm for mm, c in pairs}})([(v['model'], v['context_window']) for v in d.get('roles',{}).values() if isinstance(v,dict) and isinstance(v.get('model'),str) and type(v.get('context_window')) is int])) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else '{}'")"
   ASSIGN_REFRESHED="$(printf '%s' "$BODY" | json_get "calendar.timegm((int(d['refreshed_at'][:4]),int(d['refreshed_at'][5:7]),int(d['refreshed_at'][8:10]),int(d['refreshed_at'][11:13]),int(d['refreshed_at'][14:16]),int(d['refreshed_at'][17:19]))) if isinstance(d,dict) and isinstance(d.get('refreshed_at'),str) and len(d.get('refreshed_at'))==20 and (d['refreshed_at'][:4]+d['refreshed_at'][5:7]+d['refreshed_at'][8:10]+d['refreshed_at'][11:13]+d['refreshed_at'][14:16]+d['refreshed_at'][17:19]).isdigit() else ''")"
   # Wave 151 batch C: refreshed_at is this process's
   # catalog refresh, so it cannot precede the process
