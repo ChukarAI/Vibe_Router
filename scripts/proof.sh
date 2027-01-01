@@ -4481,6 +4481,19 @@ def dispatch():
             None, "auto", "default", "flex",
             "priority", "scale"):
         error = True
+    # Wave 172 batch C: the tier joined the frame
+    # identity the fingerprint joined in wave 142 -
+    # one completion is served at one tier, so a
+    # stream restating it default-then-priority
+    # spliced a replayed frame onto a live head and
+    # scored 9/9. The same tier restated, or stated
+    # on one frame only, stays honest.
+    if frame.get("service_tier") is not None:
+        if frame_identity.setdefault(
+                "service_tier",
+                frame.get("service_tier")) \
+                != frame.get("service_tier"):
+            error = True
     # Wave 132 batch C: frames restating a different
     # id/model/created mid-stream, an invisible-only
     # id/model, a numeric system_fingerprint, usage
@@ -4666,6 +4679,38 @@ def dispatch():
                 error = True
             if type(usage.get("cost_micros")) is int:
                 stream_cost = usage.get("cost_micros")
+            # Wave 172 batch C: the usage figures of
+            # one stream never met each other, so a
+            # first frame stating prompt 5 beside a
+            # second stating prompt 6 (the prompt is
+            # fixed for the request), or a
+            # completion/total/cost figure running
+            # backward mid-stream (cumulative figures
+            # only grow), spliced a replayed frame
+            # onto a live head and scored 9/9, every
+            # figure meeting the catalog, headers,
+            # and other surfaces beside it. Cumulative
+            # usage restated honestly (same prompt,
+            # growing completion) stays a pass; a
+            # figure stated on one frame only is not
+            # judged here.
+            _prompt = usage.get("prompt_tokens")
+            if type(_prompt) is int:
+                if frame_identity.setdefault(
+                        "_usage_prompt", _prompt) \
+                        != _prompt:
+                    error = True
+            for _key in ("completion_tokens",
+                         "total_tokens", "cost_micros"):
+                _value = usage.get(_key)
+                if type(_value) is int:
+                    _prev = frame_identity.get(
+                        "_usage_" + _key)
+                    if _prev is not None \
+                            and _value < _prev:
+                        error = True
+                    frame_identity["_usage_" + _key] = \
+                        _value
             sides = [usage.get(k) for k in
                      ("prompt_tokens", "completion_tokens", "total_tokens")]
             if all(type(v) is int for v in sides) and sides[2] != sides[0] + sides[1]:

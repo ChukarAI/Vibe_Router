@@ -2227,6 +2227,15 @@ for event_type, payload in events:
     assert frame.get("service_tier") in (
         None, "auto", "default", "flex",
         "priority", "scale"), frame
+    # Wave 172 batch C (proof.sh twin): a tier
+    # restated differently mid-stream completed
+    # the demo; one completion is served at one
+    # tier (the fingerprint identity precedent).
+    if frame.get("service_tier") is not None:
+        assert frame_identity.setdefault(
+            "service_tier",
+            frame.get("service_tier")) \
+            == frame.get("service_tier"), frame
     # Wave 134 batch C: frames naming another model
     # than requested completed the demo.
     assert frame.get("model") in (None, "demo"), frame
