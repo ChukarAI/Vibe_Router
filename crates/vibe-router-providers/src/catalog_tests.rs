@@ -1412,6 +1412,324 @@ async fn model_less_collection_keeps_last_good_wave173() {
 }
 
 #[tokio::test]
+async fn unregistrable_collection_judged_wave174() {
+    // Wave 174 batch B: the wave-173 residual, judged
+    // explicitly. An entry stating id + usable models
+    // whose base_url is statically SSRF-rejected
+    // (unparseable, non-http(s), userinfo, hostless,
+    // localhost, or a literal blocked IP — the
+    // synchronous prefix of catalog_url_is_safe) can
+    // never register, and its own previous registration
+    // is already protected at refresh, yet it counted
+    // as stated content, so a collection reduced to
+    // such entries delisted its last-good contribution
+    // beside usable collections and an all-rejected
+    // feed applied instead of erroring: a publish
+    // glitch rewriting every base_url to an internal
+    // address wiped the catalog exactly like the
+    // model-less publish of wave 173. It now states
+    // nothing, in all three collections (for
+    // providers_catalog only when the terms otherwise
+    // qualify anonymously; an absent/blank base_url
+    // under qualifying terms is the same shape). A
+    // hostname that merely resolves privately is not
+    // judged here: the stated judgment and the deploy
+    // mirror/watchdog checks judge the bytes, DNS is
+    // environment, and the registration-time check
+    // still protects the entry's own id.
+    //
+    // The other two residual shapes are deliberate
+    // shrink and stay stated, pinned below:
+    // operator-disabled (the feed is healthy and
+    // registrable; the suppression is a local choice
+    // the mirror cannot see, and counting it absent
+    // would keep serving providers the feed removed)
+    // and non-qualifying terms (a terms change must
+    // deregister the anonymous route, including when
+    // it is the collection's only entry, whatever its
+    // base_url). A duplicate id is judged by its
+    // first entry, as registration keeps the first: a
+    // model-less or SSRF-rejected first entry shadowed
+    // a usable twin that counted as stated while
+    // registering nothing.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let usable_providers = serde_json::json!([
+        {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+         "models":[{"id":"m1"}]},
+        {"id":"otherpub","base_url":"https://93.184.216.11/v1/chat/completions",
+         "models":[{"id":"m1"}]}
+    ]);
+    let seed = serde_json::json!({
+        "providers": usable_providers,
+        "providers_catalog": [
+            catalog_entry("freeprov", "truly_free", false, "openai_compat"),
+            catalog_entry("freeprov2", "truly_free", false, "openai_compat")
+        ],
+        "keyless_endpoints": [
+            {"name":"Free API","base_url":"https://93.184.216.28/v1",
+             "models":["free-model"]},
+            {"name":"Other API","base_url":"https://93.184.216.29/v1",
+             "models":["other-model"]}
+        ],
+        "daily_free_chain": ["catpub/m1"]
+    });
+    sync_feed(&registry, &mut tracked, seed.clone()).await;
+    for id in [
+        "catpub",
+        "otherpub",
+        "freeprov",
+        "freeprov2",
+        "radar-free-api",
+        "radar-other-api",
+    ] {
+        assert!(registry.provider(id).is_some(), "{id} registered");
+    }
+
+    // Whole feed reduced to statically rejected
+    // new-id entries: states nothing, errors,
+    // last-good stands. (A rejected entry naming an
+    // existing registration states content: its
+    // refresh/protection applies, pinned by the
+    // unchanged-URL refresh tests.)
+    let mut rejected_catalog = catalog_entry("ghostcat", "truly_free", false, "openai_compat");
+    rejected_catalog["base_url"] = serde_json::json!("https://10.0.0.1/v1");
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"ghostpub","base_url":"https://127.0.0.1/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ],
+        "providers_catalog": [rejected_catalog],
+        "keyless_endpoints": [
+            {"name":"Ghost API","base_url":"http://localhost:9999/v1",
+             "models":["ghost-model"]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    assert!(
+        sync_remote_catalog(
+            &reqwest::Client::new(),
+            &registry,
+            &mock.url(),
+            &mut tracked
+        )
+        .await
+        .is_err(),
+        "SSRF-rejected-only feed states nothing"
+    );
+    for id in ["catpub", "freeprov", "radar-free-api"] {
+        assert!(registry.provider(id).is_some(), "{id} last-good kept");
+    }
+
+    // Legacy collection reduced to rejected new ids
+    // beside a usable chain: kept, every spelling.
+    for base_url in [
+        "https://169.254.169.254/latest/meta-data",
+        "https://[::1]/v1/chat/completions",
+        "https://user:pass@93.184.216.12/v1/chat/completions",
+        "ftp://93.184.216.12/v1/chat/completions",
+        "not a url",
+        "",
+        "https://sub.localhost./v1/chat/completions",
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": [
+                    {"id":"ghostpub","base_url":base_url,
+                     "models":[{"id":"m1"}]}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("catpub").is_some() && registry.provider("otherpub").is_some(),
+            "rejected legacy base_url {base_url:?} keeps last-good"
+        );
+        assert!(registry.provider("ghostpub").is_none());
+    }
+
+    // providers_catalog reduced to qualifying-terms
+    // entries with a rejected/absent/blank base_url
+    // beside usable providers: kept.
+    for base_url in [Some("https://192.168.1.1/v1"), Some(""), Some("   "), None] {
+        let mut entry = catalog_entry("ghostcat", "truly_free", false, "openai_compat");
+        match base_url {
+            Some(url) => entry["base_url"] = serde_json::json!(url),
+            None => {
+                entry.as_object_mut().expect("object").remove("base_url");
+            }
+        }
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": usable_providers,
+                "providers_catalog": [entry],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("freeprov").is_some() && registry.provider("freeprov2").is_some(),
+            "qualifying catalog base_url {base_url:?} keeps last-good"
+        );
+    }
+
+    // Keyless collection reduced to a rejected new
+    // endpoint beside usable providers: kept.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": usable_providers,
+            "keyless_endpoints": [
+                {"name":"Ghost API","base_url":"https://[fe80::1]/v1",
+                 "models":["ghost-model"]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("radar-free-api").is_some()
+            && registry.provider("radar-other-api").is_some(),
+        "rejected keyless base_url keeps last-good"
+    );
+
+    // Duplicate shadowing: the first entry wins at
+    // registration, so it wins the stated judgment. A
+    // model-less or rejected first entry beside a
+    // usable twin states nothing.
+    for providers in [
+        serde_json::json!([
+            {"id":"ghostpub",
+             "base_url":"https://93.184.216.12/v1/chat/completions",
+             "models":[]},
+            {"id":"ghostpub",
+             "base_url":"https://93.184.216.12/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ]),
+        serde_json::json!([
+            {"id":"ghostpub","base_url":"https://127.0.0.1/v1",
+             "models":[{"id":"m1"}]},
+            {"id":"ghostpub",
+             "base_url":"https://93.184.216.12/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ]),
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": providers,
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("catpub").is_some(),
+            "shadowed usable twin states nothing"
+        );
+        assert!(registry.provider("ghostpub").is_none());
+    }
+    let mut shadow = catalog_entry("ghostcat", "truly_free", false, "openai_compat");
+    shadow["base_url"] = serde_json::json!("https://10.0.0.2/v1");
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": usable_providers,
+            "providers_catalog": [
+                shadow,
+                catalog_entry("ghostcat", "truly_free", false, "openai_compat")
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_some(),
+        "shadowed qualifying twin states nothing"
+    );
+
+    // A rejected entry beside a usable sibling is a
+    // real shrink: still delists.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"ghostpub","base_url":"https://127.0.0.1/v1",
+                 "models":[{"id":"m1"}]},
+                {"id":"otherpub",
+                 "base_url":"https://93.184.216.11/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["otherpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("catpub").is_none(),
+        "usable sibling shrink still delists"
+    );
+    assert!(registry.provider("otherpub").is_some());
+
+    // Non-qualifying terms are stated shrink even as
+    // the only catalog entry, and even with a rejected
+    // base_url: the terms change deregisters its own
+    // anonymous route and delists the collection's
+    // other last-good registration.
+    sync_feed(&registry, &mut tracked, seed.clone()).await;
+    assert!(registry.provider("freeprov2").is_some());
+    let mut paid = catalog_entry("freeprov", "credits_only", true, "openai_compat");
+    paid["base_url"] = serde_json::json!("https://10.0.0.3/v1");
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": usable_providers,
+            "providers_catalog": [paid],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_none() && registry.provider("freeprov2").is_none(),
+        "non-qualifying terms stated shrink delists"
+    );
+
+    // Operator-disabled is stated shrink: the feed
+    // stating only the disabled id still delists the
+    // collection's other last-good registration.
+    sync_feed(&registry, &mut tracked, seed).await;
+    assert!(registry.provider("otherpub").is_some());
+    registry.set_provider_disabled("catpub", true);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub",
+                 "base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["otherpub/m1"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("catpub").is_none(), "disabled stays off");
+    assert!(
+        registry.provider("otherpub").is_none(),
+        "disabled-only feed is stated shrink"
+    );
+}
+
+#[tokio::test]
 async fn disabled_runtime_provider_is_not_reregistered_by_catalog_refresh() {
     // M-4: an operator-disabled runtime provider (enabled:false —
     // deregistered, disable remembered) must stay deregistered

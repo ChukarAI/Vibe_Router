@@ -180,6 +180,21 @@ impl RadarCatalogProvider {
     /// keyless, stated truly free (no card/deposit/credits gate),
     /// and speaking the OpenAI wire format the transport serves.
     fn qualifies_anonymous(&self) -> bool {
+        self.terms_qualify_anonymous()
+            && self
+                .base_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+    }
+
+    /// The access terms alone, without the base_url
+    /// presence `qualifies_anonymous` also requires.
+    /// Wave 174 batch B: the stated-content judgment
+    /// splits the two — non-qualifying terms are a
+    /// stated shrink, a qualifying entry whose
+    /// base_url is absent or statically SSRF-rejected
+    /// states nothing (see `stated_catalog_provider`).
+    fn terms_qualify_anonymous(&self) -> bool {
         self.requires_key == Some(false)
             && self
                 .access_section
@@ -189,10 +204,6 @@ impl RadarCatalogProvider {
                 .wire_format
                 .as_deref()
                 .is_some_and(|w| w.eq_ignore_ascii_case("openai_compat"))
-            && self
-                .base_url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty())
     }
 }
 
@@ -381,18 +392,139 @@ fn stated_chain_entry(entry: &str) -> bool {
 /// widening this rule without widening those checks (or
 /// the reverse) reopens that poison. Pinned by
 /// `model_less_collection_keeps_last_good_wave173`.
-fn stated_legacy_provider(provider: &CatalogProvider) -> bool {
-    stated_provider_id(&provider.id) && provider.models.iter().any(|m| usable_model_id(&m.id))
+///
+/// Wave 174 batch B: the wave-173 residual, judged
+/// explicitly. An entry stating id + usable models
+/// whose base_url is statically SSRF-rejected
+/// ([`statically_safe_catalog_url`]: unparseable,
+/// non-http(s), userinfo, hostless, localhost, or a
+/// literal blocked IP) can never register, and its
+/// own previous registration is already protected at
+/// refresh, yet it counted as stated content, so a
+/// collection reduced to such entries delisted its
+/// last-good contribution beside usable collections
+/// and an all-rejected feed applied instead of
+/// erroring for fast-retry: a publish glitch
+/// rewriting every base_url to an internal address
+/// wiped the catalog exactly like the model-less
+/// publish of wave 173, one entry shape past it. It
+/// states nothing, in all three collections; for
+/// providers_catalog only when the terms otherwise
+/// qualify anonymously, an absent/blank base_url
+/// under qualifying terms being the same shape. A
+/// hostname that merely resolves privately is not
+/// judged here: this judgment and the deploy
+/// mirror/watchdog shape checks judge the bytes,
+/// DNS is environment (and resolver-dependent, so
+/// the mirror cannot replicate it), and the
+/// registration-time check still protects the
+/// entry's own id; a collection reduced to
+/// DNS-rejected entries remains a stated shrink.
+///
+/// The other two residual shapes stay stated, by
+/// the same own-id logic. Operator-disabled: the
+/// feed entry is healthy and registrable, the
+/// suppression is a local choice the mirror cannot
+/// see, the operator already deregistered the id,
+/// and counting the entry absent would keep serving
+/// providers the feed removed. Non-qualifying
+/// terms: a terms change (or unknown terms) must
+/// deregister the anonymous route, including when
+/// it is the collection's only entry and whatever
+/// its base_url; counting it absent would retain a
+/// free route the provider now gates. Registration
+/// and overlay paths are unchanged, so a rejected
+/// entry beside a usable one still overlays or
+/// protects its own id and the shrink delists, an
+/// explicitly empty collection still delists, and a
+/// malformed entry with a readable id still
+/// protects. One stateful exception: a rejected
+/// entry naming a registration that already exists
+/// states content, because the refresh/protection/
+/// overlay for its own id does apply (an unchanged
+/// URL refresh applies without an SSRF re-check, a
+/// changed one keeps the previous registration
+/// whole); only a rejected entry for a new id,
+/// which can neither register nor refresh nor
+/// overlay anything, states nothing. The deploy
+/// mirror/watchdog shape checks judge the same
+/// bytes rule before caching or installing a
+/// publish; they cannot see the owned-id exception
+/// and refuse such a publish, keeping their
+/// last-good bytes, the safe direction. Widening
+/// this rule without widening those checks (or the
+/// reverse) reopens that poison. Pinned by
+/// `unregistrable_collection_judged_wave174` and
+/// the unchanged-URL refresh tests.
+fn stated_legacy_provider(provider: &CatalogProvider, registry: &Registry) -> bool {
+    stated_provider_id(&provider.id)
+        && provider.models.iter().any(|m| usable_model_id(&m.id))
+        && (statically_safe_catalog_url(&provider.base_url)
+            || registry.provider(&provider.id).is_some())
 }
 
-fn stated_catalog_provider(provider: &RadarCatalogProvider) -> bool {
+fn stated_catalog_provider(provider: &RadarCatalogProvider, registry: &Registry) -> bool {
     stated_provider_id(&provider.provider_id)
         && provider.models.iter().any(|m| usable_model_id(&m.id))
+        && (!provider.terms_qualify_anonymous()
+            || statically_safe_catalog_url(&normalize_radar_base_url(
+                provider.base_url.as_deref().unwrap_or(""),
+            ))
+            || registry.provider(&provider.provider_id).is_some())
 }
 
-fn stated_keyless_endpoint(endpoint: &RadarKeylessEndpoint) -> bool {
+fn stated_keyless_endpoint(
+    endpoint: &RadarKeylessEndpoint,
+    assigned_id: Option<&str>,
+    registry: &Registry,
+    tracked: &CatalogTracked,
+) -> bool {
     radar_provider_slug(&endpoint.name).is_some()
         && endpoint.models.iter().any(|m| usable_model_id(m.id()))
+        && (statically_safe_catalog_url(&normalize_radar_base_url(&endpoint.base_url))
+            || assigned_id.is_some_and(|id| {
+                tracked.keyless_runtime.contains(id) || registry.provider(id).is_some()
+            }))
+}
+
+fn any_stated_keyless_endpoint(
+    endpoints: &[RadarKeylessEndpoint],
+    registry: &Registry,
+    tracked: &CatalogTracked,
+) -> bool {
+    let assigned = assign_keyless_ids(endpoints, &HashSet::new(), &tracked.keyless_id_assignments);
+    endpoints
+        .iter()
+        .zip(&assigned)
+        .any(|(endpoint, id)| stated_keyless_endpoint(endpoint, id.as_deref(), registry, tracked))
+}
+
+/// Whether a legacy/providers_catalog collection
+/// states any entry, judging a duplicate id by its
+/// first entry exactly as registration keeps the
+/// first (wave 174 batch B): a model-less or
+/// SSRF-rejected first entry shadowed a usable twin
+/// that counted as stated while registering
+/// nothing, delisting last-good beside usable
+/// collections. Keyless endpoints need no such
+/// rule: duplicate names are assigned distinct ids
+/// and each can register. The deploy
+/// mirror/watchdog checks judge duplicates the
+/// same way.
+fn any_stated_legacy_provider(providers: &[CatalogProvider], registry: &Registry) -> bool {
+    let mut seen: HashSet<&str> = HashSet::new();
+    providers
+        .iter()
+        .filter(|p| usable_provider_id(&p.id) && seen.insert(p.id.as_str()))
+        .any(|p| stated_legacy_provider(p, registry))
+}
+
+fn any_stated_catalog_provider(providers: &[RadarCatalogProvider], registry: &Registry) -> bool {
+    let mut seen: HashSet<&str> = HashSet::new();
+    providers
+        .iter()
+        .filter(|p| usable_provider_id(&p.provider_id) && seen.insert(p.provider_id.as_str()))
+        .any(|p| stated_catalog_provider(p, registry))
 }
 
 impl RadarCatalogModel {
@@ -2702,10 +2834,10 @@ async fn apply_catalog_doc(
         || !malformed_provider_models.is_empty()
         || !malformed_keyless.is_empty()
         || !malformed_catalog.is_empty()
-        || providers.iter().any(stated_legacy_provider)
+        || any_stated_legacy_provider(&providers, registry)
         || provider_models.iter().any(|m| usable_model_id(&m.id))
-        || keyless_endpoints.iter().any(stated_keyless_endpoint)
-        || providers_catalog.iter().any(stated_catalog_provider)
+        || any_stated_keyless_endpoint(&keyless_endpoints, registry, tracked)
+        || any_stated_catalog_provider(&providers_catalog, registry)
         || daily_free_chain.iter().any(|id| stated_chain_entry(id));
     if !any_usable && tracked.has_contribution() {
         tracing::warn!(
@@ -2749,7 +2881,7 @@ async fn apply_catalog_doc(
     demote(
         &mut providers_present,
         "providers",
-        !malformed_legacy.is_empty() || providers.iter().any(stated_legacy_provider),
+        !malformed_legacy.is_empty() || any_stated_legacy_provider(&providers, registry),
     );
     demote(
         &mut provider_models_present,
@@ -2760,12 +2892,13 @@ async fn apply_catalog_doc(
     demote(
         &mut keyless_present,
         "keyless_endpoints",
-        !malformed_keyless.is_empty() || keyless_endpoints.iter().any(stated_keyless_endpoint),
+        !malformed_keyless.is_empty()
+            || any_stated_keyless_endpoint(&keyless_endpoints, registry, tracked),
     );
     demote(
         &mut providers_catalog_present,
         "providers_catalog",
-        !malformed_catalog.is_empty() || providers_catalog.iter().any(stated_catalog_provider),
+        !malformed_catalog.is_empty() || any_stated_catalog_provider(&providers_catalog, registry),
     );
     demote(
         &mut daily_chain_present,
@@ -4806,17 +4939,17 @@ fn normalize_radar_base_url(base_url: &str) -> String {
     }
 }
 
-/// SSRF policy for catalog-only providers: only `http`/`https` URLs whose host
-/// is globally routable (see [`crate::ssrf`] for the range policy);
-/// local nodes are the job of [`crate::discovery`], not the public catalog.
-///
-/// Async: the hostname is resolved and every resolved address is checked,
-/// because the literal check alone cannot see DNS rebinding (a catalog
-/// entry's hostname could later resolve privately). An unresolvable host
-/// is retained at registration (a DNS outage must not delist the
-/// catalog) but the transport re-check fails closed per request, so
-/// it can never actually be dialled while unresolvable or rebound.
-async fn catalog_url_is_safe(raw: &str) -> bool {
+/// The synchronous, bytes-only prefix of
+/// [`catalog_url_is_safe`]: parseable http(s), no
+/// userinfo, a stated host that is neither localhost
+/// nor a literal blocked IP. Wave 174 batch B: the
+/// stated-content judgment above and the deploy
+/// mirror/watchdog shape checks judge exactly this
+/// prefix, so an entry whose base_url it rejects
+/// states nothing in all three judges; the DNS half
+/// stays registration-time only (see
+/// `stated_legacy_provider`).
+fn statically_safe_catalog_url(raw: &str) -> bool {
     let Ok(u) = url::Url::parse(raw) else {
         return false;
     };
@@ -4828,12 +4961,29 @@ async fn catalog_url_is_safe(raw: &str) -> bool {
     if !u.username().is_empty() || u.password().is_some() {
         return false;
     }
+    u.host_str().is_some_and(|host| !host_is_blocked(host))
+}
+
+/// SSRF policy for catalog-only providers: only `http`/`https` URLs whose host
+/// is globally routable (see [`crate::ssrf`] for the range policy);
+/// local nodes are the job of [`crate::discovery`], not the public catalog.
+///
+/// Async: the hostname is resolved and every resolved address is checked,
+/// because the literal check alone cannot see DNS rebinding (a catalog
+/// entry's hostname could later resolve privately). An unresolvable host
+/// is retained at registration (a DNS outage must not delist the
+/// catalog) but the transport re-check fails closed per request, so
+/// it can never actually be dialled while unresolvable or rebound.
+async fn catalog_url_is_safe(raw: &str) -> bool {
+    if !statically_safe_catalog_url(raw) {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
     let Some(host) = u.host_str() else {
         return false;
     };
-    if host_is_blocked(host) {
-        return false;
-    }
     let port = u.port_or_known_default().unwrap_or(443);
     // Wave 106 batch B: ride the shared DNS gate (see
     // `ssrf::resolve_host_bounded`) so catalog
