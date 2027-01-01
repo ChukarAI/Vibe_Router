@@ -265,6 +265,35 @@ fn usable_model_id(id: &str) -> bool {
     !id.trim().is_empty()
 }
 
+/// A catalog provider id that can own a registration: empty,
+/// padded, or `/`-carrying ids break the provider/model
+/// namespace and are skipped at every registration site.
+/// Wave 168 batch B: the stated-content judgment below uses
+/// this same rule — a collection reduced to entries whose
+/// ids this rejects registers and protects nothing, so
+/// counting it as stated authorized stale cleanup to delist
+/// the last-good contribution (the wave-167 whitespace-id
+/// shape, one spelling over).
+fn usable_provider_id(id: &str) -> bool {
+    !id.trim().is_empty() && id == id.trim() && !id.contains('/')
+}
+
+/// A daily-free chain string stating a concrete member:
+/// unpadded, with a usable provider id before the first
+/// `/` and a non-blank model id after it. A padded or
+/// slashless string can never resolve as a member, so it
+/// states nothing (wave 168 batch B, as above). Whether
+/// the named provider exists is not judged here: a stated
+/// chain naming an unknown provider is a real shrink.
+fn stated_chain_entry(entry: &str) -> bool {
+    entry == entry.trim()
+        && entry
+            .split_once('/')
+            .is_some_and(|(provider_id, model_id)| {
+                usable_provider_id(provider_id) && !model_id.trim().is_empty()
+            })
+}
+
 impl RadarCatalogModel {
     /// `free` is stated by the caller only for the auto-registered
     /// anonymous registration under the qualifying truly-free
@@ -2211,7 +2240,7 @@ where
 
     let mut seen: HashSet<&str> = HashSet::new();
     for (index, cp) in catalog.providers.iter().enumerate() {
-        if cp.id.trim().is_empty() || cp.id != cp.id.trim() || cp.id.contains('/') {
+        if !usable_provider_id(&cp.id) {
             continue;
         }
         if !seen.insert(cp.id.as_str()) {
@@ -2247,7 +2276,7 @@ where
     let mut seen: HashSet<&str> = HashSet::new();
     for (index, entry) in catalog.providers_catalog.iter().enumerate() {
         let id = entry.provider_id.as_str();
-        if id.trim().is_empty() || id != id.trim() || id.contains('/') {
+        if !usable_provider_id(id) {
             continue;
         }
         if !seen.insert(id) {
@@ -2517,14 +2546,21 @@ async fn apply_catalog_doc(
     // the all-empty feed above. One usable entry in any
     // present collection (a named entry, a chain string)
     // makes the feed a real shrink and it applies.
-    let (mut providers, malformed_legacy): (Vec<CatalogProvider>, _) =
+    let (mut providers, mut malformed_legacy): (Vec<CatalogProvider>, _) =
         parse_entries(doc, "providers", &["id"]);
     let (mut provider_models, malformed_provider_models): (Vec<RadarProviderModel>, _) =
         parse_entries(doc, "provider_models", &["id"]);
-    let (mut keyless_endpoints, malformed_keyless): (Vec<RadarKeylessEndpoint>, _) =
+    let (mut keyless_endpoints, mut malformed_keyless): (Vec<RadarKeylessEndpoint>, _) =
         parse_entries(doc, "keyless_endpoints", &["name"]);
-    let (mut providers_catalog, malformed_catalog): (Vec<RadarCatalogProvider>, _) =
+    let (mut providers_catalog, mut malformed_catalog): (Vec<RadarCatalogProvider>, _) =
         parse_entries(doc, "providers_catalog", &["provider_id"]);
+    // Wave 168 batch B: a malformed entry whose readable id
+    // the id rule itself rejects (padded/slash provider id,
+    // slugless keyless name) protects no registration, so
+    // it reads as nothing exactly like a whitespace id.
+    malformed_legacy.retain(|id| usable_provider_id(id));
+    malformed_catalog.retain(|id| usable_provider_id(id));
+    malformed_keyless.retain(|name| radar_provider_slug(name).is_some());
     let mut daily_free_chain: Vec<String> = doc
         .get("daily_free_chain")
         .and_then(|v| v.as_array())
@@ -2543,13 +2579,15 @@ async fn apply_catalog_doc(
         || !malformed_provider_models.is_empty()
         || !malformed_keyless.is_empty()
         || !malformed_catalog.is_empty()
-        || providers.iter().any(|p| !p.id.trim().is_empty())
-        || provider_models.iter().any(|m| !m.id.trim().is_empty())
-        || keyless_endpoints.iter().any(|e| !e.name.trim().is_empty())
+        || providers.iter().any(|p| usable_provider_id(&p.id))
+        || provider_models.iter().any(|m| usable_model_id(&m.id))
+        || keyless_endpoints
+            .iter()
+            .any(|e| radar_provider_slug(&e.name).is_some())
         || providers_catalog
             .iter()
-            .any(|p| !p.provider_id.trim().is_empty())
-        || daily_free_chain.iter().any(|id| !id.trim().is_empty());
+            .any(|p| usable_provider_id(&p.provider_id))
+        || daily_free_chain.iter().any(|id| stated_chain_entry(id));
     if !any_usable && tracked.has_contribution() {
         tracing::warn!(
             "catalog feed is valid but empty after a non-empty feed; \
@@ -2583,7 +2621,7 @@ async fn apply_catalog_doc(
         if *present_flag && raw_nonempty(key) && !stated {
             tracing::warn!(
                 collection = key,
-                "catalog collection all-malformed with no readable id; \
+                "catalog collection states no usable entry; \
                  keeping last-good contribution"
             );
             *present_flag = false;
@@ -2592,19 +2630,21 @@ async fn apply_catalog_doc(
     demote(
         &mut providers_present,
         "providers",
-        !malformed_legacy.is_empty() || providers.iter().any(|p| !p.id.trim().is_empty()),
+        !malformed_legacy.is_empty() || providers.iter().any(|p| usable_provider_id(&p.id)),
     );
     demote(
         &mut provider_models_present,
         "provider_models",
         !malformed_provider_models.is_empty()
-            || provider_models.iter().any(|m| !m.id.trim().is_empty()),
+            || provider_models.iter().any(|m| usable_model_id(&m.id)),
     );
     demote(
         &mut keyless_present,
         "keyless_endpoints",
         !malformed_keyless.is_empty()
-            || keyless_endpoints.iter().any(|e| !e.name.trim().is_empty()),
+            || keyless_endpoints
+                .iter()
+                .any(|e| radar_provider_slug(&e.name).is_some()),
     );
     demote(
         &mut providers_catalog_present,
@@ -2612,12 +2652,12 @@ async fn apply_catalog_doc(
         !malformed_catalog.is_empty()
             || providers_catalog
                 .iter()
-                .any(|p| !p.provider_id.trim().is_empty()),
+                .any(|p| usable_provider_id(&p.provider_id)),
     );
     demote(
         &mut daily_chain_present,
         "daily_free_chain",
-        daily_free_chain.iter().any(|id| !id.trim().is_empty()),
+        daily_free_chain.iter().any(|id| stated_chain_entry(id)),
     );
     // This feed will be applied: advance the sync counter the
     // retention last-seen stamps are taken from.
@@ -2785,7 +2825,7 @@ async fn apply_catalog_doc(
     for (cp_index, cp) in catalog.providers.iter().enumerate() {
         // Same id rule as providers_catalog: empty, padded, or
         // `/`-carrying ids break the provider/model namespace.
-        if cp.id.trim().is_empty() || cp.id != cp.id.trim() || cp.id.contains('/') {
+        if !usable_provider_id(&cp.id) {
             tracing::warn!(
                 provider = %cp.id,
                 "catalog provider skipped: unusable provider id"
@@ -3195,7 +3235,7 @@ async fn apply_catalog_doc(
     let mut seen_catalog_ids: HashSet<String> = HashSet::new();
     for (entry_index, entry) in catalog.providers_catalog.iter().enumerate() {
         let id = entry.provider_id.clone();
-        if id.trim().is_empty() || id != id.trim() || id.contains('/') {
+        if !usable_provider_id(&id) {
             tracing::warn!(
                 provider = %id,
                 "providers_catalog entry skipped: unusable provider id"
@@ -3581,11 +3621,7 @@ async fn apply_catalog_doc(
         let mut offer_seen: HashSet<String> = HashSet::new();
         for (entry_index, entry) in catalog.providers_catalog.iter().enumerate() {
             let id = &entry.provider_id;
-            if id.trim().is_empty()
-                || id != id.trim()
-                || id.contains('/')
-                || reserved_provider_id(id)
-                || !offer_seen.insert(id.clone())
+            if !usable_provider_id(id) || reserved_provider_id(id) || !offer_seen.insert(id.clone())
             {
                 continue;
             }
@@ -4141,7 +4177,7 @@ async fn apply_catalog_doc(
             let Some((provider_id, model_id)) = entry.split_once('/') else {
                 return false;
             };
-            if provider_id.is_empty() || model_id.trim().is_empty() {
+            if !usable_provider_id(provider_id) || model_id.trim().is_empty() {
                 return false;
             }
             registry.combo(entry).is_none()

@@ -646,6 +646,179 @@ async fn mixed_feed_all_malformed_collection_keeps_last_good_wave167() {
 }
 
 #[tokio::test]
+async fn unusable_id_collection_keeps_last_good_wave168() {
+    // Wave 168 batch B: the wave-167 residual, judged a bug.
+    // A parsed entry whose id the id rule itself rejects
+    // (padded or slash-carrying provider id, slugless keyless
+    // name, padded or slashless chain string) registers and
+    // protects nothing, yet counted as stated content, so a
+    // collection reduced to only such entries authorized
+    // stale cleanup and delisted its last-good contribution
+    // beside usable collections — the whitespace-id shape
+    // wave 167 closed, one spelling over. Such a collection
+    // states nothing and counts as absent; one usable entry
+    // is still a real shrink.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let usable_providers = serde_json::json!([
+        {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+         "models":[{"id":"m1"}]}
+    ]);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": usable_providers,
+            "providers_catalog": [
+                catalog_entry("freeprov", "truly_free", false, "openai_compat")
+            ],
+            "keyless_endpoints": [
+                {"name":"Free API","base_url":"https://93.184.216.28/v1",
+                 "models":["free-model"]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    for id in ["catpub", "freeprov", "radar-free-api"] {
+        assert!(registry.provider(id).is_some(), "{id} registered");
+    }
+
+    // Whole feed reduced to a padded-id entry: states
+    // nothing, errors for fast-retry, last-good stands.
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":" catpub ","base_url":"https://93.184.216.10/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    assert!(
+        sync_remote_catalog(
+            &reqwest::Client::new(),
+            &registry,
+            &mock.url(),
+            &mut tracked
+        )
+        .await
+        .is_err(),
+        "padded-id-only feed states nothing"
+    );
+    assert!(registry.provider("catpub").is_some(), "last-good kept");
+
+    // Padded, slash, and malformed-readable-padded legacy ids
+    // beside a usable chain: collection kept each time.
+    for providers in [
+        serde_json::json!([
+            {"id":" catpub ","base_url":"https://93.184.216.10/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ]),
+        serde_json::json!([
+            {"id":"cat/pub","base_url":"https://93.184.216.10/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ]),
+        serde_json::json!([{"id":" catpub ","base_url":123}]),
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": providers,
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("catpub").is_some(),
+            "unusable-id providers keeps last-good registration"
+        );
+    }
+
+    // Padded and slash providers_catalog ids beside usable
+    // providers: kept.
+    for id in [" freeprov ", "free/prov"] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": usable_providers,
+                "providers_catalog": [
+                    catalog_entry(id, "truly_free", false, "openai_compat")
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("freeprov").is_some(),
+            "unusable-id providers_catalog keeps last-good registration"
+        );
+    }
+
+    // Slugless keyless name beside usable providers: kept.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": usable_providers,
+            "keyless_endpoints": [
+                {"name":"!!!","base_url":"https://93.184.216.28/v1",
+                 "models":["free-model"]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("radar-free-api").is_some(),
+        "slugless keyless keeps last-good registration"
+    );
+
+    // Padded and slashless chain strings beside usable
+    // providers: chain members kept.
+    for chain in [
+        serde_json::json!([" catpub/m1 "]),
+        serde_json::json!(["catpub"]),
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": usable_providers,
+                "daily_free_chain": chain
+            }),
+        )
+        .await;
+        assert!(
+            registry
+                .combo("daily-free")
+                .is_some_and(|c| c.models.iter().any(|m| m == "catpub/m1")),
+            "unusable chain keeps last-good chain members"
+        );
+    }
+
+    // One usable entry is a real shrink: still delists.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"otherpub","base_url":"https://93.184.216.11/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["otherpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("catpub").is_none(),
+        "usable shrink still delists"
+    );
+    assert!(registry.provider("otherpub").is_some());
+}
+
+#[tokio::test]
 async fn disabled_runtime_provider_is_not_reregistered_by_catalog_refresh() {
     // M-4: an operator-disabled runtime provider (enabled:false —
     // deregistered, disable remembered) must stay deregistered
@@ -4739,10 +4912,13 @@ async fn snapshot_payload_over_cap_is_skipped_not_truncated() {
     assert!(tracked
         .snapshot_payload("https://93.184.216.25/c.json")
         .is_some());
+    // A stated chain member carrying the bulk (wave 168: a
+    // slashless string states no member and the feed would
+    // keep last-good instead of accumulating).
     sync_feed(
         &registry,
         &mut tracked,
-        serde_json::json!({"daily_free_chain": [big.as_str()]}),
+        serde_json::json!({"daily_free_chain": [format!("catpub/{big}")]}),
     )
     .await;
     sync_feed(
