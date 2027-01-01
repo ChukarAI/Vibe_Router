@@ -2460,11 +2460,11 @@ async fn apply_catalog_doc(
         }
     }
     let present = |key: &str| doc.get(key).is_some_and(|v| v.is_array());
-    let providers_present = present("providers");
-    let daily_chain_present = present("daily_free_chain");
-    let provider_models_present = present("provider_models");
-    let keyless_present = present("keyless_endpoints");
-    let providers_catalog_present = present("providers_catalog");
+    let mut providers_present = present("providers");
+    let mut daily_chain_present = present("daily_free_chain");
+    let mut provider_models_present = present("provider_models");
+    let mut keyless_present = present("keyless_endpoints");
+    let mut providers_catalog_present = present("providers_catalog");
     if !providers_present
         && !daily_chain_present
         && !provider_models_present
@@ -2561,6 +2561,64 @@ async fn apply_catalog_doc(
                 .to_string(),
         );
     }
+    // Wave 167 batch B: the same rule per collection. In a
+    // mixed feed, one collection turning all-malformed (raw
+    // entries present, none parse to a named entry, none
+    // carry a readable id) states nothing about that
+    // collection — exactly like an absent or non-array
+    // collection — yet present-but-parsed-empty authorized
+    // stale cleanup and delisted its last-good contribution
+    // while the usable collections applied. Such a
+    // collection counts as absent: its registrations,
+    // overlays, candidates, and retained snapshot carry
+    // over verbatim. An explicitly empty array is a stated
+    // delisting and stays present; a collection with one
+    // named or readable-id entry is a real shrink.
+    let raw_nonempty = |key: &str| {
+        doc.get(key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+    };
+    let demote = |present_flag: &mut bool, key: &str, stated: bool| {
+        if *present_flag && raw_nonempty(key) && !stated {
+            tracing::warn!(
+                collection = key,
+                "catalog collection all-malformed with no readable id; \
+                 keeping last-good contribution"
+            );
+            *present_flag = false;
+        }
+    };
+    demote(
+        &mut providers_present,
+        "providers",
+        !malformed_legacy.is_empty() || providers.iter().any(|p| !p.id.trim().is_empty()),
+    );
+    demote(
+        &mut provider_models_present,
+        "provider_models",
+        !malformed_provider_models.is_empty()
+            || provider_models.iter().any(|m| !m.id.trim().is_empty()),
+    );
+    demote(
+        &mut keyless_present,
+        "keyless_endpoints",
+        !malformed_keyless.is_empty()
+            || keyless_endpoints.iter().any(|e| !e.name.trim().is_empty()),
+    );
+    demote(
+        &mut providers_catalog_present,
+        "providers_catalog",
+        !malformed_catalog.is_empty()
+            || providers_catalog
+                .iter()
+                .any(|p| !p.provider_id.trim().is_empty()),
+    );
+    demote(
+        &mut daily_chain_present,
+        "daily_free_chain",
+        daily_free_chain.iter().any(|id| !id.trim().is_empty()),
+    );
     // This feed will be applied: advance the sync counter the
     // retention last-seen stamps are taken from.
     tracked.sync_counter = tracked.sync_counter.wrapping_add(1);
@@ -4514,7 +4572,11 @@ fn parse_entries<T: for<'de> Deserialize<'de>>(
                 if let Some(id) = id_keys
                     .iter()
                     .find_map(|k| item.get(k).and_then(|v| v.as_str()))
-                    .filter(|id| !id.is_empty())
+                    // A whitespace-only id reads as nothing: it
+                    // protects no registration, so counting it
+                    // as stated content authorized delisting
+                    // the whole collection (wave 167 batch B).
+                    .filter(|id| !id.trim().is_empty())
                 {
                     malformed_ids.push(id.to_string());
                 }

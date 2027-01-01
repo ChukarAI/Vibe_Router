@@ -521,6 +521,131 @@ async fn all_malformed_feed_keeps_last_good_wave166() {
 }
 
 #[tokio::test]
+async fn mixed_feed_all_malformed_collection_keeps_last_good_wave167() {
+    // Wave 167 batch B: the wave-166 residual. A mixed feed
+    // where ONE collection turned all-malformed (no readable
+    // id) beside usable collections still delisted that
+    // collection, because present-but-parsed-empty authorized
+    // stale cleanup. That is the all-malformed-feed bug one
+    // level down: absent, non-array, truncated-tail, and
+    // malformed-with-readable-id collections all state
+    // nothing and retain last-good, so a collection stating
+    // nothing readable must too. An explicitly empty array
+    // is a stated delisting and still delists.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "providers_catalog": [
+                catalog_entry("freeprov", "truly_free", false, "openai_compat")
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("catpub").is_some());
+    assert!(registry.provider("freeprov").is_some());
+    assert!(registry.combo("daily-free").is_some());
+
+    // Chain all-malformed beside usable providers: chain kept.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": [null, 7, "", "  "]
+        }),
+    )
+    .await;
+    assert!(
+        registry
+            .combo("daily-free")
+            .is_some_and(|c| c.models.iter().any(|m| m == "catpub/m1")),
+        "all-malformed chain keeps last-good chain members"
+    );
+
+    // Providers all-malformed beside a usable chain: kept.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [null, 42, {}, {"id": "", "base_url": ""}],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("catpub").is_some(),
+        "all-malformed providers keeps last-good registration"
+    );
+    assert!(registry.combo("daily-free").is_some(), "chain kept");
+
+    // providers_catalog all-malformed beside usable providers.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "providers_catalog": ["junk", null, {"provider_id": "  "}],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_some(),
+        "all-malformed providers_catalog keeps last-good registration"
+    );
+
+    // A malformed entry whose only readable id is whitespace
+    // states nothing either: it must not count as stated
+    // content that authorizes delisting the collection.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [{"id": "  ", "base_url": 123}],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("catpub").is_some(),
+        "whitespace-id malformed entry keeps last-good registration"
+    );
+
+    // Explicitly empty providers is stated: still delists.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("catpub").is_none(),
+        "explicit empty collection still delists"
+    );
+    assert!(
+        registry.provider("freeprov").is_some(),
+        "absent collection still retained"
+    );
+}
+
+#[tokio::test]
 async fn disabled_runtime_provider_is_not_reregistered_by_catalog_refresh() {
     // M-4: an operator-disabled runtime provider (enabled:false —
     // deregistered, disable remembered) must stay deregistered
