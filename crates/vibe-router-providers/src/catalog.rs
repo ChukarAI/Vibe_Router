@@ -351,6 +351,50 @@ fn stated_chain_entry(entry: &str) -> bool {
             })
 }
 
+/// A parsed provider entry stating content for the
+/// keep-last-good judgment: a stated id and at least one
+/// usable model. Wave 173 batch B: an entry stating no
+/// usable model (models absent, empty, or only
+/// empty/whitespace/control ids) registers nothing,
+/// overlays no specs, states no offer and no daily-free
+/// candidate in any of the three provider collections —
+/// every registration loop skips it as a model-less
+/// passthrough — yet it counted as stated content, so a
+/// collection reduced to only model-less entries
+/// authorized stale cleanup and delisted its last-good
+/// contribution beside usable collections, and a
+/// model-less-only feed applied instead of erroring for
+/// fast-retry: a publish glitch dropping every model
+/// list wiped the catalog registrations exactly like
+/// the all-malformed publish of wave 166, one entry
+/// shape past the wave-172 reserved id. Registration
+/// and overlay paths are unchanged, so a model-less
+/// entry beside a usable one is still a real shrink
+/// (its own registration deregisters, its overlay
+/// empties), an explicitly empty collection still
+/// delists, and a malformed entry with a readable id
+/// still protects; only the stated-content judgment
+/// requires a usable model. The deploy mirror/watchdog
+/// shape checks judge the same rule before caching or
+/// installing a publish, so a model-less-only publish
+/// can never displace their last-good bytes either;
+/// widening this rule without widening those checks (or
+/// the reverse) reopens that poison. Pinned by
+/// `model_less_collection_keeps_last_good_wave173`.
+fn stated_legacy_provider(provider: &CatalogProvider) -> bool {
+    stated_provider_id(&provider.id) && provider.models.iter().any(|m| usable_model_id(&m.id))
+}
+
+fn stated_catalog_provider(provider: &RadarCatalogProvider) -> bool {
+    stated_provider_id(&provider.provider_id)
+        && provider.models.iter().any(|m| usable_model_id(&m.id))
+}
+
+fn stated_keyless_endpoint(endpoint: &RadarKeylessEndpoint) -> bool {
+    radar_provider_slug(&endpoint.name).is_some()
+        && endpoint.models.iter().any(|m| usable_model_id(m.id()))
+}
+
 impl RadarCatalogModel {
     /// `free` is stated by the caller only for the auto-registered
     /// anonymous registration under the qualifying truly-free
@@ -2658,14 +2702,10 @@ async fn apply_catalog_doc(
         || !malformed_provider_models.is_empty()
         || !malformed_keyless.is_empty()
         || !malformed_catalog.is_empty()
-        || providers.iter().any(|p| stated_provider_id(&p.id))
+        || providers.iter().any(stated_legacy_provider)
         || provider_models.iter().any(|m| usable_model_id(&m.id))
-        || keyless_endpoints
-            .iter()
-            .any(|e| radar_provider_slug(&e.name).is_some())
-        || providers_catalog
-            .iter()
-            .any(|p| stated_provider_id(&p.provider_id))
+        || keyless_endpoints.iter().any(stated_keyless_endpoint)
+        || providers_catalog.iter().any(stated_catalog_provider)
         || daily_free_chain.iter().any(|id| stated_chain_entry(id));
     if !any_usable && tracked.has_contribution() {
         tracing::warn!(
@@ -2709,7 +2749,7 @@ async fn apply_catalog_doc(
     demote(
         &mut providers_present,
         "providers",
-        !malformed_legacy.is_empty() || providers.iter().any(|p| stated_provider_id(&p.id)),
+        !malformed_legacy.is_empty() || providers.iter().any(stated_legacy_provider),
     );
     demote(
         &mut provider_models_present,
@@ -2720,18 +2760,12 @@ async fn apply_catalog_doc(
     demote(
         &mut keyless_present,
         "keyless_endpoints",
-        !malformed_keyless.is_empty()
-            || keyless_endpoints
-                .iter()
-                .any(|e| radar_provider_slug(&e.name).is_some()),
+        !malformed_keyless.is_empty() || keyless_endpoints.iter().any(stated_keyless_endpoint),
     );
     demote(
         &mut providers_catalog_present,
         "providers_catalog",
-        !malformed_catalog.is_empty()
-            || providers_catalog
-                .iter()
-                .any(|p| stated_provider_id(&p.provider_id)),
+        !malformed_catalog.is_empty() || providers_catalog.iter().any(stated_catalog_provider),
     );
     demote(
         &mut daily_chain_present,

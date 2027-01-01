@@ -1176,6 +1176,242 @@ async fn reserved_id_collection_keeps_last_good_wave172() {
 }
 
 #[tokio::test]
+async fn model_less_collection_keeps_last_good_wave173() {
+    // Wave 173 batch B: the wave-172 stated-content rule,
+    // one entry shape over. A provider entry stating no
+    // usable model (models absent, empty, or only
+    // empty/whitespace/control ids) registers nothing,
+    // overlays no specs, states no offer and no daily-free
+    // candidate in any of the three provider collections
+    // (the registration loops all skip it as a model-less
+    // passthrough), yet it counted as stated content, so a
+    // collection reduced to only model-less entries
+    // authorized stale cleanup and delisted its last-good
+    // contribution beside usable collections, and a
+    // model-less-only feed applied instead of erroring for
+    // fast-retry. A publish glitch dropping every model
+    // list (the live feed already carries model-less
+    // providers_catalog entries beside usable ones) wiped
+    // the catalog registrations exactly like the
+    // all-malformed publish of wave 166. Such a collection
+    // states nothing and counts as absent; a model-less
+    // entry beside a usable one is still a real shrink
+    // (its own registration still deregisters, covered by
+    // empty_model_legacy_and_keyless_providers_never_
+    // become_passthroughs), an explicitly empty collection
+    // still delists, and a malformed entry with a readable
+    // id still protects. The deploy mirror/watchdog shape
+    // checks judge the same rule, so a model-less-only
+    // publish can never displace their last-good bytes
+    // either.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let usable_providers = serde_json::json!([
+        {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+         "models":[{"id":"m1"}]}
+    ]);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": usable_providers,
+            "providers_catalog": [
+                catalog_entry("freeprov", "truly_free", false, "openai_compat")
+            ],
+            "keyless_endpoints": [
+                {"name":"Free API","base_url":"https://93.184.216.28/v1",
+                 "models":["free-model"]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    for id in ["catpub", "freeprov", "radar-free-api"] {
+        assert!(registry.provider(id).is_some(), "{id} registered");
+    }
+
+    // Whole feed reduced to model-less entries: states
+    // nothing, errors for fast-retry, last-good stands.
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"catpub",
+             "base_url":"https://93.184.216.10/v1/chat/completions",
+             "models":[]}
+        ],
+        "providers_catalog": [
+            {"provider_id":"freeprov",
+             "base_url":"https://93.184.216.34/v1",
+             "access_section":"truly_free","requires_key":false,
+             "wire_format":"openai_compat","models":[]}
+        ],
+        "keyless_endpoints": [
+            {"name":"Free API","base_url":"https://93.184.216.28/v1",
+             "models":[]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    assert!(
+        sync_remote_catalog(
+            &reqwest::Client::new(),
+            &registry,
+            &mock.url(),
+            &mut tracked
+        )
+        .await
+        .is_err(),
+        "model-less-only feed states nothing"
+    );
+    for id in ["catpub", "freeprov", "radar-free-api"] {
+        assert!(registry.provider(id).is_some(), "{id} last-good kept");
+    }
+
+    // Model-less legacy entries (own id and a new id,
+    // models empty/absent/only-unusable) beside a usable
+    // chain: collection kept each time.
+    for providers in [
+        serde_json::json!([
+            {"id":"catpub",
+             "base_url":"https://93.184.216.10/v1/chat/completions",
+             "models":[]}
+        ]),
+        serde_json::json!([
+            {"id":"ghostpub",
+             "base_url":"https://93.184.216.12/v1/chat/completions"}
+        ]),
+        serde_json::json!([
+            {"id":"ghostpub",
+             "base_url":"https://93.184.216.12/v1/chat/completions",
+             "models":[{"id":""}, {"id":"  "}, {"id":"a b"}]}
+        ]),
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": providers,
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("catpub").is_some(),
+            "model-less providers keeps last-good registration"
+        );
+    }
+
+    // Model-less providers_catalog entries beside usable
+    // providers: kept.
+    for models in [
+        serde_json::json!([]),
+        serde_json::json!([{"id":" "}, {"id":"a\tb"}]),
+    ] {
+        let mut entry = catalog_entry("freeprov", "truly_free", false, "openai_compat");
+        entry["models"] = models;
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": usable_providers,
+                "providers_catalog": [entry],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("freeprov").is_some(),
+            "model-less providers_catalog keeps last-good registration"
+        );
+    }
+    let mut entry = catalog_entry("ghostcat", "truly_free", false, "openai_compat");
+    entry.as_object_mut().expect("object").remove("models");
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": usable_providers,
+            "providers_catalog": [entry],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_some(),
+        "models-absent providers_catalog keeps last-good registration"
+    );
+
+    // Model-less keyless endpoints beside usable
+    // providers: kept.
+    for models in [
+        serde_json::json!([]),
+        serde_json::json!(["", "  ", {"id":"a b"}]),
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": usable_providers,
+                "keyless_endpoints": [
+                    {"name":"Free API","base_url":"https://93.184.216.28/v1",
+                     "models":models}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("radar-free-api").is_some(),
+            "model-less keyless keeps last-good registration"
+        );
+    }
+
+    // A malformed models shape with a readable id still
+    // protects (a parse error is not a delisting).
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub",
+                 "base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":"m1"}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("catpub").is_some(),
+        "malformed-models entry still protects"
+    );
+
+    // One usable entry beside a model-less one is a real
+    // shrink: still delists, and the model-less own entry
+    // deregisters.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub",
+                 "base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[]},
+                {"id":"otherpub",
+                 "base_url":"https://93.184.216.11/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["otherpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("catpub").is_none(),
+        "usable shrink still delists"
+    );
+    assert!(registry.provider("otherpub").is_some());
+}
+
+#[tokio::test]
 async fn disabled_runtime_provider_is_not_reregistered_by_catalog_refresh() {
     // M-4: an operator-disabled runtime provider (enabled:false —
     // deregistered, disable remembered) must stay deregistered
@@ -5844,19 +6080,29 @@ async fn empty_model_legacy_and_keyless_providers_never_become_passthroughs() {
         "no empty-model member: {models:?}"
     );
 
-    // Second sync: the real providers' models vanish — the
-    // catalog-owned registrations are deregistered, not left as
-    // passthroughs.
+    // Second sync: the real providers' models vanish beside
+    // usable siblings — the catalog-owned registrations are
+    // deregistered, not left as passthroughs. (Wave 173
+    // batch B: a collection reduced to only model-less
+    // entries states nothing and keeps last-good instead;
+    // pinned by model_less_collection_keeps_last_good_
+    // wave173. The usable siblings make this a real
+    // shrink, and the explicitly empty catalog/chain
+    // collections still delist.)
     sync_feed(
         &registry,
         &mut tracked,
         serde_json::json!({
             "providers": [
                 {"id": "realprov", "base_url": "https://93.184.216.34/v1/chat/completions",
-                 "models": []}
+                 "models": []},
+                {"id": "otherprov", "base_url": "https://93.184.216.34/v1/chat/completions",
+                 "models": [{"id": "m2"}]}
             ],
             "keyless_endpoints": [
-                {"name": "Real Keyless", "base_url": "https://93.184.216.34/v1", "models": []}
+                {"name": "Real Keyless", "base_url": "https://93.184.216.34/v1", "models": []},
+                {"name": "Other Keyless", "base_url": "https://93.184.216.34/v1",
+                 "models": ["km2"]}
             ],
             "providers_catalog": [],
             "daily_free_chain": []
@@ -5868,7 +6114,15 @@ async fn empty_model_legacy_and_keyless_providers_never_become_passthroughs() {
         registry.provider("radar-real-keyless").is_none(),
         "deregistered"
     );
-    assert!(registry.combo("daily-free").is_none());
+    assert!(registry.provider("otherprov").is_some());
+    assert!(registry.provider("radar-other-keyless").is_some());
+    let models = registry.combo("daily-free").expect("combo").models;
+    assert!(
+        models
+            .iter()
+            .all(|m| !m.starts_with("realprov/") && !m.starts_with("radar-real-keyless/")),
+        "vanished members leave daily-free: {models:?}"
+    );
 }
 
 #[tokio::test]
