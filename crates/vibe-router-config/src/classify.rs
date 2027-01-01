@@ -6533,4 +6533,60 @@ mod tests {
             "own account keeps its verdict: {outcome:?}"
         );
     }
+
+    #[test]
+    fn member_only_account_holders_maximum_seats_and_friends_wave171() {
+        // Wave 171 batch A: the member-only-access
+        // and account-holders-only audiences and the
+        // maximum-seats-reached form matched no
+        // default text needle, so a 400 envelope
+        // stopped terminal and a 401/403/429/5xx
+        // envelope booked generic auth/pacing at
+        // model scope, where their members-only /
+        // seat-limit-reached twins book the provider-
+        // scope account verdict and engage the sibling
+        // skip. A verdict stated via another account,
+        // under someone's possessive, and a now-enabled
+        // account state nothing on this candidate;
+        // your own account keeps its verdict, as does
+        // the via-other-means quota form.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "member-only access",
+                "account holders only",
+                "maximum seats reached",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "quota exceeded via another account",
+            "someone's account is suspended",
+            "disabled account now enabled",
+            "account_suspended: enabled",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "your account is suspended", 0);
+        assert_eq!(
+            fb(&outcome).scope,
+            CooldownScope::Provider,
+            "own account keeps its verdict: {outcome:?}"
+        );
+    }
 }
