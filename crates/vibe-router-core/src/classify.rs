@@ -1117,8 +1117,27 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "available_in",
         "available_after",
         "try_again_in",
+        // Wave 169 batch A: the cool-down/for/
+        // try-again-after/next-retry/reset-after/
+        // quota-reset bases beside cooldown/wait-for
+        // (`cool_down_seconds: 45`,
+        // `pause_for_seconds: 45`,
+        // `try_again_after_seconds: 45`,
+        // `quota_reset_seconds: 45` stated no window
+        // in either reader).
+        "cool_down",
+        "pause_for",
+        "sleep_for",
+        "hold_for",
+        "delay_for",
+        "try_again_after",
+        "next_retry",
+        "reset_after",
+        "quota_reset",
+        "rate_limit_reset",
+        "window_reset",
     ] {
-        for unit in ["ms", "millis", "milliseconds"] {
+        for unit in ["ms", "millis", "milliseconds", "millisecond"] {
             let field = format!("{base}_{unit}");
             let field_bytes = field_normalised.as_bytes();
             let mut from = 0;
@@ -1293,13 +1312,39 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
             "available_in",
             "available_after",
             "try_again_in",
+            // Wave 169 batch A: the cool-down/for/
+            // try-again-after/next-retry/reset-after/
+            // quota-reset bases and the singular/sec
+            // units beside their plural twins
+            // (`cool_down_seconds: 45`,
+            // `hold_for_seconds: 45`,
+            // `retry_after_second: 45`,
+            // `hold_minute: 2`, `hold_sec: 45` stated
+            // no window). The min/hrs abbreviations
+            // stay deferred.
+            "cool_down",
+            "pause_for",
+            "sleep_for",
+            "hold_for",
+            "delay_for",
+            "try_again_after",
+            "next_retry",
+            "reset_after",
+            "quota_reset",
+            "rate_limit_reset",
+            "window_reset",
         ] {
             for (unit, multiplier) in [
                 ("seconds", 1.0),
+                ("second", 1.0),
                 ("secs", 1.0),
+                ("sec", 1.0),
                 ("minutes", 60.0),
+                ("minute", 60.0),
                 ("hours", 3_600.0),
+                ("hour", 3_600.0),
                 ("days", 86_400.0),
+                ("day", 86_400.0),
             ] {
                 stems.push((format!("{base}_{unit}"), multiplier));
             }
@@ -3313,7 +3358,34 @@ fn negated_tail_ok(suffix: &str, after: &str) -> bool {
             || suffix.ends_with("cleared")
             || suffix.ends_with("resolved")
             || suffix.ends_with("valid")
-            || suffix.ends_with("all clear"))
+            || suffix.ends_with("all clear")
+            // Wave 169 batch A: the lifted/reset/
+            // pass/allowed/available/ready/normal/
+            // operational/working/online healthy
+            // values negate only at the clause end
+            // as ok does (`quota_exceeded: available
+            // in 60 seconds` states the wait).
+            || suffix.ends_with("lifted")
+            || suffix.ends_with("reversed")
+            || suffix.ends_with("overturned")
+            || suffix.ends_with("cancelled")
+            || suffix.ends_with("canceled")
+            || suffix.ends_with("removed")
+            || suffix.ends_with("ended")
+            || suffix.ends_with("reset")
+            || suffix.ends_with("refreshed")
+            || suffix.ends_with("pass")
+            || suffix.ends_with("passed")
+            || suffix.ends_with("success")
+            || suffix.ends_with("successful")
+            || suffix.ends_with("allowed")
+            || suffix.ends_with("permitted")
+            || suffix.ends_with("available")
+            || suffix.ends_with("ready")
+            || suffix.ends_with("normal")
+            || suffix.ends_with("operational")
+            || suffix.ends_with("working")
+            || suffix.ends_with("online"))
             && after.starts_with(' ')
             && after[1..]
                 .bytes()
@@ -3339,14 +3411,35 @@ fn healthy_typed_tail(rest: &str) -> bool {
     let value = after_sep.trim_start_matches([' ', '\t']);
     [
         "all clear",
-        "okay",
+        "operational",
+        "successful",
+        "overturned",
+        "cancelled",
+        "canceled",
+        "permitted",
+        "available",
+        "refreshed",
+        "reversed",
         "healthy",
         "cleared",
         "resolved",
+        "removed",
+        "success",
+        "allowed",
+        "working",
+        "online",
+        "normal",
+        "lifted",
+        "passed",
+        "ended",
+        "reset",
+        "ready",
         "valid",
         "clear",
         "fine",
         "good",
+        "pass",
+        "okay",
         "ok",
     ]
     .iter()
@@ -3697,6 +3790,17 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
                             || matches!(
                                 *next,
                                 "is" | "are" | "was" | "were" | "has" | "have"
+                                // Wave 169 batch A: the
+                                // quota container beside the
+                                // account noun (`other
+                                // clinics quota exceeded`
+                                // booked the verdict).
+                                | "quota"
+                                | "credits"
+                                | "credit"
+                                | "allowance"
+                                | "balance"
+                                | "budget"
                             )
                     })
                     // The pair ends the clause before
@@ -3714,6 +3818,12 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
                                     || matches!(
                                         first,
                                         "is" | "are" | "was" | "were" | "has" | "have"
+                                        | "quota"
+                                        | "credits"
+                                        | "credit"
+                                        | "allowance"
+                                        | "balance"
+                                        | "budget"
                                     )
                             }))))))
             || (pair[0] == "third" && matches!(pair[1], "party" | "parties"))
@@ -3730,9 +3840,17 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
     {
         return true;
     }
-    // For/of-governor tail after the occurrence
-    // (`credits exhausted for another account`): only
-    // container/state words may sit between the
+    // For/of/by-governor tail after the occurrence
+    // (`credits exhausted for another account`,
+    // wave 169 batch A: `credits exhausted by other
+    // clinics`, `quota exceeded by another user`,
+    // `suspended accounts of other clinics` booked
+    // the verdict on this healthy candidate beside
+    // their for-governor twins; `account suspended
+    // by other violations` and `quota exceeded by
+    // 100 requests` keep theirs, the discourse noun
+    // and the bare count state no other subject):
+    // only container/state words may sit between the
     // occurrence and the governor, in the same clause.
     let tail = &lower[end..];
     let clause_tail = tail
@@ -3745,7 +3863,7 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
         .take(8)
         .collect();
     for i in 0..tail_words.len() {
-        if matches!(tail_words[i], "for" | "of")
+        if matches!(tail_words[i], "for" | "of" | "by")
             && tail_words[..i].iter().all(|word| {
                 matches!(
                     *word,
@@ -3792,7 +3910,14 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
                         | "funds"
                         | "tokens"
                         | "account"
+                        | "accounts"
                         | "key"
+                        | "keys"
+                        // The plural fragment left when
+                        // the needle stops at the
+                        // singular (`suspended
+                        // accounts of other clinics`).
+                        | "s"
                 )
             })
         {
@@ -4442,6 +4567,21 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
             "extended",
             "fixed",
             "resolved",
+            // Wave 169 batch A: the released/revived/
+            // refreshed/rectified/amnestied/reprieved
+            // account verbs beside recovered
+            // (`suspended account released`,
+            // `closed account revived`,
+            // `expired account refreshed` booked the
+            // clear-account verdict on a healthy
+            // account).
+            "released",
+            "revived",
+            "refreshed",
+            "rectified",
+            "amnestied",
+            "reprieved",
+            "now active",
         ]
         .iter()
         .any(|verb| tail.contains(verb))
@@ -4483,9 +4623,26 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
                             | &"extended"
                             | &"fixed"
                             | &"resolved"
+                            | &"released"
+                            | &"revived"
+                            | &"refreshed"
+                            | &"rectified"
+                            | &"amnestied"
+                            | &"reprieved"
                     )
                 ) || (words.get(i) == Some(&"re")
                     && matches!(words.get(i + 1), Some(&"enabled" | &"activated")))
+                    // Wave 169 batch A: the now-active
+                    // tail beside reinstated (`account
+                    // was suspended but is now active`,
+                    // `suspended account now active`
+                    // booked the verdict on the healthy
+                    // account; the suspension-noun
+                    // guard above keeps `suspension
+                    // now active` standing).
+                    || words
+                        .windows(2)
+                        .any(|pair| pair[0] == "now" && pair[1] == "active")
             }
     } || healthy_typed_tail(tail)
         || healthy_typed_tail_code_suffix(tail)
@@ -7666,11 +7823,17 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                 }
                 let Some((base, multiplier, millis)) = [
                     ("_seconds", 1.0, false),
+                    ("_second", 1.0, false),
                     ("_secs", 1.0, false),
+                    ("_sec", 1.0, false),
                     ("_minutes", 60.0, false),
+                    ("_minute", 60.0, false),
                     ("_hours", 3_600.0, false),
+                    ("_hour", 3_600.0, false),
                     ("_days", 86_400.0, false),
+                    ("_day", 86_400.0, false),
                     ("_milliseconds", 1.0, true),
+                    ("_millisecond", 1.0, true),
                     ("_millis", 1.0, true),
                     ("_ms", 1.0, true),
                 ]
@@ -7703,6 +7866,27 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                         | "available_in"
                         | "available_after"
                         | "try_again_in"
+                        // Wave 169 batch A: the
+                        // cool-down/for/try-again-after/
+                        // next-retry/reset-after/quota-
+                        // reset bases and singular/sec
+                        // units in parity with the prose
+                        // reader (`cool_down_seconds`,
+                        // `hold_for_seconds`,
+                        // `retry_after_second`,
+                        // `hold_sec` body fields paced
+                        // nothing).
+                        | "cool_down"
+                        | "pause_for"
+                        | "sleep_for"
+                        | "hold_for"
+                        | "delay_for"
+                        | "try_again_after"
+                        | "next_retry"
+                        | "reset_after"
+                        | "quota_reset"
+                        | "rate_limit_reset"
+                        | "window_reset"
                 ) {
                     continue;
                 }
@@ -9443,6 +9627,12 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
                                 | "connections"
                                 | "network"
                                 | "networks"
+                                | "tpu"
+                                | "tpus"
+                                | "accelerator"
+                                | "accelerators"
+                                | "runtime"
+                                | "runtimes"
                         ) => true,
                     ["load", "balancer", "offline" | "unreachable"]
                     | ["data", "center" | "centers", "down" | "offline" | "unreachable"]
@@ -9464,6 +9654,16 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
                                 | "admin"
                                 | "developer"
                                 | "partner"
+                                // Wave 169 batch A: the
+                                // subscriber typed audience
+                                // beside subscribers_only
+                                // (`subscriber_accounts_
+                                // only: true` was dropped by
+                                // both readers). The
+                                // invited/approved typed
+                                // audience books the
+                                // permission 403 below.
+                                | "subscriber"
                         ) => true,
                     [role, "only"]
                         if matches!(
@@ -9475,6 +9675,33 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
                                 | "developers"
                                 | "partners"
                         ) => true,
+                    // Wave 169 batch A: the typed
+                    // invited/approved/whitelisted/
+                    // allowlisted/vetted/trusted/invite
+                    // permission compound beside its
+                    // prose twin (`invited_users_only:
+                    // true`, `invite_only: true` were
+                    // dropped by both readers, where
+                    // the prose books the permission
+                    // 403).
+                    [audience, "accounts" | "users", "only"]
+                        if matches!(
+                            *audience,
+                            "invited"
+                                | "approved"
+                                | "whitelisted"
+                                | "allowlisted"
+                                | "vetted"
+                                | "trusted"
+                        ) => true,
+                    ["invite" | "invitation", "only"] => true,
+                    // Wave 169 batch A: the typed
+                    // processing-failed billing compound
+                    // beside its prose twin
+                    // (`payment_processing_failed: true`
+                    // was dropped by both readers).
+                    ["payment" | "charge" | "billing", "processing", "failed" | "error"]
+                    | ["failed", "invoice", "payment"] => true,
                     _ => false,
                 };
                 if compound {
@@ -10984,6 +11211,12 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                     {
                         return (401, retry_after);
                     }
+                    // Wave 169 batch A: clear-audience
+                    // beside permission books 402, as
+                    // pre-stream judges it.
+                    if paid_plan_sentence(&vocabulary) {
+                        return (402, retry_after);
+                    }
                     if vocabulary.contains("permission")
                         || vocabulary.contains("forbidden")
                         || vocabulary.contains("access_denied")
@@ -11084,6 +11317,12 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                     if is_auth_wording(&message) {
                         return (401, retry_after);
                     }
+                    if paid_plan_sentence(&message) {
+                        // Wave 169 batch A: clear-audience
+                        // beside permission books 402, as
+                        // pre-stream judges it.
+                        return (402, retry_after);
+                    }
                     if is_permission_wording(&message) {
                         return (403, retry_after);
                     }
@@ -11155,6 +11394,11 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         || is_auth_wording(&vocabulary)
     {
         401
+    } else if paid_plan_sentence(&vocabulary) {
+        // Wave 169 batch A: clear-audience beside
+        // permission books 402, as pre-stream
+        // judges it.
+        402
     } else if vocabulary.contains("permission")
         || vocabulary.contains("forbidden")
         || vocabulary.contains("access_denied")
@@ -11237,6 +11481,11 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         // the model briefly and never retired the
         // dead key, where the pre-stream twin rotates.
         401
+    } else if paid_plan_sentence(&message) {
+        // Wave 169 batch A: clear-audience beside
+        // permission books 402, as pre-stream
+        // judges it.
+        402
     } else if is_permission_wording(&message) {
         403
     } else if message.contains("payment required")
@@ -11283,6 +11532,29 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
 /// waits — survives intact. Placeholder tails (`sk-xxxx…`,
 /// docs examples) are not credentials and stay, exactly as
 /// the guardrails scanner reads them.
+/// Wave 169 batch A: an invisible-format separator
+/// beside its whitespace twin (`password\u{200b}
+/// <value>`, `password\u{2060}<value>`,
+/// `password\u{feff}<value>`, `password\u{ad}
+/// <value>` leaked the credential whole, where the
+/// space form scrubbed it); the long floor and
+/// shape check at the span sites keep prose
+/// (`password\u{200b}incorrect`) intact.
+fn is_scrub_separator_space(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{feff}'
+        )
+}
+
 pub fn scrub_upstream_error_message(text: &str) -> String {
     // `(prefix, minimum tail length)`, tail charset
     // `[A-Za-z0-9_-]`: the guardrails `KEY_PREFIXES` table.
@@ -12706,7 +12978,7 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             while lower[value_start..]
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_whitespace())
+                .is_some_and(is_scrub_separator_space)
             {
                 value_start += lower[value_start..]
                     .chars()
@@ -12974,7 +13246,7 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                 && lower[..value_start]
                     .chars()
                     .next_back()
-                    .is_some_and(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
+                    .is_some_and(|c| is_scrub_separator_space(c) || matches!(c, '"' | '\'' | '`'))
                 && bytes.get(value_start).is_some_and(|b| {
                     b.is_ascii_alphanumeric()
                         || matches!(b, b'"' | b'\'' | b'`' | b'[' | b'(' | b'<' | b'{')
@@ -12996,7 +13268,7 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             while lower[value_start..]
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_whitespace())
+                .is_some_and(is_scrub_separator_space)
             {
                 value_start += lower[value_start..]
                     .chars()
@@ -13033,7 +13305,7 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             while lower[value_start..]
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_whitespace())
+                .is_some_and(is_scrub_separator_space)
             {
                 value_start += lower[value_start..]
                     .chars()
@@ -27983,6 +28255,27 @@ fn container_state_wording_mode(
             if negated_or_lifted_occurrence(lower, start, start) {
                 continue;
             }
+            // Wave 169 batch A: a container stated
+            // dead but now active (`account was
+            // suspended but is now active`) states
+            // the healthy account beside its bare
+            // twin; the now-active tail sits within
+            // the same clause, bounded.
+            {
+                let tail = &lower[start + container.len()..];
+                let clause = tail.split(['.', ';', '\n']).next().unwrap_or(tail);
+                let words: Vec<&str> = clause
+                    .split(|c: char| !(c.is_ascii_lowercase() || c == '\''))
+                    .filter(|word| !word.is_empty())
+                    .take(8)
+                    .collect();
+                if words
+                    .windows(2)
+                    .any(|pair| pair[0] == "now" && pair[1] == "active")
+                {
+                    continue;
+                }
+            }
             // Wave 161 batch A: a lifted suspension/
             // restriction stated after the container
             // (`account suspension has been cancelled`,
@@ -28257,6 +28550,20 @@ fn reversed_state_wording(
                 "extended",
                 "fixed",
                 "resolved",
+                // Wave 169 batch A: the released/
+                // revived/refreshed/rectified/
+                // amnestied/reprieved verbs and the
+                // now-active tail beside recovered
+                // (`suspended account released`,
+                // `closed account revived` booked
+                // the verdict on a healthy account).
+                "released",
+                "revived",
+                "refreshed",
+                "rectified",
+                "amnestied",
+                "reprieved",
+                "now active",
             ]
             .iter()
             .any(|verb| rest.contains(verb))
@@ -28313,7 +28620,16 @@ fn reversed_state_wording(
                                 | "extended"
                                 | "fixed"
                                 | "resolved"
+                                | "released"
+                                | "revived"
+                                | "refreshed"
+                                | "rectified"
+                                | "amnestied"
+                                | "reprieved"
                         ))
+                        || words
+                            .windows(2)
+                            .any(|pair| pair[0] == "now" && pair[1] == "active")
                         || (words.get(i) == Some(&"re")
                             && matches!(words.get(i + 1), Some(&"enabled" | &"activated")))
                         || (words.get(i) == Some(&"no")
@@ -28322,6 +28638,12 @@ fn reversed_state_wording(
                 });
             if rest.starts_with([' ', '\t'])
                 && !negated_before(lower, start)
+                // Wave 169 batch A: a reversed state
+                // stated for another subject
+                // (`suspended accounts of other
+                // clinics`) states that subject, not
+                // this candidate.
+                && !other_subject_governed(lower, start, start + verb.len())
                 && !lifted
                 && container_at(rest, containers)
             {
@@ -28471,7 +28793,11 @@ fn reversed_state_wording(
                         })
                     })
                 });
-                if !negated_before(lower, start) && !lifted && container_at(rest, containers) {
+                if !negated_before(lower, start)
+                    && !other_subject_governed(lower, start, start + noun.len())
+                    && !lifted
+                    && container_at(rest, containers)
+                {
                     return true;
                 }
             }
@@ -32497,6 +32823,27 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "waiting-room-full",
         "waiting.room.full",
         "waitingroomfull",
+        // Wave 169 batch A: the tpu/accelerator/
+        // runtime busy/overloaded forms beside gpu
+        // busy (`tpu busy`, `accelerator
+        // overloaded`, `runtime busy` stated no
+        // overload verdict, so a 400 envelope
+        // stopped terminal instead of booking 529).
+        "tpu busy",
+        "tpu_busy",
+        "tpu is busy",
+        "tpus busy",
+        "tpus_busy",
+        "tpu overloaded",
+        "tpu_overloaded",
+        "accelerator busy",
+        "accelerator_busy",
+        "accelerator overloaded",
+        "accelerator_overloaded",
+        "runtime busy",
+        "runtime_busy",
+        "runtime overloaded",
+        "runtime_overloaded",
     ];
     let lower = with_normalized_code_segments(&text.to_ascii_lowercase());
     // Wave 129 batch A: "model not available for
@@ -32752,6 +33099,17 @@ fn infra_state_wording(lower: &str) -> bool {
         "connections",
         "network",
         "networks",
+        // Wave 169 batch A: the tpu/accelerator/
+        // runtime infra subjects beside gpu
+        // (`tpu is down`, `accelerator down`,
+        // `runtime offline` stopped terminal beside
+        // gpu is down).
+        "tpu",
+        "tpus",
+        "accelerator",
+        "accelerators",
+        "runtime",
+        "runtimes",
     ];
     for subject in SUBJECTS {
         if !lower.contains(subject) {
@@ -39103,6 +39461,37 @@ pub fn is_permission_wording(text: &str) -> bool {
         "invited accounts only",
         "approved users only",
         "approved accounts only",
+        // Wave 169 batch A: the vetted/trusted/
+        // invite/invitation/allow-listed permission
+        // audience beside invited users only
+        // (`vetted users only`, `trusted users
+        // only`, `invite only`, `allow-listed users
+        // only` stated no verdict, so a 400 envelope
+        // stopped terminal), and the underscored
+        // typed twins beside their prose forms.
+        "vetted users only",
+        "vetted accounts only",
+        "trusted users only",
+        "trusted accounts only",
+        "invite only",
+        "invite-only",
+        "invitation only",
+        "allow-listed users only",
+        "allow-listed accounts only",
+        "white-listed users only",
+        "white-listed accounts only",
+        "invited_users_only",
+        "invited_accounts_only",
+        "approved_users_only",
+        "approved_accounts_only",
+        "whitelisted_users_only",
+        "whitelisted_accounts_only",
+        "allowlisted_users_only",
+        "allowlisted_accounts_only",
+        "vetted_users_only",
+        "trusted_users_only",
+        "invite_only",
+        "invitation_only",
         "not on your allow list",
         "not-in-allowlist",
         "not.in.allowlist",
@@ -40133,6 +40522,60 @@ pub fn is_permission_wording(text: &str) -> bool {
         }
     }) || access_denied_sentence(&lower)
         || plan_scope_sentence(&lower)
+        || permission_audience_sentence(&lower)
+}
+
+/// Wave 169 batch A: the invited/approved/
+/// whitelisted/allowlisted/vetted/trusted
+/// permission audience in its remaining directions
+/// beside invited-users-only (`only invited
+/// users`, `restricted to invited users`, `only
+/// available to approved accounts`, `access
+/// limited to whitelisted users` stated no verdict,
+/// so a 400 envelope stopped terminal instead of
+/// booking the permission 403 its wave 165 pin
+/// states for the audience-only form).
+fn permission_audience_sentence(lower: &str) -> bool {
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_lowercase() || c == '\''))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let audience_at = |i: usize| {
+        matches!(
+            words.get(i),
+            Some(
+                &"invited" | &"approved" | &"whitelisted" | &"allowlisted" | &"vetted" | &"trusted"
+            )
+        ) && matches!(
+            words.get(i + 1),
+            Some(&"users" | &"accounts" | &"members" | &"customers" | &"clients")
+        )
+    };
+    for i in 0..words.len() {
+        if words[i] == "only" && audience_at(i + 1) {
+            return true;
+        }
+        if matches!(words[i], "restricted" | "limited")
+            && words.get(i + 1) == Some(&"to")
+            && audience_at(i + 2)
+        {
+            return true;
+        }
+        if words[i] == "available"
+            && words.get(i + 1) == Some(&"to")
+            && audience_at(i + 2)
+            && (words.get(i + 4) == Some(&"only") || (i >= 1 && words[i - 1] == "only"))
+        {
+            return true;
+        }
+        if words[i] == "exclusively"
+            && matches!(words.get(i + 1), Some(&"for") | Some(&"to"))
+            && audience_at(i + 2)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Wave 160 batch A: the plan-scope sentence beside
@@ -42607,6 +43050,17 @@ pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
         529
     } else if is_auth_wording(detail) {
         401
+    } else if paid_plan_sentence(&detail.to_ascii_lowercase()) {
+        // Wave 169 batch A: a clear-audience verdict
+        // beside a permission needle (`subscriber accounts
+        // only` beside a permission needle) books the account 402
+        // its selected-accounts-only twin books, so
+        // the sibling skip engages; judged permission
+        // first it booked 403 and siblings re-burned.
+        // A clear verdict outside the audience
+        // sentence (`model access restricted`) keeps
+        // its permission 403.
+        402
     } else if is_permission_wording(detail) {
         403
     } else if is_clear_account_wording(detail) || is_account_billing_wording(detail) {
@@ -42752,6 +43206,10 @@ fn billing_failure_sentence(lower: &str) -> bool {
         && !lower.contains("subscription")
         && !lower.contains("invoice")
         && !lower.contains("card")
+        // Wave 169 batch A: the charge/billing
+        // processing statement states its object
+        // without payment/card.
+        && !lower.contains("processing")
     {
         return false;
     }
@@ -42831,6 +43289,29 @@ fn billing_failure_sentence(lower: &str) -> bool {
                     }
                 }
             }
+        }
+        // Wave 169 batch A: the processing-failed
+        // billing statement beside payment-failed
+        // (`payment processing failed`, `charge
+        // processing failed`, `billing processing
+        // failed`, `payment processing error`,
+        // `failed invoice payment` stated no verdict,
+        // so siblings re-burned the account that
+        // cannot pay). Another subject states
+        // nothing here.
+        if matches!(word(i), Some("payment" | "charge" | "billing"))
+            && word(i + 1) == Some("processing")
+            && matches!(word(i + 2), Some("failed" | "error"))
+            && !other_subject_governed(lower, words[i].0, words[i + 1].0)
+        {
+            return true;
+        }
+        if word(i) == Some("failed")
+            && word(i + 1) == Some("invoice")
+            && word(i + 2) == Some("payment")
+            && !other_subject_governed(lower, words[i].0, words[i + 1].0)
+        {
+            return true;
         }
         // payment [method] could not / cannot be
         // collected/charged/processed/completed/
@@ -43017,7 +43498,19 @@ fn paid_plan_sentence(lower: &str) -> bool {
             | Some(&"employee")
             | Some(&"admin")
             | Some(&"developer")
-            | Some(&"partner") => {
+            | Some(&"partner")
+            // Wave 169 batch A: the subscriber
+            // audience beside subscribers only
+            // (`subscriber accounts only` stated no
+            // verdict, so siblings re-burned the
+            // account that cannot serve). The
+            // invited/approved/whitelisted/
+            // allowlisted audience stays the
+            // permission 403 its wave 165 pin states
+            // (a per-model access gate), and the
+            // free/trial/beta audience stays
+            // deferred.
+            | Some(&"subscriber") => {
                 if audience_noun(words.get(i + 1)) {
                     Some(i + 2)
                 } else if words[i] == "staff" {
@@ -43114,6 +43607,34 @@ fn paid_plan_sentence(lower: &str) -> bool {
             return true;
         }
         if words[i] == "restricted" && words.get(i + 1) == Some(&"to") && audience_at(i + 2) {
+            return true;
+        }
+        // Wave 169 batch A: the limited-to audience
+        // beside restricted-to (`access limited to
+        // whitelisted users`, `limited to selected
+        // accounts` stated no verdict).
+        if words[i] == "limited" && words.get(i + 1) == Some(&"to") && audience_at(i + 2) {
+            return true;
+        }
+        // Wave 169 batch A: the upgrade-account gate
+        // beside plan-upgrade-required / paid-account-
+        // required (`upgrade your account`, `account
+        // upgrade required` stated no verdict; bare
+        // upgrade required stays deferred, it can
+        // state a client version).
+        if words[i] == "upgrade" {
+            let mut j = i + 1;
+            if matches!(words.get(j), Some(&"your") | Some(&"the") | Some(&"this")) {
+                j += 1;
+            }
+            if words.get(j) == Some(&"account") {
+                return true;
+            }
+        }
+        if words[i] == "account"
+            && words.get(i + 1) == Some(&"upgrade")
+            && words.get(i + 2) == Some(&"required")
+        {
             return true;
         }
         if words[i] == "available" && words.get(i + 1) == Some(&"to") {
@@ -71093,6 +71614,300 @@ mod in_stream_error_status_tests {
             "password\u{a0}incorrect",
             "api_key:\u{a0}invalid",
             "token\u{2009}incorrect",
+        ] {
+            assert_eq!(super::scrub_upstream_error_message(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn by_governor_invited_audience_processing_billing_and_friends_wave169() {
+        // Wave 169 batch A: the next hostile layer past
+        // wave 168, each shape proven failing pre-fix by
+        // differential probe. A verdict stated by/of
+        // another subject (credits exhausted by other
+        // clinics, quota exceeded by another user,
+        // suspended accounts of other clinics, other
+        // clinics quota exceeded) booked the verdict on
+        // this healthy candidate beside its
+        // for-governor twin. A stated-dead account
+        // released / revived / rectified / amnestied /
+        // reprieved, or stated now active, booked the
+        // same verdict beside its recovered twin, and
+        // the healthy typed-in-prose lifted/reversed/
+        // reset/pass/allowed/available/ready/normal/
+        // operational/working/online tails beside
+        // their ok twins. The invited/approved/vetted/
+        // whitelisted/allowlisted/allow-listed/
+        // trusted audience and the bare
+        // invite/invitation audience stated no verdict
+        // beside their invited-users-only permission
+        // twin; the subscriber audience, limited-to
+        // audience, and upgrade-account gate stated
+        // none beside subscribers only. The payment/charge/billing
+        // processing-failed and failed-invoice-payment
+        // billing forms stated no verdict beside
+        // payment failed. The tpu/accelerator/runtime
+        // infra subjects (down/offline/unreachable/
+        // busy/overloaded, typed booleans both
+        // readers) stopped terminal beside gpu. The
+        // cool-down/for/try-again-after/next-retry/
+        // reset-after/quota-reset bases and singular/
+        // sec units stated no wait in either reader.
+        // An invisible-format label separator leaked
+        // the credential beside its space twin.
+        // Settled intact: insufficient credit(s)
+        // ambiguous, internal/server/upstream-error
+        // and service-unavailable prose unjudged, model
+        // deprecated prose unjudged, free/trial/beta
+        // audience and active/enabled typed values
+        // deferred, formerly/previously suspended and
+        // bare upgrade required deferred, plan scope
+        // stays permission, other-violations and
+        // by-count keep their verdicts, min/hrs stated
+        // waits deferred, pooled-402 untouched.
+        for message in [
+            "credits exhausted by other clinics",
+            "quota exceeded by another user",
+            "quota exceeded by other users",
+            "suspended accounts of other clinics",
+            "other clinics quota exceeded",
+            "suspended account released",
+            "closed account revived",
+            "expired account refreshed",
+            "suspended account rectified",
+            "suspended account amnestied",
+            "banned account reprieved",
+            "account was suspended but is now active",
+            "suspended account now active",
+            "account_suspended: lifted",
+            "account_suspended: reversed",
+            "account_suspended: overturned",
+            "account_suspended: cancelled",
+            "account_suspended: removed",
+            "rate_limited: lifted",
+            "rate_limited: reset",
+            "quota_exceeded: reset",
+            "quota_exceeded: refreshed",
+            "quota_exceeded: pass",
+            "quota_exceeded: passed",
+            "quota_exceeded: success",
+            "quota_exceeded: successful",
+            "quota_exceeded: allowed",
+            "quota_exceeded: permitted",
+            "quota_exceeded: available",
+            "quota_exceeded: ready",
+            "quota_exceeded: normal",
+            "quota_exceeded: operational",
+            "quota_exceeded: working",
+            "quota_exceeded: online",
+            "quota_exceeded: ended",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                400,
+                "healthy {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                502,
+                "healthy in-stream {message}"
+            );
+            assert!(
+                !super::is_clear_account_wording(message),
+                "healthy clear {message}"
+            );
+        }
+        for (message, want) in [
+            ("your account is suspended", 402),
+            ("account suspended by other violations", 402),
+            ("quota exceeded by 100 requests", 429),
+            ("quota exceeded for other reasons", 429),
+            ("invited users only", 403),
+            ("invited accounts only", 403),
+            ("only invited users", 403),
+            ("restricted to invited users", 403),
+            ("approved users only", 403),
+            ("approved accounts only", 403),
+            ("only available to approved accounts", 403),
+            ("vetted users only", 403),
+            ("whitelisted accounts only", 403),
+            ("whitelisted users only", 403),
+            ("allowlisted users only", 403),
+            ("allow-listed users only", 403),
+            ("trusted users only", 403),
+            ("subscriber accounts only", 402),
+            ("invite only", 403),
+            ("invite-only", 403),
+            ("invitation only", 403),
+            ("access limited to whitelisted users", 403),
+            ("limited to selected accounts", 402),
+            ("upgrade your account", 402),
+            ("account upgrade required", 402),
+            ("payment processing failed", 402),
+            ("payment processing error", 402),
+            ("charge processing failed", 402),
+            ("billing processing failed", 402),
+            ("failed invoice payment", 402),
+            ("tpu is down", 502),
+            ("tpu offline", 502),
+            ("tpu unreachable", 502),
+            ("accelerator down", 502),
+            ("accelerator offline", 502),
+            ("runtime down", 502),
+            ("runtime offline", 502),
+            ("tpu busy", 529),
+            ("accelerator overloaded", 529),
+            ("runtime busy", 529),
+            ("not available on your plan", 403),
+            ("your plan does not include this model", 403),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                want,
+                "{message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+        }
+        for message in [
+            "subscriber accounts only",
+            "payment processing failed",
+            "upgrade your account",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        for (body, want) in [
+            (
+                json!({"error": {"message": "request failed", "tpu_down": true}}),
+                502,
+            ),
+            (
+                json!({"error": {"message": "request failed", "accelerator_offline": true}}),
+                502,
+            ),
+            (
+                json!({"error": {"message": "request failed", "runtime_down": true}}),
+                502,
+            ),
+            (
+                json!({"error": {"message": "request failed", "invited_users_only": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "approved_accounts_only": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "whitelisted_users_only": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "invite_only": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "invitation_only": true}}),
+                403,
+            ),
+            (
+                json!({"error": {"message": "request failed", "payment_processing_failed": true}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "subscriber_accounts_only": true}}),
+                402,
+            ),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, want, "{body}");
+        }
+        for message in [
+            "insufficient credit",
+            "insufficient credits",
+            "internal server error",
+            "upstream error",
+            "service unavailable",
+            "model deprecated",
+            "free accounts only",
+            "trial users only",
+            "beta users only",
+            "upgrade required",
+        ] {
+            assert!(
+                !super::is_clear_account_wording(message),
+                "not clear {message}"
+            );
+        }
+        for (text, secs) in [
+            ("cool_down_seconds: 45", 45),
+            ("pause_for_seconds: 45", 45),
+            ("sleep_for_seconds: 45", 45),
+            ("hold_for_seconds: 45", 45),
+            ("delay_for_seconds: 45", 45),
+            ("try_again_after_seconds: 45", 45),
+            ("next_retry_seconds: 45", 45),
+            ("reset_after_seconds: 45", 45),
+            ("quota_reset_seconds: 45", 45),
+            ("rate_limit_reset_seconds: 45", 45),
+            ("window_reset_seconds: 45", 45),
+            ("retry_after_second: 45", 45),
+            ("available_in_second: 45", 45),
+            ("hold_minute: 2", 120),
+            ("wait_hour: 1", 3_600),
+            ("retry_day: 1", 86_400),
+            ("hold_sec: 45", 45),
+            ("retry_after_millisecond: 45000", 45),
+            ("cool_down_minutes: 2", 120),
+            ("quota_reset_minutes: 2", 120),
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(text),
+                Some(std::time::Duration::from_secs(secs)),
+                "{text}"
+            );
+            let (field, value) = text.split_once(": ").unwrap();
+            let body = json!({"error": {field: value.parse::<u64>().unwrap()}});
+            assert_eq!(
+                super::body_stated_wait(&body),
+                Some(std::time::Duration::from_secs(secs)),
+                "body {body}"
+            );
+        }
+        assert_eq!(super::parse_stated_wait("retry_mins: 2"), None);
+        assert_eq!(super::parse_stated_wait("retry_hrs: 2"), None);
+        let secret = "AbCd1234EfGh5678IjKl9012MnOp";
+        for text in [
+            format!("password\u{200b}{secret}"),
+            format!("password\u{2060}{secret}"),
+            format!("password\u{feff}{secret}"),
+            format!("password\u{ad}{secret}"),
+            format!("password\u{200c}{secret}"),
+            format!("password\u{200d}{secret}"),
+            format!("password\u{180e}{secret}"),
+            format!("password\u{61c}{secret}"),
+            format!("password\u{34f}{secret}"),
+            format!("api_key:\u{200b}{secret}"),
+            format!("token\u{2060}{secret}"),
+        ] {
+            assert!(
+                !super::scrub_upstream_error_message(&text).contains(secret),
+                "scrub {text}"
+            );
+        }
+        for text in [
+            "password\u{200b}incorrect",
+            "api_key:\u{2060}invalid",
+            "token\u{feff}incorrect",
         ] {
             assert_eq!(super::scrub_upstream_error_message(text), text, "{text}");
         }
