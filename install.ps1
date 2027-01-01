@@ -350,19 +350,78 @@ function ConvertTo-IdnaNormalized([string]$Value) {
             @(0xFF3F, '_'), @(0xFE33, '_'), @(0xFE34, '_'),
             @(0xFE4D, '_'), @(0xFE4E, '_'), @(0xFE4F, '_'),
             @(0x2165, 'VI'), @(0x2175, 'vi'), @(0x2488, '1.'),
-            @(0x3384, 'kA'), @(0x33B0, 'ps'))) {
+            @(0x3384, 'kA'), @(0x33B0, 'ps'),
+            @(0x0132, 'IJ'), @(0x0133, 'ij'), @(0x01C7, 'LJ'), @(0x01C8, 'Lj'),
+            @(0x01C9, 'lj'), @(0x01CA, 'NJ'), @(0x01CB, 'Nj'), @(0x01CC, 'nj'),
+            @(0x01F1, 'DZ'), @(0x01F2, 'Dz'), @(0x01F3, 'dz'), @(0x2025, '..'),
+            @(0x2026, '...'), @(0x2047, '??'), @(0x20A8, 'Rs'), @(0x2100, 'a/c'),
+            @(0x2101, 'a/s'), @(0x2105, 'c/o'), @(0x2106, 'c/u'), @(0x2116, 'No'),
+            @(0x2120, 'SM'), @(0x2121, 'TEL'), @(0x2122, 'TM'), @(0x213B, 'FAX'),
+            @(0x2161, 'II'), @(0x2162, 'III'), @(0x2163, 'IV'), @(0x2166, 'VII'),
+            @(0x2167, 'VIII'), @(0x2168, 'IX'), @(0x216A, 'XI'), @(0x216B, 'XII'),
+            @(0x2171, 'ii'), @(0x2172, 'iii'), @(0x2173, 'iv'), @(0x2176, 'vii'),
+            @(0x2177, 'viii'), @(0x2178, 'ix'), @(0x217A, 'xi'), @(0x217B, 'xii'),
+            @(0x2469, '10'), @(0x246A, '11'), @(0x246B, '12'), @(0x246C, '13'),
+            @(0x246D, '14'), @(0x246E, '15'), @(0x246F, '16'), @(0x2470, '17'),
+            @(0x2471, '18'), @(0x2472, '19'), @(0x2473, '20'), @(0x2489, '2.'),
+            @(0x248A, '3.'), @(0x248B, '4.'), @(0x248C, '5.'), @(0x248D, '6.'),
+            @(0x248E, '7.'), @(0x248F, '8.'), @(0x2490, '9.'), @(0x2491, '10.'),
+            @(0x2492, '11.'), @(0x2493, '12.'), @(0x2494, '13.'), @(0x2495, '14.'),
+            @(0x2496, '15.'), @(0x2497, '16.'), @(0x2498, '17.'), @(0x2499, '18.'),
+            @(0x249A, '19.'), @(0x249B, '20.'), @(0x3250, 'PTE'), @(0x3251, '21'),
+            @(0x3252, '22'), @(0x3253, '23'), @(0x3254, '24'), @(0x3255, '25'),
+            @(0x3256, '26'), @(0x3257, '27'), @(0x3258, '28'), @(0x3259, '29'),
+            @(0x325A, '30'), @(0x325B, '31'), @(0x325C, '32'), @(0x325D, '33'),
+            @(0x325E, '34'), @(0x325F, '35'), @(0x32B1, '36'), @(0x32B2, '37'),
+            @(0x32B3, '38'), @(0x32B4, '39'), @(0x32B5, '40'), @(0x32B6, '41'),
+            @(0x32B7, '42'), @(0x32B8, '43'), @(0x32B9, '44'), @(0x32BA, '45'),
+            @(0x32BB, '46'), @(0x32BC, '47'), @(0x32BD, '48'), @(0x32BE, '49'),
+            @(0x32BF, '50'), @(0x32CC, 'Hg'), @(0x32CD, 'erg'), @(0x32CE, 'eV'),
+            @(0x32CF, 'LTD'), @(0x3371, 'hPa'), @(0x3372, 'da'), @(0x3373, 'AU'),
+            @(0x3374, 'bar'), @(0x3375, 'oV'), @(0x3376, 'pc'), @(0x3377, 'dm'),
+            @(0x3378, 'dm2'), @(0x3379, 'dm3'), @(0x337A, 'IU'), @(0x3380, 'pA'),
+            @(0x3381, 'nA'), @(0x3383, 'mA'), @(0x3385, 'KB'), @(0x3386, 'MB'),
+            @(0x3387, 'GB'), @(0x3388, 'cal'), @(0x3389, 'kcal'), @(0x338A, 'pF'),
+            @(0x338B, 'nF'), @(0x338E, 'mg'), @(0x338F, 'kg'), @(0x3390, 'Hz'),
+            @(0x3391, 'kHz'), @(0x3392, 'MHz'), @(0x3393, 'GHz'), @(0x3394, 'THz'),
+            @(0x3396, 'ml'), @(0x3397, 'dl'), @(0x3398, 'kl'), @(0x3399, 'fm'),
+            @(0x339A, 'nm'), @(0x339C, 'mm'), @(0x339D, 'cm'), @(0x339E, 'km'),
+            @(0x339F, 'mm2'), @(0x33A0, 'cm2'), @(0x33A1, 'm2'), @(0x33A2, 'km2'),
+            @(0x33A3, 'mm3'), @(0x33A4, 'cm3'), @(0x33A5, 'm3'), @(0x33A6, 'km3'),
+            @(0x33A9, 'Pa'), @(0x33AA, 'kPa'), @(0x33AB, 'MPa'), @(0x33AC, 'GPa'),
+            @(0x33AD, 'rad'), @(0x33B1, 'ns'), @(0x33B3, 'ms'), @(0x33B4, 'pV'),
+            @(0x33B5, 'nV'), @(0x33B7, 'mV'), @(0x33B8, 'kV'), @(0x33B9, 'MV'),
+            @(0x33BA, 'pW'), @(0x33BB, 'nW'), @(0x33BD, 'mW'), @(0x33BE, 'kW'),
+            @(0x33BF, 'MW'), @(0x33C2, 'a.m.'), @(0x33C3, 'Bq'), @(0x33C4, 'cc'),
+            @(0x33C5, 'cd'), @(0x33C7, 'Co.'), @(0x33C8, 'dB'), @(0x33C9, 'Gy'),
+            @(0x33CA, 'ha'), @(0x33CB, 'HP'), @(0x33CC, 'in'), @(0x33CD, 'KK'),
+            @(0x33CE, 'KM'), @(0x33CF, 'kt'), @(0x33D0, 'lm'), @(0x33D1, 'ln'),
+            @(0x33D2, 'log'), @(0x33D3, 'lx'), @(0x33D4, 'mb'), @(0x33D5, 'mil'),
+            @(0x33D6, 'mol'), @(0x33D7, 'PH'), @(0x33D8, 'p.m.'), @(0x33D9, 'PPM'),
+            @(0x33DA, 'PR'), @(0x33DB, 'sr'), @(0x33DC, 'Sv'), @(0x33DD, 'Wb'),
+            @(0x33FF, 'gal'), @(0xFB00, 'ff'), @(0xFB01, 'fi'), @(0xFB02, 'fl'),
+            @(0xFB03, 'ffi'), @(0xFB04, 'ffl'), @(0xFB05, 'st'), @(0xFB06, 'st'),
+            @(0xFE19, '...'), @(0xFE30, '..'))) {
         $Normalized = $Normalized.Replace([string][char]$Pair[0], [string]$Pair[1])
     }
     # Astral wave-164 rows: modifier small q and the
     # circled italic letters by code point, segmented
     # digits as a contiguous run.
-    foreach ($Pair in @(@(0x107A5, 'q'), @(0x1F12B, 'C'), @(0x1F12C, 'R'), @(0x1F100, '0.'))) {
+    foreach ($Pair in @(@(0x107A5, 'q'), @(0x1F12B, 'C'), @(0x1F12C, 'R'), @(0x1F100, '0.'),
+            @(0x1F12D, 'CD'), @(0x1F12E, 'WZ'), @(0x1F14A, 'HV'), @(0x1F14B, 'MV'),
+            @(0x1F14C, 'SD'), @(0x1F14D, 'SS'), @(0x1F14E, 'PPV'), @(0x1F14F, 'WC'),
+            @(0x1F16A, 'MC'), @(0x1F16B, 'MD'), @(0x1F16C, 'MR'), @(0x1F190, 'DJ'))) {
         $Normalized = $Normalized.Replace([char]::ConvertFromUtf32($Pair[0]), [string]$Pair[1])
     }
     $Normalized = [regex]::Replace($Normalized, '\uD83E[\uDFF0-\uDFF9]', {
         param($Match) [string][char]([char]::ConvertToUtf32($Match.Value, 0) - 0x1FBF0 + 0x30)
     })
     $Normalized = [regex]::Replace($Normalized, '[\uFE00-\uFE0F]|\uDB40[\uDD00-\uDDEF]', '')
+    # Wave 167 batch C (install.sh parity): the
+    # shorthand format controls U+1BCA0-1BCA3 are
+    # UTS46-ignored; the multi-character NFKC rows
+    # above are the rest of that wave's class.
+    $Normalized = [regex]::Replace($Normalized, '\uD82F[\uDCA0-\uDCA3]', '')
     foreach ($Ignored in @([char]0x00AD, [char]0x200B, [char]0x2060, [char]0xFE0F, [char]0x034F,
             [char]0x180B, [char]0x180C, [char]0x180D, [char]0x180F, [char]0x2064, [char]0xFEFF,
             [char]0x200C, [char]0x200D)) {

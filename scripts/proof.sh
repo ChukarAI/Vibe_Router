@@ -5390,6 +5390,19 @@ def clean_row(r):
                 return False
     if r.get("requested_model") not in (None, os.environ["PROOF_MODEL_VALUE"]):
         return False
+    # Wave 167 batch C: the flat row combo named a
+    # combo the proof never requested ("other"
+    # beside requested_model "m", no route trail)
+    # and scored 9/9; the row combo is the requested
+    # combo/alias itself or null on a direct serve
+    # (the route combo meet above only tied the
+    # trail to the flat figure, never to the request).
+    if r.get("combo") not in (None, os.environ["PROOF_MODEL_VALUE"]):
+        return False
+    _route_combo = r.get("route")
+    if isinstance(_route_combo, dict) and _route_combo.get(
+            "combo") not in (None, os.environ["PROOF_MODEL_VALUE"]):
+        return False
     # The row records the completion above: its token
     # figures are the usage figures of that completion
     # (an estimated row is the one honest exception).

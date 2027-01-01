@@ -136,7 +136,19 @@ fail() { echo "install: $*" >&2; exit 1; }
 # nameprep-ignored ZWNJ/ZWJ evaded it again (a
 # download attempt, or a malformed-authority
 # death); mirror bases in the same spellings
-# died instead of installing.
+# died instead of installing. Wave 167 batch C:
+# the remaining multi-character NFKC spellings
+# (ligatures, the rest of the roman numerals,
+# circled numbers past nine, digit-full-stop past
+# one, square units, numero/telephone/trademark,
+# the double question mark and two-dot leader)
+# evaded it again: a mirror host curl/IDNA maps
+# (file/hoﬆ/kg/10/iv spelled with one such char)
+# died as a malformed authority instead of
+# installing, and the structural spellings in the
+# path (v0.1.0 with a double-question query, a
+# two-dot dot segment) downloaded instead of
+# refusing by name.
 idna_normalize() {
   # Supplementary variation selectors U+E0100-E01EF
   # are the UTF-8 bytes F3 A0 84-87 80-BF; strip
@@ -146,6 +158,13 @@ idna_normalize() {
   # dash/coreutils printf, which left backslash-digit
   # text for sed and emptied the authority).
   _idna_vs_pat=$(printf '%b' '\0363\0240[\0204-\0207][\0200-\0277]')
+  # Wave 167 batch C: the shorthand format controls
+  # U+1BCA0-1BCA3 are UTS46-ignored too (UTF-8
+  # F0 9B B2 A0-A3); inside github.com they evaded
+  # the refusal and died as a malformed authority,
+  # and a mirror host carrying one died instead of
+  # installing. Strip them by byte class likewise.
+  _idna_sf_pat=$(printf '%b' '\0360\0233\0262[\0240-\0243]')
   printf '%s' "$1" | sed \
       -e 's/０/0/g; s/１/1/g; s/２/2/g; s/３/3/g; s/４/4/g; s/５/5/g' \
       -e 's/６/6/g; s/７/7/g; s/８/8/g; s/９/9/g; s/Ａ/A/g; s/Ｂ/B/g' \
@@ -323,13 +342,49 @@ idna_normalize() {
       -e 's/＃/#/g; s/﹟/#/g; s/＿/_/g; s/︳/_/g; s/︴/_/g' \
       -e 's/﹍/_/g; s/﹎/_/g; s/﹏/_/g; s/Ⅵ/VI/g; s/ⅵ/vi/g' \
       -e 's/⒈/1./g; s/🄀/0./g; s/㎄/kA/g; s/㎰/ps/g' \
+      -e 's|Ĳ|IJ|g; s|ĳ|ij|g; s|Ǉ|LJ|g; s|ǈ|Lj|g; s|ǉ|lj|g; s|Ǌ|NJ|g' \
+      -e 's|ǋ|Nj|g; s|ǌ|nj|g; s|Ǳ|DZ|g; s|ǲ|Dz|g; s|ǳ|dz|g; s|‥|..|g' \
+      -e 's|…|...|g; s|⁇|??|g; s|₨|Rs|g; s|℀|a/c|g; s|℁|a/s|g; s|℅|c/o|g' \
+      -e 's|℆|c/u|g; s|№|No|g; s|℠|SM|g; s|℡|TEL|g; s|™|TM|g; s|℻|FAX|g' \
+      -e 's|Ⅱ|II|g; s|Ⅲ|III|g; s|Ⅳ|IV|g; s|Ⅶ|VII|g; s|Ⅷ|VIII|g; s|Ⅸ|IX|g' \
+      -e 's|Ⅺ|XI|g; s|Ⅻ|XII|g; s|ⅱ|ii|g; s|ⅲ|iii|g; s|ⅳ|iv|g; s|ⅶ|vii|g' \
+      -e 's|ⅷ|viii|g; s|ⅸ|ix|g; s|ⅺ|xi|g; s|ⅻ|xii|g; s|⑩|10|g; s|⑪|11|g' \
+      -e 's|⑫|12|g; s|⑬|13|g; s|⑭|14|g; s|⑮|15|g; s|⑯|16|g; s|⑰|17|g' \
+      -e 's|⑱|18|g; s|⑲|19|g; s|⑳|20|g; s|⒉|2.|g; s|⒊|3.|g; s|⒋|4.|g' \
+      -e 's|⒌|5.|g; s|⒍|6.|g; s|⒎|7.|g; s|⒏|8.|g; s|⒐|9.|g; s|⒑|10.|g' \
+      -e 's|⒒|11.|g; s|⒓|12.|g; s|⒔|13.|g; s|⒕|14.|g; s|⒖|15.|g; s|⒗|16.|g' \
+      -e 's|⒘|17.|g; s|⒙|18.|g; s|⒚|19.|g; s|⒛|20.|g; s|㉐|PTE|g; s|㉑|21|g' \
+      -e 's|㉒|22|g; s|㉓|23|g; s|㉔|24|g; s|㉕|25|g; s|㉖|26|g; s|㉗|27|g' \
+      -e 's|㉘|28|g; s|㉙|29|g; s|㉚|30|g; s|㉛|31|g; s|㉜|32|g; s|㉝|33|g' \
+      -e 's|㉞|34|g; s|㉟|35|g; s|㊱|36|g; s|㊲|37|g; s|㊳|38|g; s|㊴|39|g' \
+      -e 's|㊵|40|g; s|㊶|41|g; s|㊷|42|g; s|㊸|43|g; s|㊹|44|g; s|㊺|45|g' \
+      -e 's|㊻|46|g; s|㊼|47|g; s|㊽|48|g; s|㊾|49|g; s|㊿|50|g; s|㋌|Hg|g' \
+      -e 's|㋍|erg|g; s|㋎|eV|g; s|㋏|LTD|g; s|㍱|hPa|g; s|㍲|da|g; s|㍳|AU|g' \
+      -e 's|㍴|bar|g; s|㍵|oV|g; s|㍶|pc|g; s|㍷|dm|g; s|㍸|dm2|g; s|㍹|dm3|g' \
+      -e 's|㍺|IU|g; s|㎀|pA|g; s|㎁|nA|g; s|㎃|mA|g; s|㎅|KB|g; s|㎆|MB|g' \
+      -e 's|㎇|GB|g; s|㎈|cal|g; s|㎉|kcal|g; s|㎊|pF|g; s|㎋|nF|g; s|㎎|mg|g' \
+      -e 's|㎏|kg|g; s|㎐|Hz|g; s|㎑|kHz|g; s|㎒|MHz|g; s|㎓|GHz|g; s|㎔|THz|g' \
+      -e 's|㎖|ml|g; s|㎗|dl|g; s|㎘|kl|g; s|㎙|fm|g; s|㎚|nm|g; s|㎜|mm|g' \
+      -e 's|㎝|cm|g; s|㎞|km|g; s|㎟|mm2|g; s|㎠|cm2|g; s|㎡|m2|g; s|㎢|km2|g' \
+      -e 's|㎣|mm3|g; s|㎤|cm3|g; s|㎥|m3|g; s|㎦|km3|g; s|㎩|Pa|g; s|㎪|kPa|g' \
+      -e 's|㎫|MPa|g; s|㎬|GPa|g; s|㎭|rad|g; s|㎱|ns|g; s|㎳|ms|g; s|㎴|pV|g' \
+      -e 's|㎵|nV|g; s|㎷|mV|g; s|㎸|kV|g; s|㎹|MV|g; s|㎺|pW|g; s|㎻|nW|g' \
+      -e 's|㎽|mW|g; s|㎾|kW|g; s|㎿|MW|g; s|㏂|a.m.|g; s|㏃|Bq|g; s|㏄|cc|g' \
+      -e 's|㏅|cd|g; s|㏇|Co.|g; s|㏈|dB|g; s|㏉|Gy|g; s|㏊|ha|g; s|㏋|HP|g' \
+      -e 's|㏌|in|g; s|㏍|KK|g; s|㏎|KM|g; s|㏏|kt|g; s|㏐|lm|g; s|㏑|ln|g' \
+      -e 's|㏒|log|g; s|㏓|lx|g; s|㏔|mb|g; s|㏕|mil|g; s|㏖|mol|g; s|㏗|PH|g' \
+      -e 's|㏘|p.m.|g; s|㏙|PPM|g; s|㏚|PR|g; s|㏛|sr|g; s|㏜|Sv|g; s|㏝|Wb|g' \
+      -e 's|㏿|gal|g; s|ﬀ|ff|g; s|ﬁ|fi|g; s|ﬂ|fl|g; s|ﬃ|ffi|g; s|ﬄ|ffl|g' \
+      -e 's|ﬅ|st|g; s|ﬆ|st|g; s|︙|...|g; s|︰|..|g; s|🄭|CD|g; s|🄮|WZ|g' \
+      -e 's|🅊|HV|g; s|🅋|MV|g; s|🅌|SD|g; s|🅍|SS|g; s|🅎|PPV|g; s|🅏|WC|g' \
+      -e 's|🅪|MC|g; s|🅫|MD|g; s|🅬|MR|g; s|🆐|DJ|g' \
       -e 's/‌//g; s/‍//g' \
       -e 's/᠋//g; s/᠌//g; s/᠍//g; s/᠏//g; s/⁤//g; s/﻿//g' \
       -e 's/︀//g; s/︁//g; s/︂//g; s/︃//g; s/︄//g; s/︅//g' \
       -e 's/︆//g; s/︇//g; s/︈//g; s/︉//g; s/︊//g; s/︋//g' \
       -e 's/︌//g; s/︍//g; s/︎//g; s/󠄀//g' \
       -e 's/­//g; s/​//g; s/⁠//g; s/️//g; s/͏//g' | \
-      LC_ALL=C sed "s/$_idna_vs_pat//g"
+      LC_ALL=C sed -e "s/$_idna_vs_pat//g" -e "s/$_idna_sf_pat//g"
 }
 
 # One percent-decode pass (wave 166 batch C): the
