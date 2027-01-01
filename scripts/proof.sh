@@ -2078,24 +2078,45 @@ CATALOG_IDS="[]"
 CATALOG_PRICES="{}"
 ASSIGN_CONTEXTS="{}"
 CATALOG_LIMITS="{}"
+CATALOG_MEMBERS="{}"
 CATALOG_CREATED=""
 served_in_catalog() { # headers in $HDRS
-  CATALOG_IDS_VALUE="$CATALOG_IDS" python3 - "$HDRS" <<'PYEOF'
+  # Wave 170 batch C: the served model met the
+  # catalog but never the chain it was routed
+  # through, so a requested combo stating members
+  # [x/y] beside a serve by stub/m scored 9/9.
+  # Combo members are concrete provider/models
+  # (wave 147) and an alias onto a combo copies
+  # its member list (wave 146), so a stated
+  # member list for the requested model bounds
+  # the serve; a plain entry stating no members
+  # (its failover chain is not stated), a cache
+  # hit, and an absent header stay tolerated.
+  CATALOG_IDS_VALUE="$CATALOG_IDS" \
+  CATALOG_MEMBERS_VALUE="$CATALOG_MEMBERS" \
+  PROOF_MODEL_VALUE="$MODEL" python3 - "$HDRS" <<'PYEOF'
 import json, os, sys
 try:
     ids = json.loads(os.environ.get("CATALOG_IDS_VALUE") or "[]")
+    members = json.loads(
+        os.environ.get("CATALOG_MEMBERS_VALUE") or "{}")
     raw = open(sys.argv[1], encoding="utf-8",
                errors="replace").read()
 except Exception:
     sys.exit(0)
 if not ids:
     sys.exit(0)
+chain = members.get(os.environ.get("PROOF_MODEL_VALUE"))
 for line in raw.splitlines():
     name, sep, value = line.partition(":")
     if sep and name.strip().lower() == \
             "x-vibe-router-served-model":
         served = value.strip()
         if served and served != "cache" and served not in ids:
+            sys.exit(1)
+        if served and served != "cache" \
+                and isinstance(chain, list) and chain \
+                and served not in chain:
             sys.exit(1)
 PYEOF
 }
@@ -4016,6 +4037,10 @@ except Exception:
   # cost 7 on a free model scored 9/9.
   CATALOG_PRICES="$(printf '%s' "$BODY" | json_get "json.dumps({m['id']: ([m['price_micros']['prompt'], m['price_micros']['completion']] if isinstance(m.get('price_micros'),dict) and type(m['price_micros'].get('prompt')) is int and type(m['price_micros'].get('completion')) is int else [0, 0]) for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str) and ((isinstance(m.get('price_micros'),dict) and type(m['price_micros'].get('prompt')) is int and type(m['price_micros'].get('completion')) is int) or m.get('free') is True)}) if isinstance(d,dict) and isinstance(d.get('data'),list) else '{}'")"
   CATALOG_LIMITS="$(printf '%s' "$BODY" | json_get "json.dumps({m['id']: [m.get('context_length') if type(m.get('context_length')) is int else None, m.get('max_output') if type(m.get('max_output')) is int else None] for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str) and (type(m.get('context_length')) is int or type(m.get('max_output')) is int)}) if isinstance(d,dict) and isinstance(d.get('data'),list) else '{}'")"
+  # Wave 170 batch C: capture each combo/alias
+  # entry's stated member list for the served
+  # meet above.
+  CATALOG_MEMBERS="$(printf '%s' "$BODY" | json_get "json.dumps({m['id']: m['models'] for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('owned_by') in ('combo','alias') and isinstance(m.get('models'),list) and m.get('models') and all(isinstance(x,str) for x in m['models'])}) if isinstance(d,dict) and isinstance(d.get('data'),list) else '{}'")"
   CATALOG_CREATED="$(printf '%s' "$BODY" | json_get "next((m['created'] for m in d.get('data',[]) if isinstance(m,dict) and type(m.get('created')) is int), '') if isinstance(d,dict) and isinstance(d.get('data'),list) else ''")"
   BODY_STAMP="$(printf '%s' "$BODY" | json_get "max([m['observed_limit']['observed_at_ms'] // 1000 for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('observed_limit'),dict) and type(m['observed_limit'].get('observed_at_ms')) is int] or ['']) if isinstance(d,dict) and isinstance(d.get('data'),list) else ''")"
   BODY_STAMP_KIND="refresh"
@@ -4344,7 +4369,7 @@ case "$STREAM_OUT" in
   *' '*) printf '%s' "${STREAM_OUT#* }" > "$ELAPSED_FILE" ;;
   *) printf '' > "$ELAPSED_FILE" ;;
 esac
-STREAM_VERDICT="$(PROOF_MODEL_VALUE="$MODEL" PROCESS_STARTED_VALUE="$PROCESS_STARTED" python3 - "$STREAM_FILE" <<'PYEOF2'
+STREAM_VERDICT="$(PROOF_MODEL_VALUE="$MODEL" PROCESS_STARTED_VALUE="$PROCESS_STARTED" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 - "$STREAM_FILE" <<'PYEOF2'
 import json, os, sys, time
 try:
     text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -4530,6 +4555,34 @@ def dispatch():
              or created <= time.time() + 300)
     ):
         error = True
+    # Wave 170 batch C: the frames of one stream
+    # never met each other, so a first frame
+    # stating created=now (meeting the other
+    # surfaces, wave 155) beside a second frame
+    # stating created an hour earlier scored 9/9 -
+    # a replayed tail spliced onto a live head.
+    # A restated created is still not identity
+    # (per-chunk stamps move across a second
+    # boundary, wave 133), but one stream is one
+    # bounded request: its stated stamps span at
+    # most the request timeout plus the usual
+    # 300s slack.
+    if type(created) is int:
+        _lo = frame_identity.setdefault(
+            "_created_min", created)
+        _hi = frame_identity.setdefault(
+            "_created_max", created)
+        frame_identity["_created_min"] = min(_lo, created)
+        frame_identity["_created_max"] = max(_hi, created)
+        try:
+            _timeout = float(os.environ.get(
+                "PROOF_TIMEOUT_VALUE") or 120)
+        except Exception:
+            _timeout = 120
+        if frame_identity["_created_max"] \
+                - frame_identity["_created_min"] \
+                > _timeout + 300:
+            error = True
     usage = frame.get("usage")
     if usage is not None:
         if not isinstance(usage, dict):

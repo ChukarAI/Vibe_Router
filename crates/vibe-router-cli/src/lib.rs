@@ -25562,6 +25562,340 @@ else:
     }
 
     #[test]
+    fn first_touch_wave170_proof_stream_created_span_combo_served_member() {
+        // Wave 170 batch C: two stated figures never
+        // met each other. (1) A stream whose first
+        // frame stated created=now and whose second
+        // frame stated created an hour earlier scored
+        // 9/9: the first frame's stamp met the other
+        // surfaces (wave 155) and each frame met the
+        // process-start bounds, but the frames of one
+        // stream never met each other, so a replayed
+        // tail spliced onto a live head proved
+        // nothing. A restated created still is not
+        // identity (per-chunk stamps move across a
+        // second boundary); the span of one stream
+        // is bounded by the request timeout plus the
+        // usual slack. (2) A requested combo stating
+        // members [x/y] beside a serve by stub/m
+        // scored 9/9: the served model met the
+        // catalog (wave 145) but never the combo
+        // chain it was routed through, whose members
+        // are concrete provider/models (wave 147).
+        // An alias onto a combo copies the combo's
+        // member list (wave 146), so the same meet
+        // judges it. Honest-unknown
+        // swept and left tolerated: role class
+        // (operator-configured, defaults only),
+        // body-id replay across surfaces (upstream
+        // id passthrough; the demo mock states one
+        // constant id), health ready_count (never
+        // stated by this router), prompt/cache token
+        // figures far past the short proof prompt
+        // (template/tokenizer unstated), stream
+        // usage on a non-final frame, measured
+        // latency_p50_ms 0, cache_creation past the
+        // Anthropic input side (it excludes cache
+        // sides), backslash/scheme-relative mirror
+        // bases (curl rejects them; named refusal),
+        // fullwidth VIBE_ROUTER_VERSION (named
+        // refusal, never a curl-resolved spelling),
+        // cross-scheme default ports and
+        // api/objects/raw GitHub hosts (not the
+        // v0.1.0 asset; mirror class).
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave170");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let curl = bin.join("curl");
+        std::fs::write(
+            &curl,
+            r##"#!/usr/bin/env python3
+import os, sys, time, json, copy
+args = sys.argv[1:]
+hdrs = body = outfile = wfmt = ""
+url = ""; prev = ""
+for a in args:
+    if prev == "-D": hdrs = a
+    elif prev == "-d": body = a
+    elif prev == "-o": outfile = a
+    elif prev == "-w": wfmt = a
+    prev = a; url = a
+sys.stdin.read()
+mode = os.environ.get("PROBE_MODE", "honest")
+now = int(time.time()); start = now - 7200
+def role(cls, **kw):
+    d = {"model":"m","status":"ready","class":cls,"context_window":128000,
+         "context_window_defaulted":False,"readiness":{"basis":"observed_success"}}
+    d.update(kw); return d
+assign = {"roles":{"boss":role("flagship"),
+                   "code":role("coder", recommended_ticket_size="M"),
+                   "debug":role("fast"),"chat":role("fast")}}
+def entry(i):
+    return {"id":i,"object":"model","tier":"strong","latency_p50_ms":1,
+            "context_length":128000,"max_output":4096,"free":False,
+            "price_micros":{"prompt":1000000,"completion":2000000}}
+models = {"object":"list","data":[entry("m"), entry("stub/m")]}
+def usage(p=5,c=1,cost=7):
+    return {"prompt_tokens":p,"completion_tokens":c,"total_tokens":p+c,
+            "cost_micros":cost,"cost":cost/1e6}
+completion = {"id":"chatcmpl-1","object":"chat.completion","created":now,
+  "model":"m","choices":[{"index":0,"message":{"role":"assistant",
+  "content":"OK"},"finish_reason":"stop"}],"usage":usage()}
+responses = {"id":"resp_1","object":"response","created_at":now,
+  "completed_at":now,"model":"m","status":"completed",
+  "incomplete_details":None,
+  "output":[{"id":"msg_0","type":"message","role":"assistant",
+             "status":"completed","content":[{"type":"output_text",
+             "text":"OK","annotations":[],"logprobs":[]}]}],
+  "output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,
+  "total_tokens":6,"cost_micros":7,"cost":0.000007}}
+messages = {"id":"msg_1","type":"message","role":"assistant","model":"m",
+  "stop_reason":"end_turn","stop_sequence":None,
+  "content":[{"type":"text","text":"OK"}],
+  "usage":{"input_tokens":5,"output_tokens":1,"cost_micros":7,
+           "cost":0.000007}}
+health_live = {"status":"ok"}
+health_ready = {"status":"ok","started_at_unix":start}
+urow = {"request_id":"req-1","status":200,"error_code":None,
+        "requested_model":"m","served_model":"stub/m","operation":"chat",
+        "provider":"stub","prompt_tokens":5,"completion_tokens":1,
+        "cost_micros":7}
+usage_body = {"rows":[urow]}
+stream_frame = {"id":"chatcmpl-2","object":"chat.completion.chunk",
+  "created":now,"model":"m","choices":[{"index":0,"delta":
+  {"role":"assistant","content":"OK"},"finish_reason":"stop"}],
+  "usage":usage()}
+stream_out = None
+if mode in ("stream_created_backward", "stream_created_second_boundary"):
+    f1 = copy.deepcopy(stream_frame)
+    f1["choices"][0]["delta"]["content"] = "O"
+    f1["choices"][0]["finish_reason"] = None
+    del f1["usage"]
+    f2 = copy.deepcopy(stream_frame)
+    f2["choices"][0]["delta"]["content"] = "K"
+    f2["created"] = now - 3600 \
+        if mode == "stream_created_backward" else now + 1
+    stream_out = (f"data: {json.dumps(f1)}\n\n"
+                  f"data: {json.dumps(f2)}\n\ndata: [DONE]\n\n")
+elif mode in ("combo_served_member", "combo_served_not_member"):
+    m = models["data"][0]
+    m["owned_by"] = "combo"
+    if mode == "combo_served_member":
+        m["models"] = ["stub/m"]
+    else:
+        models["data"].append(entry("x/y"))
+        models["data"].sort(key=lambda e: e["id"])
+        m["models"] = ["x/y"]
+elif mode in ("alias_combo_served_member",
+              "alias_combo_served_not_member"):
+    combo = entry("combo1")
+    combo["owned_by"] = "combo"
+    combo["models"] = ["stub/m"] \
+        if mode == "alias_combo_served_member" else ["x/y"]
+    m = models["data"][0]
+    m["owned_by"] = "alias"
+    # An alias onto a combo copies the combo's
+    # member list (wave 146), not the combo name.
+    m["models"] = list(combo["models"])
+    models["data"].append(combo)
+    if mode == "alias_combo_served_not_member":
+        models["data"].append(entry("x/y"))
+    models["data"].sort(key=lambda e: e["id"])
+surface = "plain"; rid = "req-0"
+if url.endswith("/v1/responses"): surface,rid = "responses","req-2"
+elif url.endswith("/v1/messages"): surface,rid = "messages","req-3"
+elif url.endswith("/v1/chat/completions"):
+    if '"stream": true' in body: surface,rid = "stream","req-4"
+    else: surface,rid = "chat","req-1"
+elif "/health/" in url: surface = "health"
+ctype = "text/event-stream" if surface == "stream" \
+    else "application/json"
+extra = ""
+if surface in ("chat","responses","messages","stream"):
+    extra = ("x-vibe-router-served-model: stub/m\r\n"
+             "x-vr-served-model: stub/m\r\n"
+             "x-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\n"
+             "x-vibe-router-cache: MISS\r\nx-vr-cache: MISS\r\n"
+             "x-vibe-router-latency-ms: 1\r\nx-vr-latency-ms: 1\r\n")
+    if surface != "stream":
+        extra += ("x-vibe-router-cost-micros: 7\r\n"
+                  "x-vr-cost-micros: 7\r\n")
+if hdrs:
+    with open(hdrs,"w") as f:
+        f.write(f"HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\n"
+                f"x-vibe-request-id: {rid}\r\nx-request-id: {rid}\r\n"
+                f"x-vibe-router-provider: stub\r\n"
+                f"x-vr-provider: stub\r\n{extra}\r\n")
+if url.endswith("/health/live"): out = json.dumps(health_live)
+elif url.endswith("/health/ready"): out = json.dumps(health_ready)
+elif url.endswith("/v1/assignment"): out = json.dumps(assign)
+elif url.endswith("/v1/models"): out = json.dumps(models)
+elif url.endswith("/v1/responses"): out = json.dumps(responses)
+elif url.endswith("/v1/messages"): out = json.dumps(messages)
+elif "/api/usage/recent" in url: out = json.dumps(usage_body)
+elif url.endswith("/v1/chat/completions"):
+    if '"stream": true' in body:
+        out = stream_out if stream_out is not None else \
+            f"data: {json.dumps(stream_frame)}\n\ndata: [DONE]\n\n"
+    else: out = json.dumps(completion)
+else: out = "{}"
+status_out = "200 0.001" if "time_total" in wfmt else "200"
+if outfile:
+    with open(outfile,"w") as f: f.write(out)
+    sys.stdout.write(status_out)
+else:
+    sys.stdout.write(out + "\n" + status_out)
+"##,
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROBE_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        for mode in [
+            "honest",
+            "stream_created_second_boundary",
+            "combo_served_member",
+            "alias_combo_served_member",
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                ok && text.contains("9 pass, 0 fail"),
+                "{mode} proof still passes 9/9: {text}"
+            );
+        }
+        let (ok, text) = run_proof("stream_created_backward");
+        assert!(
+            !ok && text.contains("FAIL stream"),
+            "stream created an hour backward mid-stream must fail: {text}"
+        );
+        for mode in ["combo_served_not_member", "alias_combo_served_not_member"] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains("FAIL completion"),
+                "{mode} must fail the completion: {text}"
+            );
+        }
+        // Demo twin (static shape; the demo actual run
+        // is the live check): the stream beat judges
+        // the same created span.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.contains("Wave 170 batch C"),
+            "demo stream beat judges the frame created span"
+        );
+        // Installer: mirrors still install, the
+        // v0.1.0 GitHub base still refuses by name.
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_installer = |base: &str| {
+            std::fs::remove_file(&log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        ibin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                log.exists(),
+            )
+        };
+        for base in [
+            "https://mirror.example/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.com.evil.example/dist",
+            "file:///tmp/dist",
+        ] {
+            let (text, downloaded) = run_installer(base);
+            assert!(
+                downloaded && !text.contains("predates the installer assets"),
+                "mirror base {base} still installs: {text}"
+            );
+        }
+        let (text, downloaded) =
+            run_installer("https://github.com/ChukarAI/Vibe_Router/releases/download/v0.1.0");
+        assert!(
+            text.contains("v0.1.0 predates the installer assets") && !downloaded,
+            "v0.1.0 base must refuse by name: {text}"
+        );
+        // README stranger pin: the demo port overrides
+        // it names are the ones demo.sh reads.
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        for name in [
+            "VIBE_DEMO_PORT",
+            "VIBE_DEMO_PRIMARY_PORT",
+            "VIBE_DEMO_BACKUP_PORT",
+            "VIBE_DEMO_PEER_PORT",
+            "DEMO_KEEP_RUNNING",
+        ] {
+            assert!(
+                readme.contains(name) && demo.contains(name),
+                "README and demo.sh agree on {name}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn docker_fresh_start_entrypoint_creates_open_default_config() {
         // Wave 80 batch C: the documented fresh Docker run
         // exited — the image passed an explicit

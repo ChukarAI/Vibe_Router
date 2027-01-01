@@ -2271,6 +2271,27 @@ for event_type, payload in events:
         and (not _started.isdigit()
              or frame.get("created")
              >= int(_started) - 300)), frame
+    # Wave 170 batch C (proof.sh twin): the frames
+    # of one stream never met each other, so a
+    # first frame stating created=now beside a
+    # second stating created an hour earlier
+    # completed the demo - a replayed tail spliced
+    # onto a live head. A restated created is
+    # still not identity (the mock stamps it per
+    # chunk), but one beat is one bounded request:
+    # its stated stamps span at most the proof
+    # timeout bound plus slack.
+    if type(frame.get("created")) is int:
+        _lo = frame_identity.setdefault(
+            "_created_min", frame["created"])
+        _hi = frame_identity.setdefault(
+            "_created_max", frame["created"])
+        frame_identity["_created_min"] = min(
+            _lo, frame["created"])
+        frame_identity["_created_max"] = max(
+            _hi, frame["created"])
+        assert frame_identity["_created_max"] \
+            - frame_identity["_created_min"] <= 420, frame
     usage = frame.get("usage")
     if usage is not None:
         assert isinstance(usage, dict), frame
