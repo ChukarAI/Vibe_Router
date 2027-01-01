@@ -2007,11 +2007,15 @@ for _key in ("prompt_tokens", "completion_tokens",
              "cache_creation_input_tokens",
              "cache_write_tokens",
              "prompt_tokens_details",
-             "completion_tokens_details"):
+             "completion_tokens_details",
+             "input_tokens_details",
+             "output_tokens_details"):
     if _key in usage and usage[_key] is None:
         sys.exit(1)
 for _det_key in ("prompt_tokens_details",
-                 "completion_tokens_details"):
+                 "completion_tokens_details",
+                 "input_tokens_details",
+                 "output_tokens_details"):
     _det = usage.get(_det_key)
     if isinstance(_det, dict) and any(
             _k in _det and _det[_k] is None
@@ -2024,42 +2028,111 @@ for canonical, twin in (("prompt_tokens", "input_tokens"),
     if usage.get(canonical) is not None \
             and usage.get(twin) is not None:
         sys.exit(1)
-prompt = count(usage.get("prompt_tokens"))
+# Wave 173 batch C: wave 145 refused the twin
+# spellings beside their canonical sides, but a
+# usage stating ONLY the twins (input/output,
+# the Anthropic spelling the relay passes
+# through and the normalizer keeps) was read by
+# nobody: zero sides, sides past the request
+# caps, a total that is not the side sum, and
+# figures contradicting the priced cost floor,
+# the context fit, and the usage row all scored
+# 9/9, every meet reading the absent canonical
+# side as an absent figure. The twin states the
+# same side (the Anthropic input excludes its
+# top-level cache sides, so the canonical
+# prompt adds them back, the payload reader
+# rule); judge the effective sides, and the
+# twin details objects beside them.
+for _key in ("input_tokens", "output_tokens"):
+    if usage.get(_key) is not None \
+            and count(usage.get(_key)) is None:
+        sys.exit(1)
 details = usage.get("prompt_tokens_details")
 details = details if isinstance(details, dict) else {}
+input_details = usage.get("input_tokens_details")
+input_details = input_details \
+    if isinstance(input_details, dict) else {}
 read = max([v for v in (count(usage.get(
     "cache_read_input_tokens")),
-    count(details.get("cached_tokens"))) if v is not None],
-    default=None)
+    count(details.get("cached_tokens")),
+    count(input_details.get("cached_tokens")))
+    if v is not None], default=None)
 creation = max([v for v in (count(usage.get(
     "cache_creation_input_tokens")),
     count(usage.get("cache_write_tokens")),
-    count(details.get("cache_write_tokens")))
+    count(details.get("cache_write_tokens")),
+    count(input_details.get("cache_write_tokens")))
     if v is not None], default=None)
 for value in (usage.get("cache_read_input_tokens"),
               usage.get("cache_creation_input_tokens"),
               usage.get("cache_write_tokens")):
     if value is not None and count(value) is None:
         sys.exit(1)
+prompt = count(usage.get("prompt_tokens"))
+if prompt is None \
+        and count(usage.get("input_tokens")) is not None:
+    prompt = count(usage.get("input_tokens")) \
+        + (count(usage.get(
+            "cache_read_input_tokens")) or 0) \
+        + (count(usage.get(
+            "cache_creation_input_tokens")) or 0)
+completion = count(usage.get("completion_tokens"))
+if completion is None:
+    completion = count(usage.get("output_tokens"))
 if prompt is not None and (read or 0) + (creation or 0) > prompt:
     sys.exit(1)
-completion_details = usage.get("completion_tokens_details")
-completion_details = completion_details \
-    if isinstance(completion_details, dict) else {}
-for det in (details, completion_details):
+if prompt is not None and not 0 < prompt <= 1000000:
+    sys.exit(1)
+if completion is not None \
+        and not 0 < completion <= 512:
+    sys.exit(1)
+for det_key, side, keys in (
+        ("prompt_tokens_details", prompt,
+         ("cached_tokens", "cache_write_tokens",
+          "audio_tokens", "text_tokens")),
+        ("input_tokens_details", prompt,
+         ("cached_tokens", "cache_write_tokens",
+          "audio_tokens", "text_tokens")),
+        ("completion_tokens_details", completion,
+         ("reasoning_tokens", "audio_tokens",
+          "text_tokens", "accepted_prediction_tokens",
+          "rejected_prediction_tokens")),
+        ("output_tokens_details", completion,
+         ("reasoning_tokens", "audio_tokens",
+          "text_tokens", "accepted_prediction_tokens",
+          "rejected_prediction_tokens"))):
+    det = usage.get(det_key)
+    if det is None:
+        continue
+    if not isinstance(det, dict):
+        sys.exit(1)
+    for key in keys:
+        value = det.get(key)
+        if value is not None and not (
+                type(value) is int and value >= 0
+                and (side is None or value <= side)):
+            sys.exit(1)
     if det.get("audio_tokens") not in (None, 0):
         sys.exit(1)
-for key in ("accepted_prediction_tokens",
-            "rejected_prediction_tokens"):
-    if completion_details.get(key) not in (None, 0):
-        sys.exit(1)
+    for key in ("accepted_prediction_tokens",
+                "rejected_prediction_tokens"):
+        if det.get(key) not in (None, 0):
+            sys.exit(1)
 # Wave 146 batch C: a total below the one stated
 # side (the normalizer raises it to that side)
 # scored 9/9 beside the judged two-side sum.
+# Wave 173 batch C: the sides are the effective
+# ones, so a twin-stated total is recomputed
+# from them like the normalizer recomputes it.
 _total = count(usage.get("total_tokens"))
-_sides = [v for v in (prompt,
-         count(usage.get("completion_tokens")))
-         if v is not None]
+if _total is not None and _total > 1000512:
+    sys.exit(1)
+_sides = [v for v in (prompt, completion)
+          if v is not None]
+if _total is not None and len(_sides) == 2 \
+        and _total != _sides[0] + _sides[1]:
+    sys.exit(1)
 if _total is not None and len(_sides) == 1 \
         and _total < _sides[0]:
     sys.exit(1)
@@ -4174,8 +4247,13 @@ if [ "$STATUS" = 200 ]; then
   COMP_AFFINITY="$(grep -i '^x-vibe-router-affinity:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   USAGE_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
-  COMP_PROMPT="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('prompt_tokens') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
-  COMP_COMPLETION="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('completion_tokens') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  # Wave 173 batch C: the extracted figures are
+  # the effective sides chat_usage_ok judges, so
+  # a twin-stated usage meets the priced floor,
+  # the context fit, and the usage row instead
+  # of reading as no figure stated.
+  COMP_PROMPT="$(printf '%s' "$BODY" | json_get "(lambda u: u.get('prompt_tokens') if type(u.get('prompt_tokens')) is int else (u.get('input_tokens') + sum(v for v in (u.get('cache_read_input_tokens'), u.get('cache_creation_input_tokens')) if type(v) is int) if type(u.get('input_tokens')) is int else ''))(d.get('usage') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else {})")"
+  COMP_COMPLETION="$(printf '%s' "$BODY" | json_get "(lambda u: u.get('completion_tokens') if type(u.get('completion_tokens')) is int else (u.get('output_tokens') if type(u.get('output_tokens')) is int else ''))(d.get('usage') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else {})")"
   COMP_CREATED="$(printf '%s' "$BODY" | json_get "d.get('created') if isinstance(d,dict) and type(d.get('created')) is int else ''")"
   COMP_LATENCY="$(grep -i '^x-vibe-router-latency-ms:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   COMP_ELAPSED="$(cat "$ELAPSED_FILE" 2>/dev/null)"
@@ -4184,7 +4262,7 @@ if [ "$STATUS" = 200 ]; then
   if [ -n "$COST_HDR" ] && [ -n "$USAGE_COST" ] && [ "$USAGE_COST" != None ] && [ "$COST_HDR" != "$USAGE_COST" ]; then
     COST_OK=0
   fi
-  COMP_CACHE_TOKENS="$(printf '%s' "$BODY" | json_get "sum(v for v in [d.get('usage',{}).get('cache_read_input_tokens'), d.get('usage',{}).get('cache_creation_input_tokens'), (d.get('usage',{}).get('prompt_tokens_details') or {}).get('cached_tokens') if isinstance(d.get('usage',{}).get('prompt_tokens_details'),dict) else None, (d.get('usage',{}).get('prompt_tokens_details') or {}).get('cache_write_tokens') if isinstance(d.get('usage',{}).get('prompt_tokens_details'),dict) else None] if type(v) is int) if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  COMP_CACHE_TOKENS="$(printf '%s' "$BODY" | json_get "sum(v for v in [d.get('usage',{}).get('cache_read_input_tokens'), d.get('usage',{}).get('cache_creation_input_tokens'), (d.get('usage',{}).get('prompt_tokens_details') or {}).get('cached_tokens') if isinstance(d.get('usage',{}).get('prompt_tokens_details'),dict) else None, (d.get('usage',{}).get('prompt_tokens_details') or {}).get('cache_write_tokens') if isinstance(d.get('usage',{}).get('prompt_tokens_details'),dict) else None, (d.get('usage',{}).get('input_tokens_details') or {}).get('cached_tokens') if isinstance(d.get('usage',{}).get('input_tokens_details'),dict) else None, (d.get('usage',{}).get('input_tokens_details') or {}).get('cache_write_tokens') if isinstance(d.get('usage',{}).get('input_tokens_details'),dict) else None] if type(v) is int) if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   priced_cost_ok "$COMP_PROMPT" "$COMP_COMPLETION" "$USAGE_COST" "$COST_HDR" "$COMP_CACHE_TOKENS" || COST_OK=0
   context_fit_ok "$COMP_PROMPT" "$COMP_COMPLETION" || COST_OK=0
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
@@ -4628,17 +4706,22 @@ def dispatch():
                          "cache_creation_input_tokens",
                          "cache_write_tokens",
                          "prompt_tokens_details",
-                         "completion_tokens_details"):
+                         "completion_tokens_details",
+                         "input_tokens_details",
+                         "output_tokens_details"):
                 if _key in usage and usage[_key] is None:
                     error = True
             for _det_key in ("prompt_tokens_details",
-                             "completion_tokens_details"):
+                             "completion_tokens_details",
+                             "input_tokens_details",
+                             "output_tokens_details"):
                 _det = usage.get(_det_key)
                 if isinstance(_det, dict) and any(
                         _k in _det and _det[_k] is None
                         for _k in _det):
                     error = True
             for key in ("prompt_tokens", "completion_tokens",
+                        "input_tokens", "output_tokens",
                         "total_tokens", "cost_micros"):
                 value = usage.get(key)
                 if value is not None and not (type(value) is int and value >= 0):
@@ -4653,22 +4736,49 @@ def dispatch():
                     and abs(cost * 1000000
                             - usage.get("cost_micros")) > 1):
                 error = True
+            # Wave 173 batch C (chat twin): a frame
+            # stating only the twin sides was read by
+            # nobody, so zero or over-cap twin sides,
+            # a twin total that is not the side sum,
+            # and twin figures restated or running
+            # backward across frames scored 9/9.
+            # Judge the effective sides (the
+            # Anthropic input adds its top-level
+            # cache sides back) everywhere below.
+            def _side_count(value):
+                return value if type(value) is int \
+                    and value >= 0 else None
+            _eff_prompt = _side_count(
+                usage.get("prompt_tokens"))
+            if _eff_prompt is None and _side_count(
+                    usage.get("input_tokens")) is not None:
+                _eff_prompt = _side_count(
+                    usage.get("input_tokens")) \
+                    + (_side_count(usage.get(
+                        "cache_read_input_tokens")) or 0) \
+                    + (_side_count(usage.get(
+                        "cache_creation_input_tokens"))
+                       or 0)
+            _eff_completion = _side_count(
+                usage.get("completion_tokens"))
+            if _eff_completion is None:
+                _eff_completion = _side_count(
+                    usage.get("output_tokens"))
             # Zero sides beside streamed content and a
             # frame cost contradicting the cost header
             # scored 9/9 (wave 136 batch C, the
             # completion twins).
-            for key in ("prompt_tokens", "completion_tokens"):
-                if usage.get(key) == 0:
-                    error = True
+            if _eff_prompt == 0 or _eff_completion == 0:
+                error = True
             # The stream answers the same capped
             # request (wave 138 batch C): usage past
             # the 512 cap / a million prompt tokens /
             # a million dollars scored 9/9.
-            if (type(usage.get("prompt_tokens")) is int
-                    and usage["prompt_tokens"] > 1000000):
+            if _eff_prompt is not None \
+                    and _eff_prompt > 1000000:
                 error = True
-            if (type(usage.get("completion_tokens")) is int
-                    and usage["completion_tokens"] > 512):
+            if _eff_completion is not None \
+                    and _eff_completion > 512:
                 error = True
             if (type(usage.get("total_tokens")) is int
                     and usage["total_tokens"] > 1000512):
@@ -4694,15 +4804,18 @@ def dispatch():
             # growing completion) stays a pass; a
             # figure stated on one frame only is not
             # judged here.
-            _prompt = usage.get("prompt_tokens")
+            _prompt = _eff_prompt
             if type(_prompt) is int:
                 if frame_identity.setdefault(
                         "_usage_prompt", _prompt) \
                         != _prompt:
                     error = True
-            for _key in ("completion_tokens",
-                         "total_tokens", "cost_micros"):
-                _value = usage.get(_key)
+            for _key, _value in (
+                    ("completion_tokens", _eff_completion),
+                    ("total_tokens",
+                     usage.get("total_tokens")),
+                    ("cost_micros",
+                     usage.get("cost_micros"))):
                 if type(_value) is int:
                     _prev = frame_identity.get(
                         "_usage_" + _key)
@@ -4711,8 +4824,8 @@ def dispatch():
                         error = True
                     frame_identity["_usage_" + _key] = \
                         _value
-            sides = [usage.get(k) for k in
-                     ("prompt_tokens", "completion_tokens", "total_tokens")]
+            sides = [_eff_prompt, _eff_completion,
+                     usage.get("total_tokens")]
             if all(type(v) is int for v in sides) and sides[2] != sides[0] + sides[1]:
                 error = True
             # Wave 146 batch C (chat twin): a total
@@ -4728,6 +4841,13 @@ def dispatch():
                  ("cached_tokens", "cache_write_tokens",
                   "audio_tokens", "text_tokens")),
                 ("completion_tokens_details", sides[1],
+                 ("reasoning_tokens", "audio_tokens", "text_tokens",
+                  "accepted_prediction_tokens",
+                  "rejected_prediction_tokens")),
+                ("input_tokens_details", sides[0],
+                 ("cached_tokens", "cache_write_tokens",
+                  "audio_tokens", "text_tokens")),
+                ("output_tokens_details", sides[1],
                  ("reasoning_tokens", "audio_tokens", "text_tokens",
                   "accepted_prediction_tokens",
                   "rejected_prediction_tokens")),
@@ -4761,15 +4881,19 @@ def dispatch():
                     and value >= 0 else None
             _det = usage.get("prompt_tokens_details")
             _det = _det if isinstance(_det, dict) else {}
+            _idet = usage.get("input_tokens_details")
+            _idet = _idet if isinstance(_idet, dict) else {}
             _read = max([v for v in (
                 _count(usage.get("cache_read_input_tokens")),
-                _count(_det.get("cached_tokens")))
+                _count(_det.get("cached_tokens")),
+                _count(_idet.get("cached_tokens")))
                 if v is not None], default=None)
             _creation = max([v for v in (
                 _count(usage.get(
                     "cache_creation_input_tokens")),
                 _count(usage.get("cache_write_tokens")),
-                _count(_det.get("cache_write_tokens")))
+                _count(_det.get("cache_write_tokens")),
+                _count(_idet.get("cache_write_tokens")))
                 if v is not None], default=None)
             for _value in (
                     usage.get("cache_read_input_tokens"),
@@ -4778,18 +4902,21 @@ def dispatch():
                 if _value is not None \
                         and _count(_value) is None:
                     error = True
-            if type(usage.get("prompt_tokens")) is int and \
+            if _eff_prompt is not None and \
                     (_read or 0) + (_creation or 0) \
-                    > usage["prompt_tokens"]:
+                    > _eff_prompt:
                 error = True
             _cdet = usage.get("completion_tokens_details")
             _cdet = _cdet if isinstance(_cdet, dict) else {}
-            for _d in (_det, _cdet):
+            _odet = usage.get("output_tokens_details")
+            _odet = _odet if isinstance(_odet, dict) else {}
+            for _d in (_det, _idet, _cdet, _odet):
                 if _d.get("audio_tokens") not in (None, 0):
                     error = True
             for _key in ("accepted_prediction_tokens",
                          "rejected_prediction_tokens"):
-                if _cdet.get(_key) not in (None, 0):
+                if _cdet.get(_key) not in (None, 0) \
+                        or _odet.get(_key) not in (None, 0):
                     error = True
     choices = frame.get("choices")
     if choices is not None and not isinstance(choices, list):
@@ -5071,6 +5198,7 @@ for line in text.splitlines():
                 frame.get("usage"), dict):
             usage = frame["usage"]
             details = usage.get("prompt_tokens_details")
+            idetails = usage.get("input_tokens_details")
             cache_tokens = sum(
                 v for v in [
                     usage.get("cache_read_input_tokens"),
@@ -5081,12 +5209,38 @@ for line in text.splitlines():
                     else None,
                     details.get("cache_write_tokens")
                     if isinstance(details, dict)
+                    else None,
+                    idetails.get("cached_tokens")
+                    if isinstance(idetails, dict)
+                    else None,
+                    idetails.get("cache_write_tokens")
+                    if isinstance(idetails, dict)
                     else None]
                 if type(v) is int)
+            # Wave 173 batch C: the extracted figures
+            # are the effective sides the stream
+            # judge above states, twin spelling
+            # included, so they meet the priced
+            # floor and the context fit.
+            def _cnt(value):
+                return value if type(value) is int \
+                    and value >= 0 else None
+            _prompt = _cnt(usage.get("prompt_tokens"))
+            if _prompt is None and _cnt(
+                    usage.get("input_tokens")) is not None:
+                _prompt = _cnt(usage.get("input_tokens")) \
+                    + (_cnt(usage.get(
+                        "cache_read_input_tokens")) or 0) \
+                    + (_cnt(usage.get(
+                        "cache_creation_input_tokens"))
+                       or 0)
+            _completion = _cnt(
+                usage.get("completion_tokens"))
+            if _completion is None:
+                _completion = _cnt(
+                    usage.get("output_tokens"))
             found = "%s %s %s" % (
-                usage.get("prompt_tokens"),
-                usage.get("completion_tokens"),
-                cache_tokens)
+                _prompt, _completion, cache_tokens)
 print(found)
 PYEOF3
 )"
