@@ -307,12 +307,39 @@ fn usable_provider_id(id: &str) -> bool {
     !id.trim().is_empty() && id == id.trim() && !id.contains('/') && !id_has_control(id)
 }
 
+/// A provider id whose entry states content for the
+/// keep-last-good judgment: usable and not reserved. Wave
+/// 172 batch B: a reserved id (`auto`/`combo`/`alias`,
+/// which config and discovery reject outright, plus the
+/// catalog's own `daily-free` combo and `free` alias)
+/// never auto-registers from the feed, so a collection
+/// reduced to only reserved ids registers and protects
+/// nothing of its own — yet it counted as stated content
+/// and authorized stale cleanup to delist the last-good
+/// contribution beside usable collections, the wave-168
+/// unusable-id shape one id class over. Registration and
+/// overlay paths keep judging `usable_provider_id` plus
+/// their own reserved arms, so a reserved entry beside a
+/// usable one still overlays an operator provider that
+/// already owns the id; only the stated-content judgment
+/// excludes it. The deploy mirror/watchdog shape checks
+/// judge the same rule before caching or installing a
+/// publish, so a reserved-only publish can never displace
+/// their last-good bytes either; widening this rule
+/// without widening those checks (or the reverse) reopens
+/// that poison. Pinned by
+/// `reserved_id_collection_keeps_last_good_wave172`.
+fn stated_provider_id(id: &str) -> bool {
+    usable_provider_id(id) && !reserved_provider_id(id)
+}
+
 /// A daily-free chain string stating a concrete member:
-/// unpadded, with a usable provider id before the first
-/// `/` and a usable model id after it. A padded,
-/// slashless, or whitespace/control-model string can
-/// never resolve as a member, so it states nothing
-/// (waves 168-169 batch B, as above). Whether the named
+/// unpadded, with a stated (usable, non-reserved)
+/// provider id before the first `/` and a usable model
+/// id after it. A padded, slashless,
+/// whitespace/control-model, or reserved-provider string
+/// can never resolve as a member, so it states nothing
+/// (waves 168-169 and 172 batch B, as above). Whether the named
 /// provider exists is not judged here: a stated chain
 /// naming an unknown provider is a real shrink.
 fn stated_chain_entry(entry: &str) -> bool {
@@ -320,7 +347,7 @@ fn stated_chain_entry(entry: &str) -> bool {
         && entry
             .split_once('/')
             .is_some_and(|(provider_id, model_id)| {
-                usable_provider_id(provider_id) && usable_model_id(model_id)
+                stated_provider_id(provider_id) && usable_model_id(model_id)
             })
 }
 
@@ -2606,8 +2633,8 @@ async fn apply_catalog_doc(
     // the id rule itself rejects (padded/slash provider id,
     // slugless keyless name) protects no registration, so
     // it reads as nothing exactly like a whitespace id.
-    malformed_legacy.retain(|id| usable_provider_id(id));
-    malformed_catalog.retain(|id| usable_provider_id(id));
+    malformed_legacy.retain(|id| stated_provider_id(id));
+    malformed_catalog.retain(|id| stated_provider_id(id));
     malformed_keyless.retain(|name| radar_provider_slug(name).is_some());
     // Wave 169 batch B: same for a malformed provider_models
     // entry whose readable model id carries whitespace or
@@ -2631,14 +2658,14 @@ async fn apply_catalog_doc(
         || !malformed_provider_models.is_empty()
         || !malformed_keyless.is_empty()
         || !malformed_catalog.is_empty()
-        || providers.iter().any(|p| usable_provider_id(&p.id))
+        || providers.iter().any(|p| stated_provider_id(&p.id))
         || provider_models.iter().any(|m| usable_model_id(&m.id))
         || keyless_endpoints
             .iter()
             .any(|e| radar_provider_slug(&e.name).is_some())
         || providers_catalog
             .iter()
-            .any(|p| usable_provider_id(&p.provider_id))
+            .any(|p| stated_provider_id(&p.provider_id))
         || daily_free_chain.iter().any(|id| stated_chain_entry(id));
     if !any_usable && tracked.has_contribution() {
         tracing::warn!(
@@ -2682,7 +2709,7 @@ async fn apply_catalog_doc(
     demote(
         &mut providers_present,
         "providers",
-        !malformed_legacy.is_empty() || providers.iter().any(|p| usable_provider_id(&p.id)),
+        !malformed_legacy.is_empty() || providers.iter().any(|p| stated_provider_id(&p.id)),
     );
     demote(
         &mut provider_models_present,
@@ -2704,7 +2731,7 @@ async fn apply_catalog_doc(
         !malformed_catalog.is_empty()
             || providers_catalog
                 .iter()
-                .any(|p| usable_provider_id(&p.provider_id)),
+                .any(|p| stated_provider_id(&p.provider_id)),
     );
     demote(
         &mut daily_chain_present,

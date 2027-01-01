@@ -1005,6 +1005,177 @@ async fn control_and_whitespace_id_collection_keeps_last_good_wave169() {
 }
 
 #[tokio::test]
+async fn reserved_id_collection_keeps_last_good_wave172() {
+    // Wave 172 batch B: the wave-168/169 stated-content
+    // rule, one id class over. A reserved provider id
+    // (`auto`/`combo`/`alias`, config- and discovery-
+    // rejected, plus the catalog's own `daily-free` combo
+    // and `free` alias) never auto-registers from the feed
+    // and a chain member naming one never resolves, yet an
+    // entry reduced to one counted as stated content, so a
+    // collection reduced to only reserved ids authorized
+    // stale cleanup and delisted its last-good contribution
+    // beside usable collections, and a reserved-only feed
+    // applied instead of erroring for fast-retry. Such a
+    // collection states nothing and counts as absent; a
+    // reserved entry beside a usable one is still a real
+    // shrink (and still overlays an operator provider that
+    // already owns the id, covered elsewhere). The deploy
+    // mirror/watchdog shape checks judge the same rule, so
+    // a reserved-only publish can never displace their
+    // last-good bytes either.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let usable_providers = serde_json::json!([
+        {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+         "models":[{"id":"m1"}]}
+    ]);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": usable_providers,
+            "providers_catalog": [
+                catalog_entry("freeprov", "truly_free", false, "openai_compat")
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    for id in ["catpub", "freeprov"] {
+        assert!(registry.provider(id).is_some(), "{id} registered");
+    }
+    let combo_has = |member: &str| {
+        registry
+            .combo("daily-free")
+            .is_some_and(|c| c.models.iter().any(|m| m == member))
+    };
+    assert!(combo_has("catpub/m1"), "chain member seeded");
+
+    // Whole feed reduced to a reserved-id entry: states
+    // nothing, errors for fast-retry, last-good stands.
+    for id in ["auto", "combo", "alias", "free", "daily-free"] {
+        let feed = serde_json::json!({
+            "providers": [
+                {"id": id,
+                 "base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ]
+        })
+        .to_string();
+        let mock = MockUpstream::json(200, "OK", &feed).await;
+        assert!(
+            sync_remote_catalog(
+                &reqwest::Client::new(),
+                &registry,
+                &mock.url(),
+                &mut tracked
+            )
+            .await
+            .is_err(),
+            "reserved-id-only feed ({id}) states nothing"
+        );
+        assert!(registry.provider("catpub").is_some(), "last-good kept");
+    }
+
+    // Reserved legacy ids, parsed and malformed-readable
+    // alike, beside a usable chain: collection kept.
+    for providers in [
+        serde_json::json!([
+            {"id":"auto",
+             "base_url":"https://93.184.216.10/v1/chat/completions",
+             "models":[{"id":"coding"}]},
+            {"id":"free",
+             "base_url":"https://93.184.216.10/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ]),
+        serde_json::json!([{"id":"combo","base_url":123}]),
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": providers,
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("catpub").is_some(),
+            "reserved-id providers keeps last-good registration"
+        );
+    }
+
+    // Reserved providers_catalog ids beside usable
+    // providers: kept.
+    for id in ["auto", "daily-free"] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": usable_providers,
+                "providers_catalog": [
+                    catalog_entry(id, "truly_free", false, "openai_compat")
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("freeprov").is_some(),
+            "reserved-id providers_catalog keeps last-good registration"
+        );
+    }
+
+    // Reserved chain members beside usable providers:
+    // chain members kept.
+    for chain in [
+        serde_json::json!(["auto/coding"]),
+        serde_json::json!(["combo/m1", "alias/m1"]),
+        serde_json::json!(["free/m1", "daily-free/m1"]),
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": usable_providers,
+                "daily_free_chain": chain
+            }),
+        )
+        .await;
+        assert!(combo_has("catpub/m1"), "reserved chain keeps members");
+    }
+
+    // One usable entry beside a reserved one is a real
+    // shrink: still delists.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"auto",
+                 "base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"coding"}]},
+                {"id":"otherpub",
+                 "base_url":"https://93.184.216.11/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["otherpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("catpub").is_none(),
+        "usable shrink still delists"
+    );
+    assert!(registry.provider("otherpub").is_some());
+    assert!(
+        registry.provider("auto").is_none(),
+        "reserved never registers"
+    );
+}
+
+#[tokio::test]
 async fn disabled_runtime_provider_is_not_reregistered_by_catalog_refresh() {
     // M-4: an operator-disabled runtime provider (enabled:false —
     // deregistered, disable remembered) must stay deregistered
