@@ -6363,4 +6363,64 @@ mod tests {
             "own account keeps its verdict: {outcome:?}"
         );
     }
+
+    #[test]
+    fn selected_audience_failed_to_charge_and_friends_wave168() {
+        // Wave 168 batch A: the selected-accounts-only
+        // audience, the failed-to-charge-payment-
+        // method / failed-to-renew-subscription
+        // billing forms, and the credits-for-today
+        // quota form matched no default text needle,
+        // so a 400 envelope stopped terminal and a
+        // 401/403/429/5xx envelope booked generic
+        // auth/pacing at model scope, where their
+        // verified-accounts-only / unable-to-charge-
+        // your-payment-method twins book the
+        // provider-scope account verdict and engage
+        // the sibling skip. A verdict stated for
+        // other clinics, a recovered account, and an
+        // ok tail state nothing on this candidate;
+        // your own account keeps its verdict, as do
+        // other-reasons and other-violations.
+        let c = classifier(default_error_rules());
+        for status in [400, 401, 403, 404, 429, 503] {
+            for body in [
+                "selected accounts only",
+                "staff only",
+                "failed to charge your payment method",
+                "failed to renew your subscription",
+                "credits for today are gone",
+            ] {
+                let outcome = c.classify(status, body, 0);
+                assert_eq!(
+                    fb(&outcome).scope,
+                    CooldownScope::Provider,
+                    "{status} {body} -> {outcome:?}"
+                );
+                assert!(
+                    fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                    "{status} {body} -> {outcome:?}"
+                );
+            }
+        }
+        for body in [
+            "other clinics' accounts are suspended",
+            "credits exhausted for other clinics",
+            "suspended account recovered",
+            "quota_exceeded: ok",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "your account is suspended", 0);
+        assert_eq!(
+            fb(&outcome).scope,
+            CooldownScope::Provider,
+            "own account keeps its verdict: {outcome:?}"
+        );
+    }
 }
