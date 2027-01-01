@@ -6589,4 +6589,60 @@ mod tests {
             "own account keeps its verdict: {outcome:?}"
         );
     }
+
+    #[test]
+    fn permission_cancelled_device_limit_and_friends_wave172() {
+        // Wave 172 batch A: the permission-cancelled
+        // and device-limit-reached forms matched no
+        // default text needle, so a 400 envelope
+        // stopped terminal where their permission-
+        // revoked / seat-limit-reached twins book
+        // their verdict. A verdict stated at another
+        // workspace, under anybody else's possessive,
+        // and a now-valid account state nothing on
+        // this candidate; your own account keeps its
+        // verdict, as does the at-other-times quota
+        // form.
+        let c = classifier(default_error_rules());
+        for body in [
+            "permission cancelled",
+            "privileges suspended",
+            "role removed",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                !matches!(outcome, Outcome::ClientError { .. }),
+                "{body} -> {outcome:?}"
+            );
+        }
+        let outcome = c.classify(400, "device limit reached", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "device limit reached -> {outcome:?}"
+        );
+        for body in [
+            "quota exceeded at another workspace",
+            "anybody else's account is suspended",
+            "suspended account now valid",
+            "account_suspended: cured",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "your account is suspended", 0);
+        assert_eq!(
+            fb(&outcome).scope,
+            CooldownScope::Provider,
+            "own account keeps its verdict: {outcome:?}"
+        );
+        let outcome = c.classify(400, "quota exceeded at other times", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "at other times keeps its verdict: {outcome:?}"
+        );
+    }
 }

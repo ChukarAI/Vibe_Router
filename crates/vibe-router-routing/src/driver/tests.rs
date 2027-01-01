@@ -2879,6 +2879,97 @@ async fn clear_account_subscriber_audience_sibling_skipped_by_other_clinics_term
 }
 
 #[tokio::test]
+async fn clear_account_own_suspended_sibling_skipped_at_other_terminal_wave172() {
+    // Wave 172 batch A: a verdict stated at
+    // another workspace states no verdict on this
+    // candidate: the 400 stands terminal with no
+    // sibling skip or cooldown booked against the
+    // healthy account, where the own-account
+    // suspended statement engages the sibling
+    // skip as its members-only twin does.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(400, err_body("your account is suspended"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) = explained(&r, chain_body()).await;
+    let routed = routed.expect("distinct provider serves");
+    assert_eq!(routed.candidate.model, "b/z");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "sibling not contacted"
+    );
+    assert!(
+        outcomes(&explain).contains(&"blocked_cooldown"),
+        "sibling explained blocked_cooldown: {:?}",
+        outcomes(&explain)
+    );
+    // At-another-workspace control: no verdict, so
+    // the 400 stands terminal, the sibling is not
+    // contacted, and no cooldown is explained.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("quota exceeded at another workspace"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) = explained(&r, chain_body()).await;
+    let err = routed.expect_err("no verdict stands terminal");
+    assert_eq!(err.status(), 400, "{}", err.message());
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "sibling not contacted on an at-another-workspace statement"
+    );
+    assert!(
+        !outcomes(&explain).contains(&"blocked_cooldown"),
+        "no cooldown booked: {:?}",
+        outcomes(&explain)
+    );
+}
+
+#[tokio::test]
 async fn clear_account_holders_audience_sibling_skipped_via_other_terminal_wave171() {
     // Wave 171 batch A: the account-holders-only
     // statement on a 400 envelope stated no
