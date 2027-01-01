@@ -4760,6 +4760,16 @@ def dispatch():
                      and c.get("index") is not None]
     if len(set(map(repr, frame_indexes))) != len(frame_indexes):
         error = True
+    # Wave 171 batch C: the proof asks for one
+    # choice, but two choices in one frame (indexed
+    # or not) spliced a second answer into the
+    # stream and scored 9/9, the completion twin
+    # (wave 136) already refusing a second choice
+    # for the same request. One frame states at
+    # most one choice; an empty-choices usage frame
+    # stays honest.
+    if len(choices or []) > 1:
+        error = True
     for position, choice in enumerate(choices or []):
         if not isinstance(choice, dict):
             error = True
@@ -4933,7 +4943,12 @@ dispatch()
 # (the proof asks for one choice; indexes state
 # 0..n-1) and frames naming another model than
 # requested scored 9/9 beside clean content.
-if seen_indexes and sorted(seen_indexes) != list(range(len(seen_indexes))):
+# Wave 171 batch C: contiguity was not the bound -
+# index 1 arriving beside index 0 (or carrying the
+# finish empty) is a second choice the one-choice
+# request never asked for, and scored 9/9. The
+# only stated index is 0.
+if seen_indexes and seen_indexes != {0}:
     error = True
 # Invisible-only stream content is not content
 # (wave 129 batch C, the has_text twin): a ZWSP

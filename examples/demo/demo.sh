@@ -2416,6 +2416,10 @@ for event_type, payload in events:
                      and c.get("index") is not None]
     assert len(set(map(repr, frame_indexes))) \
         == len(frame_indexes), frame
+    # Wave 171 batch C (proof.sh twin): the demo
+    # asks for one choice, but two choices in one
+    # frame spliced a second answer into the beat.
+    assert len(choices) <= 1, frame
     for position, choice in enumerate(choices):
         assert isinstance(choice, dict), frame
         assert not choice.get("error"), frame
@@ -2485,9 +2489,12 @@ for event_type, payload in events:
             assert not finished, frame
             finished = True
 # Wave 134 batch C: a choice stating index 5 for a
-# one-choice stream completed the demo.
-assert not seen_indexes or sorted(seen_indexes) == list(
-    range(len(seen_indexes))), seen_indexes
+# one-choice stream completed the demo. Wave 171
+# batch C (proof.sh twin): contiguity was not the
+# bound - index 1 beside index 0 is a second
+# choice the one-choice request never asked for.
+assert not seen_indexes or seen_indexes == {0}, \
+    seen_indexes
 text = "".join(parts)
 print("  streamed: " + text)
 assert done, "stream never sent [DONE]"
