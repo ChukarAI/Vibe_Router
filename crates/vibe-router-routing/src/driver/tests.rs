@@ -2600,6 +2600,99 @@ async fn clear_account_team_audience_sibling_skipped_other_companies_terminal_wa
 }
 
 #[tokio::test]
+async fn clear_account_verified_audience_sibling_skipped_other_suppliers_terminal_wave167() {
+    // Wave 167 batch A: the verified-accounts-only
+    // statement on a 400 envelope stated no verdict,
+    // so the sibling re-burned the stated-dead
+    // account; it engages the sibling skip as its
+    // premium-accounts-only twin does. A suspension
+    // stated for other suppliers states no verdict
+    // on this candidate: the 400 stands terminal
+    // with no sibling skip or cooldown booked
+    // against the healthy account.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(400, err_body("verified accounts only"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) = explained(&r, chain_body()).await;
+    let routed = routed.expect("distinct provider serves");
+    assert_eq!(routed.candidate.model, "b/z");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "sibling not contacted"
+    );
+    assert!(
+        outcomes(&explain).contains(&"blocked_cooldown"),
+        "sibling explained blocked_cooldown: {:?}",
+        outcomes(&explain)
+    );
+    // Other-suppliers control: no verdict, so the
+    // 400 stands terminal, the sibling is not
+    // contacted, and no cooldown is explained.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("other suppliers' accounts are suspended"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) = explained(&r, chain_body()).await;
+    let err = routed.expect_err("no verdict stands terminal");
+    assert_eq!(err.status(), 400, "{}", err.message());
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "sibling not contacted on an other-suppliers statement"
+    );
+    assert!(
+        !outcomes(&explain).contains(&"blocked_cooldown"),
+        "no cooldown booked: {:?}",
+        outcomes(&explain)
+    );
+}
+
+#[tokio::test]
 async fn clear_account_professional_plan_sibling_skipped_other_developer_terminal_wave165() {
     // Wave 165 batch A: the professional-plan
     // statement on a 400 envelope stated no verdict,
