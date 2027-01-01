@@ -6270,3 +6270,104 @@ async fn unknown_offer_vocabulary_never_daily_free_wave95() {
         .expect("signup in catalog_offers");
     assert_eq!(signup.grant_tokens_total(), None);
 }
+
+#[tokio::test]
+async fn strict_json_dialect_feed_keeps_last_good_wave170() {
+    // Pin (wave 170 batch B): the deploy mirror/watchdog shape
+    // checks judged Python's wider json dialect, so a publish
+    // carrying a stated entry plus NaN/Infinity, a lone
+    // surrogate escape, 1e999, a 400-digit integer, 200-deep
+    // nesting, a UTF-16/32 encoding, or a UTF-8 BOM passed
+    // there and displaced their last-good copy, yet this sync
+    // rejected every one at parse. The scripts now judge the
+    // same strict dialect; this pin keeps the Router side of
+    // that contract: each shape errors and the last-good
+    // registration stands.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("catpub").is_some(),
+        "last-good registered"
+    );
+
+    let good = r#"{"providers":[{"id":"catpub"}]}"#;
+    let mut bodies: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "nan",
+            br#"{"providers":[{"id":"catpub"}],"x":NaN}"#.to_vec(),
+        ),
+        (
+            "infinity",
+            br#"{"providers":[{"id":"catpub"}],"x":Infinity}"#.to_vec(),
+        ),
+        (
+            "neg_infinity",
+            br#"{"providers":[{"id":"catpub"}],"x":-Infinity}"#.to_vec(),
+        ),
+        (
+            "lone_surrogate",
+            br#"{"providers":[{"id":"catpub\ud800"}]}"#.to_vec(),
+        ),
+        (
+            "float_overflow",
+            br#"{"providers":[{"id":"catpub"}],"x":1e999}"#.to_vec(),
+        ),
+        (
+            "bigint_overflow",
+            format!(
+                "{{\"providers\":[{{\"id\":\"catpub\"}}],\"x\":{}}}",
+                "9".repeat(400)
+            )
+            .into_bytes(),
+        ),
+        (
+            "deep200",
+            format!(
+                "{{\"providers\":[{{\"id\":\"catpub\"}}],\"x\":{}{}}}",
+                "[".repeat(200),
+                "]".repeat(200)
+            )
+            .into_bytes(),
+        ),
+        (
+            "utf16",
+            good.encode_utf16()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect(),
+        ),
+        (
+            "bom",
+            [b"\xef\xbb\xbf".as_slice(), good.as_bytes()].concat(),
+        ),
+    ];
+    for (name, body) in bodies.drain(..) {
+        let mock = MockUpstream::bytes(200, "application/json", body).await;
+        let err = sync_remote_catalog(
+            &reqwest::Client::new(),
+            &registry,
+            &mock.url(),
+            &mut tracked,
+        )
+        .await
+        .expect_err("strict-dialect shape must error");
+        assert!(
+            err.contains("catalog parse failed"),
+            "{name}: parse error, got {err}"
+        );
+        assert!(
+            registry.provider("catpub").is_some(),
+            "{name}: last-good registration stands"
+        );
+    }
+}

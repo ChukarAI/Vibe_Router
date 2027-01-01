@@ -1948,6 +1948,16 @@ async fn sync_remote_catalog_inner(
     // warning; the good ones still register. A bad entry whose id is
     // still readable is reported back so its previous registration is
     // protected from stale cleanup below.
+    // The document parse itself is strict serde_json dialect (wave 170
+    // batch B): NaN/Infinity constants, lone surrogate escapes, float or
+    // integer overflow past f64, nesting past the recursion limit, a
+    // UTF-8 BOM, and UTF-16/32 encodings all fail here and keep the
+    // last-good registry. The deploy mirror/watchdog shape checks judge
+    // the same dialect before caching or installing a publish, so bytes
+    // this parse would reject can never displace their last-good copy;
+    // widening this parse without widening those checks (or the reverse)
+    // reopens that poison. Pinned by
+    // `strict_json_dialect_feed_keeps_last_good_wave170`.
     let doc: serde_json::Value =
         serde_json::from_slice(&buf).map_err(|e| format!("catalog parse failed: {e}"))?;
     apply_catalog_doc(&doc, registry, tracked).await
