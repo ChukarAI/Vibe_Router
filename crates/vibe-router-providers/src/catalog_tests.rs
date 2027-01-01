@@ -6371,3 +6371,131 @@ async fn strict_json_dialect_feed_keeps_last_good_wave170() {
         );
     }
 }
+
+#[tokio::test]
+async fn stale_stated_feed_keeps_last_good_wave171() {
+    // Pin (wave 171 batch B): the deploy mirror/watchdog shape
+    // checks judged shape and dialect only, so a stated
+    // publish generated before their standing last-good (a
+    // rolled-back or lagging-mirror snapshot) passed there,
+    // served/installed, and displaced the last-good bytes,
+    // yet this sync rejected it as stale under the monotonic
+    // guard. The scripts now judge the same watermark; this
+    // pin keeps the Router side of that contract: a stale
+    // stated feed errors, the last-good registration stands,
+    // and the stale entry never registers. A within-skew
+    // older feed and a timestamp-less legacy feed still
+    // apply, exactly as the scripts judge them.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let fresh_ts = 1_700_000_000;
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "generated_at": fresh_ts,
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("catpub").is_some(),
+        "last-good registered"
+    );
+
+    // Stated, shape-ok, one hour older: stale, not a shrink.
+    let stale = serde_json::json!({
+        "generated_at": fresh_ts - 3600,
+        "providers": [
+            {"id":"stalepub","base_url":"https://93.184.216.11/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ],
+        "daily_free_chain": ["stalepub/m1"]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &stale).await;
+    let err = sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect_err("stale stated feed must error");
+    assert!(err.contains("stale"), "stale error, got {err}");
+    assert!(
+        registry.provider("catpub").is_some(),
+        "last-good registration stands"
+    );
+    assert!(
+        registry.provider("stalepub").is_none(),
+        "stale entry never registers"
+    );
+
+    // The updated_at spelling of the same stale publish.
+    let stale_updated = serde_json::json!({
+        "updated_at": "2023-11-14T21:13:20Z",
+        "providers": [
+            {"id":"stalepub","base_url":"https://93.184.216.11/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &stale_updated).await;
+    let err = sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect_err("stale updated_at feed must error");
+    assert!(err.contains("stale"), "stale error, got {err}");
+    assert!(registry.provider("catpub").is_some());
+
+    // Within the 300s skew tolerance: applies.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "generated_at": fresh_ts - 120,
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("catpub").is_some());
+
+    // No timestamp at all: legacy feed applies and does not
+    // move the watermark, so the stale publish still errors.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    let mock = MockUpstream::json(200, "OK", &stale).await;
+    let err = sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect_err("watermark unmoved by legacy feed");
+    assert!(err.contains("stale"), "stale error, got {err}");
+    assert!(registry.provider("catpub").is_some());
+}

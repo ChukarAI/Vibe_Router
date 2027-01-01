@@ -2552,7 +2552,15 @@ async fn apply_catalog_doc(
     // applied one (beyond skew tolerance) so a lagging mirror
     // cannot deregister providers a fresher feed registered.
     // Absent/unparseable timestamps are accepted (legacy feeds)
-    // and simply do not move the watermark.
+    // and simply do not move the watermark. The deploy
+    // mirror/watchdog shape checks judge the same watermark
+    // against their standing last-good copy before caching or
+    // installing a publish (wave 171 batch B), so a stale
+    // stated publish this guard would reject can never
+    // displace their last-good bytes either; widening this
+    // guard without widening those checks (or the reverse)
+    // reopens that poison. Pinned by
+    // `stale_stated_feed_keeps_last_good_wave171`.
     let feed_generated_at = doc
         .get("generated_at")
         .and_then(parse_feed_timestamp)
