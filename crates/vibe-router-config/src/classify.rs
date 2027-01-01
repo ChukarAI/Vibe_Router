@@ -6696,4 +6696,59 @@ mod tests {
             "except another keeps its verdict: {outcome:?}"
         );
     }
+
+    #[test]
+    fn seat_deactivated_friend_possessive_and_friends_wave174() {
+        // Wave 174 batch A: the seat-deactivated,
+        // removed-from-this-organization, and
+        // not-part-of forms matched no default text
+        // needle, so a 400 envelope stopped terminal
+        // where their seat-removed twin books its
+        // verdict. A verdict under a friend's or an
+        // indefinite possessive and an account
+        // suspended but pardoned state nothing on
+        // this candidate; your own account and a
+        // day's quota keep their verdicts, and seat
+        // suspended stays deferred.
+        let c = classifier(default_error_rules());
+        for body in [
+            "seat deactivated",
+            "your seat has been deactivated",
+            "removed from this organization",
+            "removed from the group",
+            "banned from the workspace",
+            "not part of this organization",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                !matches!(outcome, Outcome::ClientError { .. }),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "a friend's account is suspended",
+            "a clinic's account is suspended",
+            "account suspended but pardoned",
+            "account was suspended; it has been restored",
+            "seat suspended",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "your account is suspended", 0);
+        assert_eq!(
+            fb(&outcome).scope,
+            CooldownScope::Provider,
+            "own account keeps its verdict: {outcome:?}"
+        );
+        let outcome = c.classify(400, "a day's quota exceeded", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "a day's quota keeps its verdict: {outcome:?}"
+        );
+    }
 }
