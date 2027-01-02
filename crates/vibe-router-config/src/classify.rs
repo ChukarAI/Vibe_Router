@@ -6973,4 +6973,52 @@ mod tests {
             "quota renewed keeps its verdict: {outcome:?}"
         );
     }
+    #[test]
+    fn loads_distinct_credit_added_and_friends_wave179() {
+        // Wave 179 batch A: the level-does-not-allow
+        // and all-secrets-revoked forms matched no
+        // default text needle, so a 400 envelope
+        // stopped terminal where their role-does-not-
+        // permit / keys-revoked twins book their
+        // verdict. A verdict under a loads/fraction
+        // partitive, a distinct governor, or a quota
+        // exceeded but credit added states nothing
+        // on this candidate; most accounts and quota
+        // renewed keep their verdicts, and seat
+        // suspended stays deferred.
+        let c = classifier(default_error_rules());
+        for body in ["your level does not allow this", "all secrets were revoked"] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                !matches!(outcome, Outcome::ClientError { .. }),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "loads of accounts are suspended",
+            "a fraction of accounts are suspended",
+            "quota exceeded for a distinct account",
+            "quota exceeded but credit added",
+            "account suspended but not anymore",
+            "some credentials were revoked",
+            "seat suspended",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "most accounts are suspended", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "most accounts keeps its verdict: {outcome:?}"
+        );
+        let outcome = c.classify(400, "quota exceeded but renewed", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "quota renewed keeps its verdict: {outcome:?}"
+        );
+    }
 }
