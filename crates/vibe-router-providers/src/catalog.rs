@@ -494,6 +494,29 @@ fn stated_chain_entry(entry: &str) -> bool {
 /// and state no watermark for an over-long numeric
 /// timestamp. Pinned by
 /// `authority_spellings_state_nothing_wave178`.
+/// Wave 179 batch B: Python's IDNA2003 codec was
+/// wider than the UTS46 parser here in four more
+/// spellings - an Arabic-Indic/Hanifi digit label
+/// (bidi class AN, raw or punycode-spelled), a
+/// dot-lookalike nameprep maps onto a literal dot
+/// inside the label, a format/unassigned character
+/// the codec punycodes, and an RTL label beside a
+/// digit/sign/currency-starting label (the UTS46
+/// cross-label bidi rule) - all plain domains to the
+/// byte judges, all rejected here, so a publish
+/// reduced to them overwrote the mirror/watchdog
+/// last-good bytes (plant, 37 spellings). Both judges
+/// now screen label and decoded-punycode characters,
+/// reject a normalized label carrying a dot, and
+/// judge the cross-label rule. The same wave closed
+/// the safe-direction residuals the other way: an
+/// empty port, an empty userinfo, a numeric
+/// double-trailing-dot domain (only a canonical
+/// dotted quad still blocks there, as the blocked
+/// check here strips the dots and parses it), and
+/// ZWJ/ZWNJ in virama/Arabic-letter context now pass
+/// the byte judges exactly as they parse here.
+/// Pinned by `idna_codec_wider_spellings_wave179`.
 fn stated_legacy_provider(provider: &CatalogProvider, registry: &Registry) -> bool {
     stated_provider_id(&provider.id)
         && provider.models.iter().any(|m| usable_model_id(&m.id))

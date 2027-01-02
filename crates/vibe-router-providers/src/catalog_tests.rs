@@ -2080,6 +2080,151 @@ async fn authority_spellings_state_nothing_wave178() {
 }
 
 #[tokio::test]
+async fn idna_codec_wider_spellings_wave179() {
+    // Wave 179 batch B: Python's IDNA2003 codec is
+    // wider than the UTS46 parser here - an
+    // Arabic-Indic/Hanifi digit label (bidi class
+    // AN, raw or punycode-spelled), a dot-lookalike
+    // nameprep maps onto a literal dot inside the
+    // label, a format/unassigned character the codec
+    // punycodes, and an RTL label beside a
+    // digit/sign-starting label (the UTS46
+    // cross-label bidi rule) all read as plain
+    // domains to the deploy mirror/watchdog byte
+    // judges while this parser rejects every one, so
+    // a publish reduced to them overwrote the
+    // last-good bytes (plant). Both judges now
+    // screen label and decoded-punycode characters,
+    // reject a normalized label carrying a dot, and
+    // judge the cross-label rule. The safe-direction
+    // residuals closed the other way in the same
+    // wave: empty port, empty userinfo, numeric
+    // double-trailing-dot domain, and ZWJ/ZWNJ in
+    // virama/Arabic-letter context pass the byte
+    // judges exactly as they parse here; only a
+    // canonical dotted quad before a double dot
+    // still states nothing, because the blocked
+    // check strips the dots and parses the address.
+    // This pins the Router side so widening either
+    // judge reopens the poison loudly.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub",
+                 "base_url":"https://93.184.216.34/v1/chat/completions",
+                 "models":[{"id":"m1"}]},
+                {"id":"otherpub",
+                 "base_url":"https://93.184.216.35/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("catpub").is_some());
+
+    for base_url in [
+        "https://example.\u{661}\u{662}\u{663}/v1",
+        "https://a\u{661}b.com/v1",
+        "https://example.\u{10d30}\u{10d31}/v1",
+        "https://xn--9hbcd.com/v1",
+        "https://example\u{2024}com/v1",
+        "https://localhost\u{2024}com/v1",
+        "https://exam\u{61c}ple.com/v1",
+        "https://exam\u{378}ple.com/v1",
+        "https://xn--example-37e.com/v1",
+        "https://\u{5d0}\u{5d1}\u{5d2}.123.com/v1",
+        "https://1a.\u{5d0}\u{5d1}\u{5d2}.com/v1",
+        "https://\u{5d0}\u{5d1}\u{5d2}.-example.com/v1",
+        "https://xn--4dbcd.123.com/v1",
+        "https://127.0.0.1../v1",
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": [
+                    {"id":"ghostpub","base_url":base_url,
+                     "models":[{"id":"m1"}]}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("catpub").is_some() && registry.provider("otherpub").is_some(),
+            "codec-wider base_url {base_url:?} keeps last-good"
+        );
+        assert!(registry.provider("ghostpub").is_none());
+    }
+
+    // Whole feed reduced to such entries: states
+    // nothing, errors for fast-retry, last-good
+    // stands.
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"ghostpub",
+             "base_url":"https://example.\u{661}\u{662}\u{663}/v1",
+             "models":[{"id":"m1"}]}
+        ],
+        "keyless_endpoints": [
+            {"name":"Ghost API",
+             "base_url":"https://\u{5d0}\u{5d1}\u{5d2}.123.com/v1",
+             "models":["ghost-model"]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    assert!(
+        sync_remote_catalog(
+            &reqwest::Client::new(),
+            &registry,
+            &mock.url(),
+            &mut tracked
+        )
+        .await
+        .is_err(),
+        "codec-wider-only feed states nothing"
+    );
+    assert!(registry.provider("catpub").is_some(), "last-good kept");
+
+    // The parity twins the byte judges used to
+    // refuse: each registers here.
+    for base_url in [
+        "https://93.184.216.36:/v1/chat/completions",
+        "https://@93.184.216.37/v1/chat/completions",
+        "https://:@93.184.216.38/v1/chat/completions",
+        "https://123../v1/chat/completions",
+        "https://\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}.com/v1/chat/completions",
+        "https://\u{915}\u{94d}\u{200d}\u{937}.com/v1/chat/completions",
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": [
+                    {"id":"catpub",
+                     "base_url":"https://93.184.216.34/v1/chat/completions",
+                     "models":[{"id":"m1"}]},
+                    {"id":"goodpub","base_url":base_url,
+                     "models":[{"id":"m1"}]}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("goodpub").is_some(),
+            "parity base_url {base_url:?} registers"
+        );
+    }
+}
+
+#[tokio::test]
 async fn provider_models_overlay_applies_to_catalog_owned_openrouter_wave175() {
     // Wave 175 batch B: the provider_models overlay
     // judged OpenRouter persistence before the
