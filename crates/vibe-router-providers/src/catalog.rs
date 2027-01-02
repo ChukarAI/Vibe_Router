@@ -455,7 +455,19 @@ fn stated_chain_entry(entry: &str) -> bool {
 /// this rule without widening those checks (or the
 /// reverse) reopens that poison. Pinned by
 /// `unregistrable_collection_judged_wave174` and
-/// the unchanged-URL refresh tests.
+/// the unchanged-URL refresh tests. Wave 176
+/// batch B: the byte judges read an
+/// ends-in-a-number host (`93.184.216.10.5`,
+/// `example.123`, `example.0x10`, the
+/// fullwidth-digit spelling) and a control/DEL/
+/// bidi-carrying host as plain domains, while the
+/// WHATWG parser here rejects both, so a publish
+/// reduced to them overwrote the mirror/watchdog
+/// last-good bytes with a feed this judgment states
+/// nothing (plant); the byte judges now reject the
+/// same spellings (a double trailing dot stays a
+/// domain, as it parses here). Pinned by
+/// `ends_in_number_and_control_hosts_state_nothing_wave176`.
 fn stated_legacy_provider(provider: &CatalogProvider, registry: &Registry) -> bool {
     stated_provider_id(&provider.id)
         && provider.models.iter().any(|m| usable_model_id(&m.id))

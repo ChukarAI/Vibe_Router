@@ -1730,6 +1730,107 @@ async fn unregistrable_collection_judged_wave174() {
 }
 
 #[tokio::test]
+async fn ends_in_number_and_control_hosts_state_nothing_wave176() {
+    // Wave 176 batch B: the wave-174 unregistrable
+    // shape, two host spellings over. A host ending
+    // in a number is an IPv4 address to the WHATWG
+    // parser or it is nothing: "93.184.216.10.5",
+    // "example.123", "example.0x10", and the
+    // fullwidth-digit spelling (IDNA maps it to
+    // ASCII digits) are unparseable, and a host
+    // carrying a C0/C1 control, DEL, or bidi format
+    // character (raw or percent-decoded) is an IDNA
+    // error. The Router already stated such entries
+    // nothing; the deploy mirror/watchdog byte judges
+    // read them as plain domains, so a publish
+    // reduced to them passed there, served, and
+    // overwrote the last-good bytes the Router could
+    // never apply (plant). Both judges now reject
+    // the same spellings; this pins the Router side
+    // so widening either judge reopens the poison
+    // loudly. A double trailing dot is a domain
+    // again in WHATWG ("example.123.." parses) and
+    // stays stated, pinned below.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub",
+                 "base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]},
+                {"id":"otherpub",
+                 "base_url":"https://93.184.216.11/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("catpub").is_some());
+
+    for base_url in [
+        "https://93.184.216.10.5/v1/chat/completions",
+        "https://example.123/v1/chat/completions",
+        "https://example.0x10/v1/chat/completions",
+        "https://example.\u{ff11}\u{ff12}\u{ff13}/v1/chat/completions",
+        "https://api\u{1}.example.com/v1/chat/completions",
+        "https://api\u{7f}.example.com/v1/chat/completions",
+        "https://api\u{202e}.example.com/v1/chat/completions",
+        "https://%01api.example.com/v1/chat/completions",
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": [
+                    {"id":"ghostpub","base_url":base_url,
+                     "models":[{"id":"m1"}]}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("catpub").is_some() && registry.provider("otherpub").is_some(),
+            "unparseable-host base_url {base_url:?} keeps last-good"
+        );
+        assert!(registry.provider("ghostpub").is_none());
+    }
+
+    // Whole feed reduced to such entries: states
+    // nothing, errors for fast-retry, last-good
+    // stands.
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"ghostpub",
+             "base_url":"https://93.184.216.10.5/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ],
+        "keyless_endpoints": [
+            {"name":"Ghost API","base_url":"https://example.123/v1",
+             "models":["ghost-model"]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    assert!(
+        sync_remote_catalog(
+            &reqwest::Client::new(),
+            &registry,
+            &mock.url(),
+            &mut tracked
+        )
+        .await
+        .is_err(),
+        "ends-in-a-number-only feed states nothing"
+    );
+    assert!(registry.provider("catpub").is_some(), "last-good kept");
+}
+
+#[tokio::test]
 async fn provider_models_overlay_applies_to_catalog_owned_openrouter_wave175() {
     // Wave 175 batch B: the provider_models overlay
     // judged OpenRouter persistence before the
