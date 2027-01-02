@@ -1898,14 +1898,24 @@ if isinstance(usage, dict):
         return value if type(value) is int and value >= 0 else None
     _det = usage.get("prompt_tokens_details")
     _det = _det if isinstance(_det, dict) else {}
+    # Wave 179 batch C (proof.sh twin): the
+    # cache figure read one details spelling
+    # only, so a read in the twin spelling
+    # beside a creation in the first summed
+    # past the prompt unread; judge the
+    # effective figure (per-side max).
+    _idet = usage.get("input_tokens_details")
+    _idet = _idet if isinstance(_idet, dict) else {}
     _read = max([v for v in (
         _count(usage.get("cache_read_input_tokens")),
-        _count(_det.get("cached_tokens"))) if v is not None],
-        default=None)
+        _count(_det.get("cached_tokens")),
+        _count(_idet.get("cached_tokens")))
+        if v is not None], default=None)
     _creation = max([v for v in (
         _count(usage.get("cache_creation_input_tokens")),
         _count(usage.get("cache_write_tokens")),
-        _count(_det.get("cache_write_tokens")))
+        _count(_det.get("cache_write_tokens")),
+        _count(_idet.get("cache_write_tokens")))
         if v is not None], default=None)
     for _value in (usage.get("cache_read_input_tokens"),
                    usage.get("cache_creation_input_tokens"),
@@ -1918,8 +1928,6 @@ if isinstance(usage, dict):
     _cdet = _cdet if isinstance(_cdet, dict) else {}
     # Wave 178 batch C (proof.sh twin): the twin
     # details spellings state one breakdown.
-    _idet = usage.get("input_tokens_details")
-    _idet = _idet if isinstance(_idet, dict) else {}
     _odet = usage.get("output_tokens_details")
     _odet = _odet if isinstance(_odet, dict) else {}
     for _d in (_det, _cdet, _idet, _odet):
@@ -1992,6 +2000,12 @@ assert resp.get("id") is None or (
     and (not isinstance(choice.get("message"), dict)
          or choice["message"].get("id")
          != resp.get("id"))), resp
+# Wave 179 batch C (proof.sh twin): a choice
+# and its message sharing one nested id
+# completed the demo the same way.
+assert choice.get("id") is None or \
+    not isinstance(choice.get("message"), dict) or \
+    choice["message"].get("id") != choice.get("id"), resp
 assert "index" not in choice or choice["index"] is not None, resp
 assert choice.get("index") is None or (
     type(choice.get("index")) is int and choice.get("index") >= 0), resp
@@ -2493,14 +2507,23 @@ for event_type, payload in events:
                 and value >= 0 else None
         _det = usage.get("prompt_tokens_details")
         _det = _det if isinstance(_det, dict) else {}
+        # Wave 179 batch C (proof.sh twin): the
+        # cache figure read one details
+        # spelling only (the chat twin above);
+        # judge the effective figure.
+        _idet = usage.get("input_tokens_details")
+        _idet = _idet if isinstance(_idet, dict) \
+            else {}
         _read = max([v for v in (
             _count(usage.get("cache_read_input_tokens")),
-            _count(_det.get("cached_tokens")))
+            _count(_det.get("cached_tokens")),
+            _count(_idet.get("cached_tokens")))
             if v is not None], default=None)
         _creation = max([v for v in (
             _count(usage.get("cache_creation_input_tokens")),
             _count(usage.get("cache_write_tokens")),
-            _count(_det.get("cache_write_tokens")))
+            _count(_det.get("cache_write_tokens")),
+            _count(_idet.get("cache_write_tokens")))
             if v is not None], default=None)
         for _value in (usage.get("cache_read_input_tokens"),
                        usage.get("cache_creation_input_tokens"),
@@ -2515,8 +2538,6 @@ for event_type, payload in events:
         # Wave 178 batch C (proof.sh twin): the
         # twin details spellings state one
         # breakdown.
-        _idet = usage.get("input_tokens_details")
-        _idet = _idet if isinstance(_idet, dict) else {}
         _odet = usage.get("output_tokens_details")
         _odet = _odet if isinstance(_odet, dict) else {}
         for _d in (_det, _cdet, _idet, _odet):
@@ -2573,6 +2594,14 @@ for event_type, payload in events:
                                 dict)
                  or choice["delta"].get("id")
                  != frame.get("id"))), frame
+        # Wave 179 batch C (proof.sh twin): a
+        # frame choice and its delta sharing
+        # one nested id completed the demo.
+        assert choice.get("id") is None or \
+            not isinstance(choice.get("delta"),
+                           dict) or \
+            choice["delta"].get("id") != \
+            choice.get("id"), frame
         # Wave 144 batch C (proof.sh twin): the
         # internal _vibe_finish_locked marker and
         # unrequested logprobs beside the exact
@@ -2773,6 +2802,15 @@ assert resp.get("id") is None or all(
     not isinstance(b, dict)
     or b.get("id") != resp.get("id")
     for b in resp.get("content", [])), resp
+# Wave 179 batch C (proof.sh twin): two
+# blocks sharing one nested id completed
+# the demo; distinct block ids stay honest.
+_block_ids = [b.get("id")
+              for b in resp.get("content", [])
+              if isinstance(b, dict)
+              and b.get("id") is not None]
+assert len(set(map(repr, _block_ids))) == \
+    len(_block_ids), resp
 assert all(isinstance(b, dict) and b.get("type") in (
                "text", "thinking", "redacted_thinking")
            and not b.get("error")

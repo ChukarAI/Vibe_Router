@@ -2027,6 +2027,19 @@ if isinstance(choices, list):
                     and choice["message"].get("id")
                     == d.get("id"))):
             sys.exit(1)
+        # Wave 179 batch C: wave 178 judged the
+        # nested id against the top-level id
+        # only, so a choice and its message
+        # sharing one nested id (neither the
+        # completion id) scored 9/9; one
+        # identity names one object, distinct
+        # nested ids stay honest.
+        if choice.get("id") is not None and \
+                isinstance(choice.get("message"),
+                           dict) and \
+                choice["message"].get("id") == \
+                choice.get("id"):
+            sys.exit(1)
         message = choice.get("message")
         if isinstance(message, dict) and (
                 message.get("tool_calls")
@@ -3217,6 +3230,18 @@ else:
                     sys.exit(1)
     content = d.get("content")
     if isinstance(content, list):
+        # Wave 179 batch C: wave 178 judged a
+        # block restating the top-level id, but
+        # two blocks sharing one nested id
+        # scored 9/9 (the responses duplicate
+        # item twin); distinct block ids stay
+        # honest.
+        _block_ids = [b.get("id") for b in content
+                      if isinstance(b, dict)
+                      and b.get("id") is not None]
+        if len(set(map(repr, _block_ids))) != \
+                len(_block_ids):
+            sys.exit(1)
         for block in content:
             if not isinstance(block, dict):
                 continue
@@ -5416,6 +5441,15 @@ def dispatch():
                                dict)
                     and choice["delta"].get("id")
                     == frame.get("id"))):
+            error = True
+        # Wave 179 batch C (chat twin): a frame
+        # choice and its delta sharing one
+        # nested id scored 9/9 the same way.
+        if choice.get("id") is not None and \
+                isinstance(choice.get("delta"),
+                           dict) and \
+                choice["delta"].get("id") == \
+                choice.get("id"):
             error = True
         # Wave 176 batch C (chat twin): a frame
         # choice stating a stop_sequence the
