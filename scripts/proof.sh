@@ -1947,6 +1947,76 @@ normalized_ok() { # $1 = chat|responses|messages, body in $BODY
   esac
 }
 
+# Wave 175 batch C: the proof presents no tools,
+# no search, and no image/audio input (json_body
+# above states a text prompt and a token cap
+# only), yet a completion stating a tool call
+# beside the OK text (finish tool_calls), a
+# responses function_call item, a messages
+# tool_use / server_tool_use block with a
+# server_tool_use count of 999999, a messages
+# text block carrying search citations, a stream
+# tool delta, and chat usage stating 500000
+# image/audio tokens all scored 9/9: every judge
+# checked the call's shape and its ending label
+# met it, but no judge asked whether this
+# request ever earned a call (the logprobs
+# precedent, waves 144/165: a figure the proof
+# never requested is not a clean answer). Empty
+# spellings stay honest (tool_calls [],
+# annotations/citations [], zero modality or
+# server-tool counts), as do thinking/reasoning
+# blocks, which a text request does earn.
+unearned_ok() { # chat body on stdin
+  python3 -c '
+import json, sys
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj: raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+try:
+    d = json.load(sys.stdin, object_pairs_hook=strict_object)
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.exit(1)
+choices = d.get("choices")
+if isinstance(choices, list):
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        finish = choice.get("finish_reason")
+        if isinstance(finish, str) and \
+                finish.strip().lower() in (
+                "tool_calls", "function_call"):
+            sys.exit(1)
+        message = choice.get("message")
+        if isinstance(message, dict) and (
+                message.get("tool_calls")
+                or message.get("function_call")
+                or message.get("annotations")
+                or message.get("audio")):
+            sys.exit(1)
+usage = d.get("usage")
+if isinstance(usage, dict):
+    for key in ("audio_tokens", "image_tokens"):
+        value = usage.get(key)
+        if value not in (None, 0):
+            sys.exit(1)
+    for det_key in ("prompt_tokens_details",
+                    "completion_tokens_details",
+                    "input_tokens_details",
+                    "output_tokens_details"):
+        det = usage.get(det_key)
+        if isinstance(det, dict):
+            for key in ("audio_tokens", "image_tokens"):
+                if det.get(key) not in (None, 0):
+                    sys.exit(1)
+'
+}
+
 # Chat/stream usage relations (wave 145 batch C):
 # wave 144 closed the terminal labels and left the
 # usage object judged figure by figure, so a hostile
@@ -2822,6 +2892,16 @@ if sys.argv[1] == "responses":
             # converter constructs exactly four item
             # shapes; each states its own vocabulary.
             itype = item.get("type")
+            # Wave 175 batch C: the proof presents
+            # no tools/search/code, yet a
+            # function_call item beside the message
+            # scored 9/9 (the chat tool twin in
+            # unearned_ok). Only the message and
+            # reasoning items a text request earns
+            # state here; every call item is a
+            # figure no step earns.
+            if itype not in ("message", "reasoning"):
+                sys.exit(1)
             # Wave 162 batch C: the constructed
             # item identity stated null (id / type /
             # status / role / content on the message
@@ -2937,6 +3017,17 @@ else:
     # null on this surface.
     if "usage" in d and d["usage"] is None:
         sys.exit(1)
+    # Wave 175 batch C: the proof presents no
+    # tools/search, yet a tool_use ending/block,
+    # a server_tool_use block counting 999999
+    # searches, and search citations on the text
+    # block scored 9/9 (the chat tool twin).
+    # Only text/thinking blocks state here;
+    # empty citations and zero server-tool
+    # counts stay honest.
+    if isinstance(d.get("stop_reason"), str) and \
+            d["stop_reason"].strip().lower() == "tool_use":
+        sys.exit(1)
     if isinstance(usage, dict):
         for _key in ("service_tier", "server_tool_use",
                      "cache_creation"):
@@ -3029,6 +3120,12 @@ else:
         for block in content:
             if not isinstance(block, dict):
                 continue
+            if block.get("type") not in (
+                    "text", "thinking",
+                    "redacted_thinking"):
+                sys.exit(1)
+            if block.get("citations"):
+                sys.exit(1)
             if block.get("type") == "text" \
                     and not set(block) <= {
                         "type", "text", "citations"}:
@@ -4441,9 +4538,9 @@ if [ "$STATUS" = 200 ]; then
   context_fit_ok "$COMP_SIDE_PROMPT" "$COMP_SIDE_COMPLETION" || COST_OK=0
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
-  if has_text "$CONTENT" && [ -n "$SERVED" ] && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | chat_usage_ok && served_in_catalog && headers_ok application/json chat "$(printf '%s' "$BODY" | wc -c)" && normalized_ok chat; then
+  if has_text "$CONTENT" && [ -n "$SERVED" ] && [ "$COST_OK" = 1 ] && printf '%s' "$BODY" | chat_usage_ok && printf '%s' "$BODY" | unearned_ok && served_in_catalog && headers_ok application/json chat "$(printf '%s' "$BODY" | wc -c)" && normalized_ok chat; then
     pass "completion 200 with content"
-  elif has_text "$CONTENT" && { ! headers_ok application/json chat "$(printf '%s' "$BODY" | wc -c)" || [ "$COST_OK" = 0 ] || ! normalized_ok chat || ! printf '%s' "$BODY" | chat_usage_ok || ! served_in_catalog; }; then
+  elif has_text "$CONTENT" && { ! headers_ok application/json chat "$(printf '%s' "$BODY" | wc -c)" || [ "$COST_OK" = 0 ] || ! normalized_ok chat || ! printf '%s' "$BODY" | chat_usage_ok || ! printf '%s' "$BODY" | unearned_ok || ! served_in_catalog; }; then
     fail "completion 200 carried malformed stated headers"
   elif has_text "$CONTENT"; then
     fail "completion 200 carried no x-vibe-router-provider header"
@@ -5234,7 +5331,12 @@ def dispatch():
                              or isinstance(function.get("arguments"), str))
                     ):
                         error = True
+            # Wave 175 batch C: the stream request
+            # presents no tools, yet a tool delta
+            # beside the OK text scored 9/9 (the
+            # chat tool twin in unearned_ok).
             if delta.get("tool_calls") or delta.get("function_call"):
+                error = True
                 tool_indexes.add(
                     index if type(index) is int else position)
             if isinstance(delta.get("content"), str):
@@ -5250,7 +5352,7 @@ def dispatch():
         # as a clean finish; only the clean labels
         # this surface emits terminate cleanly.
         if isinstance(reason, str) and reason.strip().lower() in (
-            "stop", "tool_calls", "function_call",
+            "stop",
         ):
             # Wave 144 batch C: a tool_calls /
             # function_call finish beside no tool

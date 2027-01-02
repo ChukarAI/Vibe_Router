@@ -1900,6 +1900,14 @@ if isinstance(usage, dict):
     _cdet = _cdet if isinstance(_cdet, dict) else {}
     for _d in (_det, _cdet):
         assert _d.get("audio_tokens") in (None, 0), resp
+    # Wave 175 batch C (proof.sh twin): the beats
+    # present text only, yet usage stating image/
+    # audio tokens (details leaf or top-level)
+    # completed the demo beside the exact text.
+    for _key in ("audio_tokens", "image_tokens"):
+        assert usage.get(_key) in (None, 0), resp
+        for _d in (_det, _cdet):
+            assert _d.get(_key) in (None, 0), resp
     for _key in ("accepted_prediction_tokens",
                  "rejected_prediction_tokens"):
         assert _cdet.get(_key) in (None, 0), resp
@@ -1938,7 +1946,7 @@ finish = choice.get("finish_reason")
 # ("banana") beside the exact content completed
 # the demo; only clean terminal labels count.
 assert isinstance(finish, str) and finish.strip().lower() in (
-    "stop", "tool_calls", "function_call"), resp
+    "stop",), resp
 # Wave 144 batch C (proof.sh twin): the internal
 # _vibe_finish_locked marker (stripped on every
 # client-bound body/frame), logprobs no beat
@@ -1951,9 +1959,16 @@ message = choice["message"]
 # of wave 144 - a stop finish beside a stated
 # tool call completed the demo; the router
 # promotes that ending to tool_calls.
-assert (finish.strip().lower() == "stop") != bool(
-    message.get("tool_calls")
-    or message.get("function_call")), resp
+# Wave 175 batch C (proof.sh twin): no beat
+# presents tools or search, yet a tool call (or
+# search annotations) beside the exact text
+# completed the demo; only the stop ending a
+# text beat earns states here. Empty spellings
+# stay honest.
+assert not (message.get("tool_calls")
+            or message.get("function_call")
+            or message.get("annotations")
+            or message.get("audio")), resp
 # Wave 125 batch C: a user-role echo beside the
 # exact expected content completed the demo.
 assert message.get("role") == "assistant", resp
@@ -2001,17 +2016,18 @@ for other in resp["choices"][1:]:
     other_finish = other.get("finish_reason")
     assert isinstance(other_finish, str) \
         and other_finish.strip().lower() in (
-            "stop", "tool_calls", "function_call"), resp
+            "stop",), resp
     assert other.get("index") is None or (
         type(other.get("index")) is int
         and other.get("index") >= 0), resp
     assert other.get("_vibe_finish_locked") is None, resp
     assert other.get("logprobs") is None, resp
     other_message = other.get("message")
-    assert (other_finish.strip().lower() == "stop") != bool(
-        isinstance(other_message, dict)
-        and (other_message.get("tool_calls")
-             or other_message.get("function_call"))), resp
+    assert not (isinstance(other_message, dict)
+                and (other_message.get("tool_calls")
+                     or other_message.get("function_call")
+                     or other_message.get("annotations")
+                     or other_message.get("audio"))), resp
     assert isinstance(other_message, dict) \
         and other_message.get("role") == "assistant" \
         and (other_message.get("content") is None
@@ -2446,7 +2462,7 @@ for event_type, payload in events:
         finish = choice.get("finish_reason")
         assert finish is None or (
             isinstance(finish, str) and finish.strip().lower() in (
-                "stop", "tool_calls", "function_call")), frame
+                "stop",)), frame
         delta = choice.get("delta", {})
         assert isinstance(delta, dict), frame
         # Wave 165 batch C (proof.sh twin): a stream
@@ -2475,6 +2491,12 @@ for event_type, payload in events:
         # `or ""` and completed the demo.
         assert delta.get("content") is None \
             or isinstance(delta.get("content"), str), frame
+        # Wave 175 batch C (proof.sh twin): the
+        # stream beat presents no tools, yet a
+        # tool delta beside the exact text
+        # completed the demo.
+        assert not (delta.get("tool_calls")
+                    or delta.get("function_call")), frame
         if delta.get("tool_calls") or delta.get("function_call"):
             tool_indexes.add(
                 choice["index"]
@@ -2581,17 +2603,20 @@ stop = resp.get("stop_reason")
 # demo; only clean stop labels, no error block.
 assert stop is None or (
     isinstance(stop, str) and stop.strip().lower() in (
-        "end_turn", "stop_sequence", "tool_use")), resp
+        "end_turn", "stop_sequence")), resp
 # Wave 132 batch C: an invented content block type
 # beside the expected text completed the demo.
+# Wave 175 batch C (proof.sh twin): the beat
+# presents no tools/search, yet a tool_use /
+# server_tool_use block and search citations
+# beside the exact text completed the demo;
+# only text/thinking blocks state here, empty
+# citations stay honest.
+assert all(not isinstance(b, dict)
+           or not b.get("citations")
+           for b in resp.get("content", [])), resp
 assert all(isinstance(b, dict) and b.get("type") in (
-               "text", "thinking", "redacted_thinking", "tool_use",
-               "server_tool_use", "web_search_tool_result",
-               "web_fetch_tool_result", "code_execution_tool_result",
-               "bash_code_execution_tool_result",
-               "text_editor_code_execution_tool_result",
-               "tool_search_tool_result", "mcp_tool_use",
-               "mcp_tool_result", "container_upload", "compaction")
+               "text", "thinking", "redacted_thinking")
            and not b.get("error")
            and (b.get("type") != "text"
                 or isinstance(b.get("text"), str))

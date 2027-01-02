@@ -27203,6 +27203,398 @@ else:
     }
 
     #[test]
+    fn first_touch_wave175_proof_unearned_tool_outcomes() {
+        // Wave 175 batch C: the proof/demo requests
+        // present no tools, no search, and no
+        // image/audio input, yet a chat tool call
+        // beside the OK text, a responses
+        // function_call item, a messages tool_use
+        // or server_tool_use block (count 999999),
+        // search citations on the messages text
+        // block, a stream tool delta, and chat
+        // usage stating 500000 image/audio tokens
+        // all scored 9/9: shape and ending labels
+        // were judged, never whether this request
+        // earned a call (the logprobs precedent).
+        // Empty spellings (tool_calls [],
+        // citations [], zero modality/server-tool
+        // counts) and a reasoning item still pass.
+        // Honest-unknown left tolerated: a cache
+        // subset beside a catalog stating no
+        // context can pass the priced floor (cache
+        // rates unstated, wave-174 residual), a
+        // details text+cached sum past the prompt
+        // (overlap unstated), one body id restated
+        // across surfaces, and service_tier
+        // differing across separate requests.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave175");
+        let tmp = dir.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let curl = bin.join("curl");
+        std::fs::write(
+            &curl,
+            r##"#!/usr/bin/env python3
+import os, sys, time, json, copy
+args = sys.argv[1:]
+hdrs = body = outfile = wfmt = ""
+url = ""; prev = ""
+for a in args:
+    if prev == "-D": hdrs = a
+    elif prev == "-d": body = a
+    elif prev == "-o": outfile = a
+    elif prev == "-w": wfmt = a
+    prev = a; url = a
+sys.stdin.read()
+mode = os.environ.get("PROBE_MODE", "honest")
+now = int(time.time()); start = now - 7200
+def role(cls, **kw):
+    d = {"model":"m","status":"ready","class":cls,"context_window":128000,
+         "context_window_defaulted":False,"readiness":{"basis":"observed_success"}}
+    d.update(kw); return d
+assign = {"roles":{"boss":role("flagship"),
+                   "code":role("coder", recommended_ticket_size="M"),
+                   "debug":role("fast"),"chat":role("fast")}}
+def entry(i):
+    return {"id":i,"object":"model","tier":"strong","latency_p50_ms":1,
+            "context_length":128000,"max_output":4096,"free":False,
+            "price_micros":{"prompt":1000000,"completion":2000000}}
+models = {"object":"list","data":[entry("m"), entry("stub/m")]}
+def usage(p=5,c=1,cost=7):
+    return {"prompt_tokens":p,"completion_tokens":c,"total_tokens":p+c,
+            "cost_micros":cost,"cost":cost/1e6}
+completion = {"id":"chatcmpl-1","object":"chat.completion","created":now,
+  "model":"m","choices":[{"index":0,"message":{"role":"assistant",
+  "content":"OK"},"finish_reason":"stop"}],"usage":usage()}
+responses = {"id":"resp_1","object":"response","created_at":now,
+  "completed_at":now,"model":"m","status":"completed",
+  "incomplete_details":None,
+  "output":[{"id":"msg_0","type":"message","role":"assistant",
+             "status":"completed","content":[{"type":"output_text",
+             "text":"OK","annotations":[],"logprobs":[]}]}],
+  "output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,
+  "total_tokens":6,"cost_micros":7,"cost":0.000007}}
+messages = {"id":"msg_1","type":"message","role":"assistant","model":"m",
+  "stop_reason":"end_turn","stop_sequence":None,
+  "content":[{"type":"text","text":"OK"}],
+  "usage":{"input_tokens":5,"output_tokens":1,"cost_micros":7,
+           "cost":0.000007}}
+health_live = {"status":"ok"}
+health_ready = {"status":"ok","started_at_unix":start}
+urow = {"request_id":"req-1","status":200,"error_code":None,
+        "requested_model":"m","served_model":"stub/m","operation":"chat",
+        "provider":"stub","prompt_tokens":5,"completion_tokens":1,
+        "cost_micros":7}
+usage_body = {"rows":[urow]}
+stream_frame = {"id":"chatcmpl-2","object":"chat.completion.chunk",
+  "created":now,"model":"m","choices":[{"index":0,"delta":
+  {"role":"assistant","content":"OK"},"finish_reason":"stop"}],
+  "usage":usage()}
+def frames(*fs):
+    return "".join(f"data: {json.dumps(f)}\n\n" for f in fs) \
+        + "data: [DONE]\n\n"
+def fr(content, finish=None, use=None):
+    f = copy.deepcopy(stream_frame)
+    f["choices"][0]["delta"]["content"] = content
+    f["choices"][0]["finish_reason"] = finish
+    if use is None: f.pop("usage", None)
+    else: f["usage"] = use
+    return f
+stream_out = None
+if mode == "honest_empty":
+    completion["choices"][0]["message"]["tool_calls"] = []
+    completion["choices"][0]["message"]["annotations"] = []
+    completion["usage"]["prompt_tokens_details"] = \
+        {"image_tokens":0,"audio_tokens":0}
+    messages["content"][0]["citations"] = []
+    messages["usage"]["server_tool_use"] = {"web_search_requests":0}
+    responses["output"].append(
+        {"id":"rs_1","type":"reasoning","summary":[]})
+elif mode == "chat_tool":
+    completion["choices"][0]["finish_reason"] = "tool_calls"
+    completion["choices"][0]["message"]["tool_calls"] = [
+        {"id":"call_1","type":"function",
+         "function":{"name":"banana","arguments":"{}"}}]
+elif mode == "chat_modality":
+    completion["usage"]["prompt_tokens_details"] = \
+        {"image_tokens":500000}
+    completion["usage"]["audio_tokens"] = 500000
+elif mode == "resp_tool":
+    responses["output"].append(
+        {"id":"fc_1","type":"function_call","call_id":"call_1",
+         "name":"banana","arguments":"{}","status":"completed"})
+elif mode == "msg_tool":
+    messages["stop_reason"] = "tool_use"
+    messages["content"].append(
+        {"type":"tool_use","id":"toolu_1","name":"banana","input":{}})
+elif mode == "msg_server_tool":
+    messages["content"].append(
+        {"type":"server_tool_use","id":"srv_1",
+         "name":"web_search","input":{"query":"x"}})
+    messages["usage"]["server_tool_use"] = \
+        {"web_search_requests":999999}
+elif mode == "msg_citations":
+    messages["content"][0]["citations"] = [
+        {"type":"web_search_result_location",
+         "url":"https://example.com","title":"x","cited_text":"OK"}]
+elif mode == "stream_tool":
+    f = fr("OK", "tool_calls", use=usage())
+    f["choices"][0]["delta"]["tool_calls"] = [
+        {"index":0,"id":"call_1","type":"function",
+         "function":{"name":"banana","arguments":"{}"}}]
+    stream_out = frames(f)
+surface = "plain"; rid = "req-0"
+if url.endswith("/v1/responses"): surface,rid = "responses","req-2"
+elif url.endswith("/v1/messages"): surface,rid = "messages","req-3"
+elif url.endswith("/v1/chat/completions"):
+    if '"stream": true' in body: surface,rid = "stream","req-4"
+    else: surface,rid = "chat","req-1"
+elif "/health/" in url: surface = "health"
+ctype = "text/event-stream" if surface == "stream" else "application/json"
+extra = ""
+if surface in ("chat","responses","messages","stream"):
+    extra = ("x-vibe-router-served-model: stub/m\r\n"
+             "x-vr-served-model: stub/m\r\n"
+             "x-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\n"
+             "x-vibe-router-cache: MISS\r\nx-vr-cache: MISS\r\n"
+             "x-vibe-router-latency-ms: 1\r\nx-vr-latency-ms: 1\r\n")
+    if surface != "stream":
+        extra += ("x-vibe-router-cost-micros: 7\r\n"
+                  "x-vr-cost-micros: 7\r\n")
+if hdrs:
+    with open(hdrs,"w") as f:
+        f.write(f"HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\n"
+                f"x-vibe-request-id: {rid}\r\nx-request-id: {rid}\r\n"
+                f"x-vibe-router-provider: stub\r\n"
+                f"x-vr-provider: stub\r\n{extra}\r\n")
+if url.endswith("/health/live"): out = json.dumps(health_live)
+elif url.endswith("/health/ready"): out = json.dumps(health_ready)
+elif url.endswith("/v1/assignment"): out = json.dumps(assign)
+elif url.endswith("/v1/models"): out = json.dumps(models)
+elif url.endswith("/v1/responses"): out = json.dumps(responses)
+elif url.endswith("/v1/messages"): out = json.dumps(messages)
+elif "/api/usage/recent" in url: out = json.dumps(usage_body)
+elif url.endswith("/v1/chat/completions"):
+    if '"stream": true' in body:
+        out = stream_out if stream_out is not None else frames(stream_frame)
+    else: out = json.dumps(completion)
+else: out = "{}"
+status_out = "200 0.001" if "time_total" in wfmt else "200"
+if outfile:
+    with open(outfile,"w") as f: f.write(out)
+    sys.stdout.write(status_out)
+else:
+    sys.stdout.write(out + "\n" + status_out)"##,
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROBE_MODE", mode)
+                .env("TMPDIR", &tmp)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        for mode in ["honest", "honest_empty"] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                ok && text.contains("9 pass, 0 fail"),
+                "{mode} proof still passes 9/9: {text}"
+            );
+        }
+        for (mode, step) in [
+            ("chat_tool", "FAIL completion"),
+            ("chat_modality", "FAIL completion"),
+            ("resp_tool", "FAIL responses"),
+            ("msg_tool", "FAIL messages"),
+            ("msg_server_tool", "FAIL messages"),
+            ("msg_citations", "FAIL messages"),
+            ("stream_tool", "FAIL stream"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(step),
+                "{mode} must fail its step ({step}): {text}"
+            );
+        }
+        // Demo twin (static shape; the demo actual
+        // run is the live check): no beat presents
+        // tools/search, so the chat/stream/messages
+        // judges state the stop ending only.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.matches("Wave 175 batch C").count() >= 4,
+            "demo beats judge unearned tool outcomes"
+        );
+        // Installer: mirror/file bases still
+        // download, the v0.1.0 GitHub base refuses
+        // by name pre-download in its port/userinfo/
+        // percent spellings, and a tampered
+        // checksum on a file mirror refuses while
+        // the honest archive installs.
+        let ibin = dir.join("ibin");
+        std::fs::create_dir_all(&ibin).unwrap();
+        let log = dir.join("curl-calls.log");
+        let fake = format!(
+            "#!/bin/sh\necho \"curl $*\" >> {}\nexit 22\n",
+            log.display()
+        );
+        let icurl = ibin.join("curl");
+        std::fs::write(&icurl, fake).unwrap();
+        std::fs::set_permissions(&icurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_installer = |base: &str, fake_curl: bool| {
+            std::fs::remove_file(&log).ok();
+            let path = if fake_curl {
+                format!(
+                    "{}:{}",
+                    ibin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                )
+            } else {
+                std::env::var("PATH").unwrap_or_default()
+            };
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env("PATH", path)
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env("TMPDIR", &tmp)
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                log.exists(),
+            )
+        };
+        for base in ["https://mirror.example/dist", "file:///tmp/dist"] {
+            let (_, text, downloaded) = run_installer(base, true);
+            assert!(
+                downloaded && !text.contains("predates the installer assets"),
+                "mirror base {base} still installs: {text}"
+            );
+        }
+        for base in [
+            "https://github.com:443/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://user@github.com/ChukarAI/Vibe_Router/releases/download/v0.1.0",
+            "https://github.com/ChukarAI/Vibe_Router/releases/download/%76%30%2E%31%2E%30",
+        ] {
+            let (_, text, downloaded) = run_installer(base, true);
+            assert!(
+                text.contains("v0.1.0 predates the installer assets") && !downloaded,
+                "v0.1.0 base {base} must refuse by name: {text}"
+            );
+        }
+        // File-mirror checksum: honest installs,
+        // tampered digest refuses, nothing staged.
+        let uname = |arg: &str| {
+            let out = std::process::Command::new("uname")
+                .arg(arg)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let target = match (uname("-s").as_str(), uname("-m").as_str()) {
+            ("Linux", "x86_64") => "x86_64-unknown-linux-gnu",
+            ("Linux", "aarch64") => "aarch64-unknown-linux-gnu",
+            ("Darwin", "arm64") => "aarch64-apple-darwin",
+            ("Darwin", "x86_64") => "x86_64-apple-darwin",
+            _ => "",
+        };
+        if !target.is_empty() {
+            let dist = dir.join("dist");
+            std::fs::create_dir_all(&dist).unwrap();
+            let build = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(
+                    "import hashlib, io, sys, tarfile\n\
+                     dist, target = sys.argv[1], sys.argv[2]\n\
+                     name = f'vibe-router-1.0.0-{target}'\n\
+                     body = b'#!/bin/sh\\necho \"vibe-router 1.0.0\"\\n'\n\
+                     buf = io.BytesIO()\n\
+                     with tarfile.open(fileobj=buf, mode='w:gz') as tar:\n\
+                     \x20   info = tarfile.TarInfo(f'{name}/vibe-router')\n\
+                     \x20   info.size = len(body); info.mode = 0o755\n\
+                     \x20   tar.addfile(info, io.BytesIO(body))\n\
+                     data = buf.getvalue()\n\
+                     open(f'{dist}/{name}.tar.gz','wb').write(data)\n\
+                     digest = hashlib.sha256(data).hexdigest()\n\
+                     open(f'{dist}/checksums.txt','w').write(f'{digest}  {name}.tar.gz\\n')\n",
+                )
+                .arg(&dist)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(build.status.success(), "mirror build: {build:?}");
+            let base = format!("file://{}", dist.display());
+            let (ok, text, _) = run_installer(&base, false);
+            assert!(
+                ok && text.contains("Installed:"),
+                "honest file mirror installs: {text}"
+            );
+            let sums = std::fs::read_to_string(dist.join("checksums.txt")).unwrap();
+            let tampered = format!("0{}", &sums[1..]);
+            std::fs::write(dist.join("checksums.txt"), tampered).unwrap();
+            std::fs::remove_dir_all(dir.join("inst")).ok();
+            let (ok, text, _) = run_installer(&base, false);
+            assert!(
+                !ok && text.contains("checksum mismatch") && !dir.join("inst/vibe-router").exists(),
+                "tampered checksum must refuse: {text}"
+            );
+        }
+        // README stranger pin: the demo-instance
+        // proof line it names is the proof this
+        // test judges, model argument included.
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert!(
+            readme.contains("VIBE_ROUTER_URL=http://127.0.0.1:20150 scripts/proof.sh demo"),
+            "README names the demo-instance proof line"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn docker_fresh_start_entrypoint_creates_open_default_config() {
         // Wave 80 batch C: the documented fresh Docker run
         // exited — the image passed an explicit
