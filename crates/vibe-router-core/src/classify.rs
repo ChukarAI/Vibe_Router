@@ -323,6 +323,26 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "lockout ends in ",
         "lifted in ",
         "lifted after ",
+        // Wave 180 batch A: the reinstated/
+        // reactivation and hold/penalty-expires/
+        // ends prose wait beside lifted (`account
+        // reinstated in 45 seconds`, `hold expires
+        // in 45 seconds`, `penalty ends in 45
+        // seconds` stated no wait where suspension
+        // expires-in states one; a bare expires-in
+        // stays no wait).
+        "reinstated in ",
+        "reinstated after ",
+        "reactivation in ",
+        "reactivation after ",
+        "hold expires in ",
+        "hold expires after ",
+        "hold ends in ",
+        "hold ends after ",
+        "penalty expires in ",
+        "penalty expires after ",
+        "penalty ends in ",
+        "penalty ends after ",
         "top up in ",
         "top up after ",
         "tops up in ",
@@ -1327,6 +1347,12 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "reactivates_after",
         "lifted_in",
         "lifted_after",
+        "reinstated_in",
+        "reinstated_after",
+        "reactivation_in",
+        "reactivation_after",
+        "unblocked_in",
+        "unblocked_after",
         "top_up_in",
         "top_up_after",
         "paused_for",
@@ -1676,6 +1702,16 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
             "reactivates_after",
             "lifted_in",
             "lifted_after",
+            // Wave 180 batch A: the reinstated/
+            // reactivation/unblocked wait bases
+            // beside lifted (`reinstated_in_seconds:
+            // 45` stated no wait in either reader).
+            "reinstated_in",
+            "reinstated_after",
+            "reactivation_in",
+            "reactivation_after",
+            "unblocked_in",
+            "unblocked_after",
             "top_up_in",
             "top_up_after",
             "paused_for",
@@ -4168,6 +4204,15 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
         && !lower.contains("percentage of")
         && !lower.contains("proportion of")
         && !lower.contains("share of")
+        // Wave 180 batch A: the slice/sliver and
+        // under-half partitive markers beside share
+        // (`a slice of accounts are suspended`,
+        // `less than half of accounts are
+        // suspended` booked the verdict on this
+        // healthy candidate).
+        && !lower.contains("slice of")
+        && !lower.contains("sliver of")
+        && !lower.contains("half")
         && !lower.contains("small number")
         && !lower.contains("small percentage")
         && !lower.contains("percent")
@@ -4973,7 +5018,15 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
                 | "fraction"
                 | "percentage"
                 | "proportion"
-                | "share",
+                | "share"
+                // Wave 180 batch A: the slice/sliver
+                // partitive beside share (`a slice of
+                // accounts are suspended`, `a sliver
+                // of accounts are suspended` booked
+                // the verdict on this healthy
+                // candidate).
+                | "slice"
+                | "sliver",
                 "of"
             ] | [
                 ..,
@@ -4998,7 +5051,9 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
                 | "fraction"
                 | "percentage"
                 | "proportion"
-                | "share",
+                | "share"
+                | "slice"
+                | "sliver",
                 "of",
                 "the" | "your"
             ]
@@ -5100,6 +5155,122 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
                     })
                 })
             }
+            // Wave 180 batch A: the the/adjective-
+            // minority, an-ordinal, numerator-fraction
+            // and under-half partitive beside a-
+            // minority-of (`the minority of accounts
+            // are suspended`, `a slim minority of
+            // accounts are suspended`, `an eighth of
+            // accounts are suspended`, `two fifths
+            // of accounts are suspended`, `less than
+            // half of accounts are suspended` booked
+            // the verdict on this healthy candidate;
+            // a majority, two thirds, and half keep
+            // theirs). The numerator fraction reads
+            // the stated share itself, so only a
+            // minority share states nothing.
+            || matches!(
+                tail_words,
+                [.., "the", "minority", "of"] | [.., "the", "minority", "of", "the" | "your"]
+            )
+            || matches!(
+                tail_words,
+                [
+                    ..,
+                    "a",
+                    "slim" | "small" | "tiny" | "narrow" | "large",
+                    "minority",
+                    "of"
+                ] | [
+                    ..,
+                    "a",
+                    "slim" | "small" | "tiny" | "narrow" | "large",
+                    "minority",
+                    "of",
+                    "the" | "your"
+                ]
+            )
+            || matches!(
+                tail_words,
+                [.., "an", "eighth" | "eleventh", "of"]
+                    | [.., "an", "eighth" | "eleventh", "of", "the" | "your"]
+            )
+            || {
+                let numerator = |word: &str| match word {
+                    "two" => Some(2),
+                    "three" => Some(3),
+                    "four" => Some(4),
+                    "five" => Some(5),
+                    "six" => Some(6),
+                    "seven" => Some(7),
+                    "eight" => Some(8),
+                    "nine" => Some(9),
+                    "ten" => Some(10),
+                    "eleven" => Some(11),
+                    _ => None,
+                };
+                let denominator = |word: &str| match word {
+                    "thirds" => Some(3),
+                    "quarters" => Some(4),
+                    "fifths" => Some(5),
+                    "sixths" => Some(6),
+                    "sevenths" => Some(7),
+                    "eighths" => Some(8),
+                    "ninths" => Some(9),
+                    "tenths" => Some(10),
+                    "elevenths" => Some(11),
+                    "twelfths" => Some(12),
+                    _ => None,
+                };
+                let share = |num: Option<&str>, den: Option<&str>| {
+                    matches!(
+                        (num.and_then(numerator), den.and_then(denominator)),
+                        (Some(n), Some(d)) if n * 2 < d
+                    )
+                };
+                let n = tail_words.len();
+                (n >= 3
+                    && tail_words[n - 1] == "of"
+                    && share(
+                        tail_words.get(n - 3).copied(),
+                        tail_words.get(n - 2).copied(),
+                    ))
+                    || (n >= 4
+                        && matches!(tail_words[n - 1], "the" | "your")
+                        && tail_words[n - 2] == "of"
+                        && share(
+                            tail_words.get(n - 4).copied(),
+                            tail_words.get(n - 3).copied(),
+                        ))
+            }
+            || matches!(
+                tail_words,
+                [
+                    ..,
+                    "less" | "fewer",
+                    "than",
+                    "half",
+                    "of"
+                ] | [
+                    ..,
+                    "less" | "fewer",
+                    "than",
+                    "half",
+                    "of",
+                    "the" | "your"
+                ] | [
+                    ..,
+                    "under" | "below" | "almost" | "nearly",
+                    "half",
+                    "of"
+                ] | [
+                    ..,
+                    "under" | "below" | "almost" | "nearly",
+                    "half",
+                    "of",
+                    "the" | "your"
+                ]
+            )
             || matches!(tail_words, [.., "half", "the"])
             || matches!(tail_words, [.., "half", "of", "the"])
             || matches!(tail_words, [.., "a", "couple"])
@@ -6568,6 +6739,14 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
             // verdict on the healthy account).
             "more",
             "anymore",
+            // Wave 180 batch A: the top-up-applied
+            // and penalty-removed/ended/expired
+            // revival verbs beside anymore; the pair
+            // clauses below judge their subjects.
+            "applied",
+            "removed",
+            "ended",
+            "expired",
         ]
         .iter()
         .any(|verb| tail.contains(verb))
@@ -6876,6 +7055,67 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
                         && matches!(words.get(i + 1), Some(&"resolved" | &"fixed")))
                     || (words.get(i) == Some(&"payment")
                     && matches!(words.get(i + 1), Some(&"received" | &"settled" | &"applied")))
+                    // Wave 180 batch A: the penalty-
+                    // subject revival beside payment-
+                    // applied (`account suspended but
+                    // restriction removed`, `but ban
+                    // lifted`, `but hold released`,
+                    // `but suspension ended` booked the
+                    // verdict on the healthy account
+                    // where but-suspension-lifted stated
+                    // nothing; but-restriction-not-
+                    // removed keeps its verdict, the
+                    // negated verb is no pair), and the
+                    // top-up-applied quota revival
+                    // beside credits-added (`quota
+                    // exceeded but top-up applied`
+                    // booked the pacing verdict; but
+                    // top-up-not-applied keeps it).
+                    || {
+                        // The bridge consumes a
+                        // suspension subject and an
+                        // expired state word alike, so
+                        // the pair may sit one or two
+                        // words back (`but suspension
+                        // expired` beside `but
+                        // restriction removed`).
+                        let pair_at = |at: usize| {
+                            matches!(
+                                words.get(at),
+                                Some(
+                                    &"suspension"
+                                        | &"restriction"
+                                        | &"ban"
+                                        | &"hold"
+                                        | &"freeze"
+                                        | &"lockout"
+                                        | &"block"
+                                        | &"penalty"
+                                        | &"sanction"
+                                )
+                            ) && matches!(
+                                words.get(at + 1),
+                                Some(
+                                    &"removed"
+                                        | &"lifted"
+                                        | &"released"
+                                        | &"ended"
+                                        | &"expired"
+                                        | &"withdrawn"
+                                        | &"cleared"
+                                )
+                            )
+                        };
+                        pair_at(i)
+                            || (i >= 1 && pair_at(i - 1))
+                            || (i >= 2 && pair_at(i - 2))
+                    }
+                    || (words.get(i) == Some(&"top")
+                        && words.get(i + 1) == Some(&"up")
+                        && matches!(
+                            words.get(i + 2),
+                            Some(&"applied" | &"added" | &"credited")
+                        ))
                     || (matches!(
                         words.get(i),
                         Some(&"balance" | &"invoice" | &"subscription")
@@ -10288,6 +10528,16 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                         | "reactivates_after"
                         | "lifted_in"
                         | "lifted_after"
+                        // Wave 180 batch A: the
+                        // reinstated/reactivation/
+                        // unblocked wait bases beside
+                        // lifted.
+                        | "reinstated_in"
+                        | "reinstated_after"
+                        | "reactivation_in"
+                        | "reactivation_after"
+                        | "unblocked_in"
+                        | "unblocked_after"
                         | "top_up_in"
                         | "top_up_after"
                         | "paused_for"
@@ -11689,9 +11939,28 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
         // {active: true}`, `suspension: {enabled:
         // true}` were dropped by both readers; a
         // false active states nothing).
+        // Wave 180 batch A: the nested hold/penalty/
+        // sanction/deactivation/exclusion/
+        // termination/disablement active container
+        // beside restriction/block (`hold: {active:
+        // true}`, `penalty: {status: active}` were
+        // dropped by both readers; a false active
+        // states nothing).
         if matches!(
             snake(key).as_str(),
-            "suspension" | "ban" | "restriction" | "block" | "lockout" | "freeze"
+            "suspension"
+                | "ban"
+                | "restriction"
+                | "block"
+                | "lockout"
+                | "freeze"
+                | "hold"
+                | "penalty"
+                | "sanction"
+                | "deactivation"
+                | "exclusion"
+                | "termination"
+                | "disablement"
         ) {
             let active = ["active", "enabled", "is_active", "in_effect"]
                 .iter()
@@ -15237,6 +15506,63 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "token_url",
         "token-url",
         "token url",
+        // Wave 180 batch A: the auth/password-reset/
+        // recovery/setup/claim/redeem-url and
+        // auth/setup/claim/redeem/password-reset/
+        // download/private/secret/session/token-
+        // link labels beside token-url (`auth_url:
+        // <value>`, `password_reset_url: <value>`,
+        // `download_link: <value>` leaked whole;
+        // the is-form floor keeps `setup url
+        // expired` intact).
+        "auth_url",
+        "auth-url",
+        "auth url",
+        "password_reset_url",
+        "password-reset-url",
+        "password reset url",
+        "recovery_url",
+        "recovery-url",
+        "recovery url",
+        "setup_url",
+        "setup-url",
+        "setup url",
+        "claim_url",
+        "claim-url",
+        "claim url",
+        "redeem_url",
+        "redeem-url",
+        "redeem url",
+        "auth_link",
+        "auth-link",
+        "auth link",
+        "setup_link",
+        "setup-link",
+        "setup link",
+        "claim_link",
+        "claim-link",
+        "claim link",
+        "redeem_link",
+        "redeem-link",
+        "redeem link",
+        "password_reset_link",
+        "password-reset-link",
+        "password reset link",
+        "download_link",
+        "download-link",
+        "download link",
+        "private_link",
+        "private-link",
+        "private link",
+        "secret_link",
+        "secret-link",
+        "secret link",
+        "session_link",
+        "session-link",
+        "session link",
+        "token_link",
+        "token-link",
+        "token link",
         "passwd",
         // Wave 121 batch A: the `pwd` password
         // label beside `passwd`.
@@ -31724,6 +32050,60 @@ fn container_state_wording_mode(
                                 | "limit"
                             )
                             && healthy(trio[2]))
+                        // Wave 180 batch A: the penalty-
+                        // subject revival beside the
+                        // subject-carrying clause
+                        // (`account suspended but
+                        // restriction removed`, `but ban
+                        // lifted`, `but hold released`,
+                        // `but suspension ended`, `but
+                        // freeze lifted` booked the
+                        // verdict on the healthy account;
+                        // but-restriction-not-removed
+                        // keeps it, the negated verb is
+                        // no trio), and the semicolon/
+                        // comma subject revival beside
+                        // the state bridge (`account
+                        // suspended; account restored`,
+                        // `account suspended; suspension
+                        // lifted` booked it where the
+                        // bare semicolon revival stated
+                        // nothing; the clause break is
+                        // required as for the state
+                        // bridge, so a future revival
+                        // with no break keeps its
+                        // verdict).
+                        || (trio[0] == "but"
+                            && matches!(
+                                trio[1],
+                                "suspension" | "restriction" | "ban" | "hold" | "freeze"
+                                | "lockout" | "block" | "penalty" | "sanction"
+                            )
+                            && matches!(
+                                trio[2],
+                                "removed" | "lifted" | "released" | "ended" | "expired"
+                                | "withdrawn" | "cleared"
+                            ))
+                        || (matches!(
+                            trio[0],
+                            "suspended" | "banned" | "exceeded" | "revoked" | "disabled"
+                            | "blocked" | "locked" | "terminated" | "deactivated"
+                            | "closed" | "expired" | "cancelled" | "canceled"
+                            | "restricted" | "frozen" | "deleted" | "exhausted"
+                            | "depleted"
+                        ) && matches!(
+                            trio[1],
+                            "account" | "suspension" | "access" | "service" | "credit"
+                            | "credits" | "funds" | "balance" | "allowance"
+                        ) && healthy(trio[2])
+                            && clause.split([';', ',']).skip(1).any(|part| {
+                                let mut part_words = part
+                                    .trim_start()
+                                    .split(|c: char| !(c.is_ascii_lowercase() || c == '\''))
+                                    .filter(|word| !word.is_empty());
+                                part_words.next() == Some(trio[1])
+                                    && part_words.next() == Some(trio[2])
+                            }))
                         || (matches!(
                             trio[0],
                             "but" | "suspended" | "banned" | "exceeded" | "revoked"
@@ -31759,6 +32139,17 @@ fn container_state_wording_mode(
                             && quad[1] == "not"
                             && quad[2] == "any"
                             && quad[3] == "more")
+                        // Wave 180 batch A: the top-up-
+                        // applied quota revival beside
+                        // not-any-more (`quota exceeded
+                        // but top-up applied` booked the
+                        // pacing verdict on the healthy
+                        // candidate; but-top-up-not-
+                        // applied keeps it).
+                        || (quad[0] == "but"
+                            && quad[1] == "top"
+                            && quad[2] == "up"
+                            && matches!(quad[3], "applied" | "added" | "credited"))
                 }) {
                     continue;
                 }
@@ -44609,7 +45000,11 @@ pub fn is_permission_wording(text: &str) -> bool {
 /// permission/access-level-too-low form beside
 /// access-level-insufficient.
 fn permission_subject_sentence(lower: &str) -> bool {
-    if !lower.contains("allow") && !lower.contains("permit") && !lower.contains("level") {
+    if !lower.contains("allow")
+        && !lower.contains("permit")
+        && !lower.contains("level")
+        && !lower.contains("lacks")
+    {
         return false;
     }
     let words: Vec<&str> = lower
@@ -44648,6 +45043,53 @@ fn permission_subject_sentence(lower: &str) -> bool {
             && quad[1] == "level"
             && quad[2] == "too"
             && quad[3] == "low"
+    })
+    // Wave 180 batch A: the plan/tier/membership/
+    // subscription-level-too-low, permission-level-
+    // insufficient, and role-lacks-permission forms
+    // beside permission-level-too-low (`your plan
+    // level is too low`, `permission level
+    // insufficient`, `role lacks the required
+    // permission` stopped a 400 envelope terminal
+    // where access-level-insufficient books the
+    // permission verdict).
+    || words.windows(4).any(|quad| {
+        matches!(
+            quad[0],
+            "plan" | "tier" | "membership" | "subscription" | "permission" | "access"
+        ) && quad[1] == "level"
+            && ((quad[2] == "too" && quad[3] == "low")
+                || (quad[2] == "is" && quad[3] == "insufficient"))
+    })
+    || words.windows(3).any(|trio| {
+        matches!(trio[0], "permission" | "access")
+            && trio[1] == "level"
+            && trio[2] == "insufficient"
+    })
+    || words.windows(5).any(|five| {
+        matches!(
+            five[0],
+            "plan" | "tier" | "membership" | "subscription" | "permission" | "access"
+        ) && five[1] == "level"
+            && five[2] == "is"
+            && five[3] == "too"
+            && five[4] == "low"
+    })
+    || words.windows(3).any(|trio| {
+        trio[0] == "lacks"
+            && matches!(trio[1], "permission" | "permissions")
+            && !matches!(trio[2], "parameter" | "field")
+    })
+    || words.windows(3).any(|trio| {
+        trio[0] == "lacks"
+            && matches!(trio[1], "required" | "necessary")
+            && matches!(trio[2], "permission" | "permissions")
+    })
+    || words.windows(4).any(|quad| {
+        quad[0] == "lacks"
+            && matches!(quad[1], "the" | "required" | "necessary")
+            && matches!(quad[2], "required" | "necessary" | "permission" | "permissions")
+            && matches!(quad[3], "permission" | "permissions")
     })
 }
 
@@ -79076,6 +79518,245 @@ mod in_stream_error_status_tests {
             );
         }
         for text in ["download url expired", "verification url expired"] {
+            assert_eq!(super::scrub_upstream_error_message(text), text, "{text}");
+        }
+    }
+    #[test]
+    fn minority_slice_penalty_removed_and_friends_wave180() {
+        // Wave 180 batch A: the next hostile layer
+        // past wave 179, each shape proven failing
+        // pre-fix by differential probe. A verdict
+        // under a the/adjective-minority, slice/
+        // sliver, an-ordinal, numerator-fraction or
+        // under-half partitive booked the clear-
+        // account verdict on this healthy candidate
+        // beside its a-minority/half twins; a
+        // majority, two thirds, three fifths, and
+        // half keep theirs, and a good number stays
+        // deferred. A penalty-subject revival (but
+        // restriction removed / ban lifted / hold
+        // released / suspension ended/expired), a
+        // semicolon subject revival, and a top-up-
+        // applied quota revival misjudged beside
+        // but-suspension-lifted / credits-added;
+        // but-not-removed, top-up-not-applied, the
+        // wave-177 limit-raised deferral, and the
+        // wave-178 quota-reset needle keep theirs.
+        // The plan/tier/membership/subscription-
+        // level-too-low, permission-level-
+        // insufficient, and role-lacks-permission
+        // forms stated no verdict beside access-
+        // level-insufficient. The nested hold/
+        // penalty/sanction/deactivation/exclusion/
+        // termination/disablement active typed
+        // container was dropped by both readers
+        // beside restriction-active; a false active
+        // and a bare suspended boolean stay dropped.
+        // The reinstated/reactivation/unblocked wait
+        // bases and the hold/penalty-expires/ends
+        // prose wait stated no wait in either reader
+        // beside suspension-expires; a bare expires-
+        // in stays no wait. The auth/password-reset/
+        // recovery/setup/claim/redeem-url and auth/
+        // setup/claim/redeem/password-reset/
+        // download/private/secret/session/token-link
+        // scrub labels leaked beside token-url.
+        // Settled intact: insufficient credit(s)
+        // ambiguous, internal/server/upstream-error
+        // and service-unavailable prose unjudged,
+        // pooled-402 untouched.
+        for message in [
+            "the minority of accounts are suspended",
+            "a slim minority of accounts are suspended",
+            "a large minority of accounts are suspended",
+            "a slice of accounts are suspended",
+            "a sliver of accounts are suspended",
+            "an eighth of accounts are suspended",
+            "two fifths of accounts are suspended",
+            "two sixths of accounts are suspended",
+            "five twelfths of accounts are suspended",
+            "less than half of accounts are suspended",
+            "fewer than half of accounts are suspended",
+            "under half of accounts are suspended",
+            "just under half of accounts are suspended",
+            "almost half of accounts are suspended",
+            "account suspended but restriction removed",
+            "account suspended but ban lifted",
+            "account suspended but hold released",
+            "account suspended but freeze lifted",
+            "account suspended but lockout ended",
+            "account suspended but penalty removed",
+            "account suspended but suspension ended",
+            "account suspended but suspension expired",
+            "account suspended; account restored",
+            "account suspended; suspension lifted",
+            "account suspended; access restored",
+            "quota exceeded but top-up applied",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                400,
+                "healthy {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                502,
+                "healthy in-stream {message}"
+            );
+            assert!(
+                !super::is_clear_account_wording(message),
+                "healthy clear {message}"
+            );
+        }
+        for (message, want) in [
+            ("your account is suspended", 402),
+            ("a majority of accounts are suspended", 402),
+            ("two thirds of accounts are suspended", 402),
+            ("three fifths of accounts are suspended", 402),
+            ("half of accounts are suspended", 402),
+            ("a good number of accounts are suspended", 402),
+            ("account suspended but restriction not removed", 402),
+            ("account suspended but ban not lifted", 402),
+            ("account_suspended: restriction removed in 60 seconds", 402),
+            ("quota exceeded but top-up not applied", 429),
+            ("quota exceeded but limit raised", 429),
+            ("quota exceeded but quota reset", 429),
+            ("your plan level is too low", 403),
+            ("plan level too low", 403),
+            ("tier level too low", 403),
+            ("membership level too low", 403),
+            ("subscription level too low", 403),
+            ("your access level is too low", 403),
+            ("permission level insufficient", 403),
+            ("permission level is insufficient", 403),
+            ("role lacks the required permission", 403),
+            ("role lacks required permissions", 403),
+            ("lacks the necessary permission", 403),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                want,
+                "{message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+        }
+        for message in [
+            "insufficient credit",
+            "insufficient credits",
+            "internal server error",
+            "upstream error",
+            "service unavailable",
+            "seat suspended",
+        ] {
+            assert!(
+                !super::is_clear_account_wording(message),
+                "not clear {message}"
+            );
+        }
+        for body in [
+            json!({"error": {"message": "request failed", "hold": {"active": true}}}),
+            json!({"error": {"message": "request failed", "penalty": {"active": true}}}),
+            json!({"error": {"message": "request failed", "sanction": {"active": true}}}),
+            json!({"error": {"message": "request failed", "deactivation": {"active": true}}}),
+            json!({"error": {"message": "request failed", "exclusion": {"active": true}}}),
+            json!({"error": {"message": "request failed", "termination": {"active": true}}}),
+            json!({"error": {"message": "request failed", "disablement": {"active": true}}}),
+            json!({"error": {"message": "request failed", "hold": {"enabled": true}}}),
+            json!({"error": {"message": "request failed", "hold": {"is_active": true}}}),
+            json!({"error": {"message": "request failed", "penalty": {"status": "active"}}}),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                402,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, 402, "{body}");
+        }
+        for body in [
+            json!({"error": {"message": "request failed", "hold": {"active": false}}}),
+            json!({"error": {"message": "request failed", "suspended": true}}),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                400,
+                "deferred {body} -> {detail}"
+            );
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                502,
+                "deferred in-stream {body}"
+            );
+        }
+        for text in [
+            "reinstated_in_seconds: 45",
+            "reactivation_in_seconds: 45",
+            "unblocked_in_seconds: 45",
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(text),
+                Some(std::time::Duration::from_secs(45)),
+                "{text}"
+            );
+            let (field, value) = text.split_once(": ").unwrap();
+            let body = json!({"error": {field: value.parse::<u64>().unwrap()}});
+            assert_eq!(
+                super::body_stated_wait(&body),
+                Some(std::time::Duration::from_secs(45)),
+                "body {body}"
+            );
+        }
+        for text in [
+            "account reinstated in 45 seconds",
+            "reactivation in 45 seconds",
+            "hold expires in 45 seconds",
+            "hold ends in 45 seconds",
+            "penalty expires in 45 seconds",
+            "penalty ends in 45 seconds",
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(text),
+                Some(std::time::Duration::from_secs(45)),
+                "{text}"
+            );
+        }
+        assert_eq!(super::parse_stated_wait("expires in 45 seconds"), None);
+        let secret = "AbCd1234EfGh5678IjKl9012MnOp";
+        for text in [
+            format!("auth_url: {secret}"),
+            format!("password_reset_url: {secret}"),
+            format!("recovery_url: {secret}"),
+            format!("setup_url: {secret}"),
+            format!("claim_url: {secret}"),
+            format!("redeem_url: {secret}"),
+            format!("auth_link: {secret}"),
+            format!("setup_link: {secret}"),
+            format!("claim_link: {secret}"),
+            format!("redeem_link: {secret}"),
+            format!("password_reset_link: {secret}"),
+            format!("download_link: {secret}"),
+            format!("private_link: {secret}"),
+            format!("secret_link: {secret}"),
+            format!("session_link: {secret}"),
+            format!("token_link: {secret}"),
+        ] {
+            assert!(
+                !super::scrub_upstream_error_message(&text).contains(secret),
+                "scrub {text}"
+            );
+        }
+        for text in [
+            "setup url expired",
+            "recovery url expired",
+            "auth url expired",
+        ] {
             assert_eq!(super::scrub_upstream_error_message(text), text, "{text}");
         }
     }

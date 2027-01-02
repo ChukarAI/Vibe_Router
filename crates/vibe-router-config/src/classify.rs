@@ -7021,4 +7021,55 @@ mod tests {
             "quota renewed keeps its verdict: {outcome:?}"
         );
     }
+    #[test]
+    fn minority_slice_penalty_removed_and_friends_wave180() {
+        // Wave 180 batch A: the plan-level-too-low
+        // and role-lacks-permission forms matched no
+        // default text needle, so a 400 envelope
+        // stopped terminal where their access-level-
+        // insufficient twin books its verdict. A
+        // verdict under a the-minority/slice/under-
+        // half partitive, a penalty-removed revival,
+        // or a top-up-applied quota revival states
+        // nothing on this candidate; a majority and
+        // quota-reset keep their verdicts, and seat
+        // suspended stays deferred.
+        let c = classifier(default_error_rules());
+        for body in [
+            "your plan level is too low",
+            "role lacks the required permission",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                !matches!(outcome, Outcome::ClientError { .. }),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "the minority of accounts are suspended",
+            "a slice of accounts are suspended",
+            "less than half of accounts are suspended",
+            "account suspended but restriction removed",
+            "account suspended; account restored",
+            "quota exceeded but top-up applied",
+            "seat suspended",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "a majority of accounts are suspended", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "majority keeps its verdict: {outcome:?}"
+        );
+        let outcome = c.classify(400, "quota exceeded but quota reset", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "quota reset keeps its verdict: {outcome:?}"
+        );
+    }
 }
