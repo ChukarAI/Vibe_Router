@@ -304,8 +304,8 @@ wave; no build was run):
 
 | Figure | Value | Source |
 |---|---|---|
-| Tests listed | 3255 (batch subsets green across touched crates; 1 sandbox UDP-loopback environmental fail known; timing flakes passed isolated) | wave-178 batches |
-| Binary | 20,214,200 bytes (20.21 MB / 19.28 MiB), sha256 `191e1c47…4172`, x86_64 Linux stripped, glibc-dynamic | wave 178 release build |
+| Tests listed | 3259 (batch subsets green across touched crates; 1 sandbox UDP-loopback environmental fail known; timing flakes passed isolated) | wave-179 batches |
+| Binary | 20,228,664 bytes (20.23 MB / 19.29 MiB), sha256 `946564aa…99ac`, x86_64 Linux stripped, glibc-dynamic | wave 179 release build |
 | Rust | 334,995 lines (crates `.rs`) | wave 149; re-counted wave 150 |
 | Catalog at deploy | 63 entries, tier 23 (strong 7), latency 53, offer 54 | wave-149 deploy; feed-dependent snapshot, never a fixed inventory |
 | Zero-key demo | 12 beats, exit 0, 6.8s | wave-149 stranger rehearsal |
