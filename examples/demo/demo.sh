@@ -1829,11 +1829,15 @@ if isinstance(usage, dict):
                  "cache_creation_input_tokens",
                  "cache_write_tokens",
                  "prompt_tokens_details",
-                 "completion_tokens_details"):
+                 "completion_tokens_details",
+                 "input_tokens_details",
+                 "output_tokens_details"):
         assert _key not in usage \
             or usage[_key] is not None, resp
     for _det_key in ("prompt_tokens_details",
-                     "completion_tokens_details"):
+                     "completion_tokens_details",
+                     "input_tokens_details",
+                     "output_tokens_details"):
         _det = usage.get(_det_key)
         assert not isinstance(_det, dict) or all(
             _det[_k] is not None for _k in _det), resp
@@ -1857,6 +1861,20 @@ if isinstance(usage, dict):
              ("cached_tokens", "cache_write_tokens",
               "audio_tokens", "text_tokens")),
             ("completion_tokens_details",
+             usage.get("completion_tokens"),
+             ("reasoning_tokens", "audio_tokens", "text_tokens",
+              "accepted_prediction_tokens",
+              "rejected_prediction_tokens")),
+            # Wave 178 batch C (proof.sh twin):
+            # the twin details spelling was read
+            # by nobody in the beats, so its
+            # leaves (past the side, modality,
+            # prediction) completed the demo.
+            ("input_tokens_details",
+             usage.get("prompt_tokens"),
+             ("cached_tokens", "cache_write_tokens",
+              "audio_tokens", "text_tokens")),
+            ("output_tokens_details",
              usage.get("completion_tokens"),
              ("reasoning_tokens", "audio_tokens", "text_tokens",
               "accepted_prediction_tokens",
@@ -1898,7 +1916,13 @@ if isinstance(usage, dict):
         <= usage["prompt_tokens"], resp
     _cdet = usage.get("completion_tokens_details")
     _cdet = _cdet if isinstance(_cdet, dict) else {}
-    for _d in (_det, _cdet):
+    # Wave 178 batch C (proof.sh twin): the twin
+    # details spellings state one breakdown.
+    _idet = usage.get("input_tokens_details")
+    _idet = _idet if isinstance(_idet, dict) else {}
+    _odet = usage.get("output_tokens_details")
+    _odet = _odet if isinstance(_odet, dict) else {}
+    for _d in (_det, _cdet, _idet, _odet):
         assert _d.get("audio_tokens") in (None, 0), resp
     # Wave 175 batch C (proof.sh twin): the beats
     # present text only, yet usage stating image/
@@ -1906,7 +1930,7 @@ if isinstance(usage, dict):
     # completed the demo beside the exact text.
     for _key in ("audio_tokens", "image_tokens"):
         assert usage.get(_key) in (None, 0), resp
-        for _d in (_det, _cdet):
+        for _d in (_det, _cdet, _idet, _odet):
             assert _d.get(_key) in (None, 0), resp
     # Wave 176 batch C (proof.sh twin): side-
     # operation unit quantities beside a text
@@ -1916,14 +1940,22 @@ if isinstance(usage, dict):
     for _key in ("accepted_prediction_tokens",
                  "rejected_prediction_tokens"):
         assert _cdet.get(_key) in (None, 0), resp
+        assert _odet.get(_key) in (None, 0), resp
     # Wave 177 batch C (proof.sh twin): the
     # disjoint reasoning+text leaves summed past
     # the completion side completed the demo.
-    _det_sum = sum(_cdet[k] for k in
-                   ("reasoning_tokens", "text_tokens")
-                   if type(_cdet.get(k)) is int)
+    # Wave 178 batch C (proof.sh twin): split
+    # across the twin spellings (or the spellings
+    # disagreeing) it completed the demo again;
+    # judge the effective leaves (per-leaf max).
+    _eff = {}
+    for _d in (_cdet, _odet):
+        for _k in ("reasoning_tokens", "text_tokens"):
+            if type(_d.get(_k)) is int:
+                _eff[_k] = max(_d[_k], _eff.get(_k, 0))
     assert type(usage.get("completion_tokens")) is not int \
-        or _det_sum <= usage["completion_tokens"], resp
+        or sum(_eff.values()) \
+        <= usage["completion_tokens"], resp
     # Wave 146 batch C (proof.sh twin): a total
     # below the one stated side completed the demo.
     _total = _count(usage.get("total_tokens"))
@@ -1951,6 +1983,15 @@ if isinstance(usage, dict):
         or usage["cost_micros"] <= 1000000000000, resp
 choice = resp["choices"][0]
 assert not choice.get("error"), resp
+# Wave 178 batch C (proof.sh twin): a choice
+# (or its message) restating the top-level id
+# completed the demo; one identity names one
+# object, a distinct nested id stays honest.
+assert resp.get("id") is None or (
+    choice.get("id") != resp.get("id")
+    and (not isinstance(choice.get("message"), dict)
+         or choice["message"].get("id")
+         != resp.get("id"))), resp
 assert "index" not in choice or choice["index"] is not None, resp
 assert choice.get("index") is None or (
     type(choice.get("index")) is int and choice.get("index") >= 0), resp
@@ -2395,11 +2436,15 @@ for event_type, payload in events:
                      "cache_creation_input_tokens",
                      "cache_write_tokens",
                      "prompt_tokens_details",
-                     "completion_tokens_details"):
+                     "completion_tokens_details",
+                     "input_tokens_details",
+                     "output_tokens_details"):
             assert _key not in usage \
                 or usage[_key] is not None, frame
         for _det_key in ("prompt_tokens_details",
-                         "completion_tokens_details"):
+                         "completion_tokens_details",
+                         "input_tokens_details",
+                         "output_tokens_details"):
             _det = usage.get(_det_key)
             assert not isinstance(_det, dict) or all(
                 _det[_k] is not None for _k in _det), frame
@@ -2412,6 +2457,16 @@ for event_type, payload in events:
                  ("cached_tokens", "cache_write_tokens",
                   "audio_tokens", "text_tokens")),
                 ("completion_tokens_details", sides[1],
+                 ("reasoning_tokens", "audio_tokens", "text_tokens",
+                  "accepted_prediction_tokens",
+                  "rejected_prediction_tokens")),
+                # Wave 178 batch C (proof.sh twin):
+                # the twin details spelling was read
+                # by nobody in the beats.
+                ("input_tokens_details", sides[0],
+                 ("cached_tokens", "cache_write_tokens",
+                  "audio_tokens", "text_tokens")),
+                ("output_tokens_details", sides[1],
                  ("reasoning_tokens", "audio_tokens", "text_tokens",
                   "accepted_prediction_tokens",
                   "rejected_prediction_tokens"))):
@@ -2457,16 +2512,24 @@ for event_type, payload in events:
             <= usage["prompt_tokens"], frame
         _cdet = usage.get("completion_tokens_details")
         _cdet = _cdet if isinstance(_cdet, dict) else {}
-        for _d in (_det, _cdet):
+        # Wave 178 batch C (proof.sh twin): the
+        # twin details spellings state one
+        # breakdown.
+        _idet = usage.get("input_tokens_details")
+        _idet = _idet if isinstance(_idet, dict) else {}
+        _odet = usage.get("output_tokens_details")
+        _odet = _odet if isinstance(_odet, dict) else {}
+        for _d in (_det, _cdet, _idet, _odet):
             assert _d.get("audio_tokens") in (None, 0), frame
         for _key in ("accepted_prediction_tokens",
                      "rejected_prediction_tokens"):
             assert _cdet.get(_key) in (None, 0), frame
+            assert _odet.get(_key) in (None, 0), frame
         # Wave 176 batch C (proof.sh twin): image
         # tokens and side-operation unit
         # quantities beside the exact streamed
         # text completed the demo.
-        for _d in (_det, _cdet):
+        for _d in (_det, _cdet, _idet, _odet):
             assert _d.get("image_tokens") in (None, 0), frame
         for _key in ("audio_tokens", "image_tokens",
                      "seconds", "search_units"):
@@ -2474,13 +2537,19 @@ for event_type, payload in events:
         # Wave 177 batch C (proof.sh twin): the
         # disjoint reasoning+text leaves summed
         # past the completion side completed the
-        # demo.
-        _det_sum = sum(_cdet[k] for k in
-                       ("reasoning_tokens",
-                        "text_tokens")
-                       if type(_cdet.get(k)) is int)
+        # demo. Wave 178 batch C (proof.sh twin):
+        # split across the twin spellings it
+        # completed the demo again; judge the
+        # effective leaves (per-leaf max).
+        _eff = {}
+        for _d in (_cdet, _odet):
+            for _k in ("reasoning_tokens",
+                       "text_tokens"):
+                if type(_d.get(_k)) is int:
+                    _eff[_k] = max(_d[_k],
+                                   _eff.get(_k, 0))
         assert type(sides[1]) is not int \
-            or _det_sum <= sides[1], frame
+            or sum(_eff.values()) <= sides[1], frame
     choices = frame.get("choices", [])
     assert isinstance(choices, list), frame
     frame_indexes = [c.get("index") for c in choices
@@ -2495,6 +2564,15 @@ for event_type, payload in events:
     for position, choice in enumerate(choices):
         assert isinstance(choice, dict), frame
         assert not choice.get("error"), frame
+        # Wave 178 batch C (proof.sh twin): a
+        # frame choice (or its delta) restating
+        # the frame id completed the demo.
+        assert frame.get("id") is None or (
+            choice.get("id") != frame.get("id")
+            and (not isinstance(choice.get("delta"),
+                                dict)
+                 or choice["delta"].get("id")
+                 != frame.get("id"))), frame
         # Wave 144 batch C (proof.sh twin): the
         # internal _vibe_finish_locked marker and
         # unrequested logprobs beside the exact
@@ -2688,6 +2766,13 @@ assert not resp.get("stop_sequence"), resp
 assert all(not isinstance(b, dict)
            or not b.get("citations")
            for b in resp.get("content", [])), resp
+# Wave 178 batch C (proof.sh twin): a block
+# restating the top-level message id completed
+# the demo; one identity names one object.
+assert resp.get("id") is None or all(
+    not isinstance(b, dict)
+    or b.get("id") != resp.get("id")
+    for b in resp.get("content", [])), resp
 assert all(isinstance(b, dict) and b.get("type") in (
                "text", "thinking", "redacted_thinking")
            and not b.get("error")

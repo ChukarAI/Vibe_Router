@@ -2014,6 +2014,19 @@ if isinstance(choices, list):
                 "refusal", "max_tokens", "length",
                 "content_filter", "error"):
             sys.exit(1)
+        # Wave 178 batch C: wave 177 judged a
+        # responses item restating the top-level
+        # id, but a chat choice (or its message)
+        # restating the completion id scored 9/9;
+        # one identity names one object. A
+        # distinct nested id stays honest.
+        if d.get("id") is not None and (
+                choice.get("id") == d.get("id")
+                or (isinstance(choice.get("message"),
+                               dict)
+                    and choice["message"].get("id")
+                    == d.get("id"))):
+            sys.exit(1)
         message = choice.get("message")
         if isinstance(message, dict) and (
                 message.get("tool_calls")
@@ -2245,16 +2258,29 @@ for det_key, side, keys in (
 # are separate categories of the completion
 # breakdown (the prompt text+cached pair stays
 # tolerated: cached text overlaps by design).
+# Wave 178 batch C: the sum was judged per
+# spelling, so splitting the leaves across the
+# twin details objects (reasoning 1 in
+# completion_tokens_details, text 1 in
+# output_tokens_details, beside completion 1;
+# or the spellings disagreeing 2/0 against
+# 0/2 beside completion 2) scored 9/9 again.
+# The twins state one breakdown, so judge the
+# effective leaves (per-leaf max, the cache
+# spelling rule); a twin restating the same
+# breakdown still passes.
+_eff = {}
 for det_key in ("completion_tokens_details",
                 "output_tokens_details"):
     det = usage.get(det_key)
     if isinstance(det, dict):
-        _sum = sum(det[k] for k in
-                   ("reasoning_tokens", "text_tokens")
-                   if type(det.get(k)) is int)
-        if _sum > (completion
-                   if completion is not None else 512):
-            sys.exit(1)
+        for _k in ("reasoning_tokens", "text_tokens"):
+            if type(det.get(_k)) is int:
+                _eff[_k] = max(det[_k],
+                               _eff.get(_k, 0))
+if sum(_eff.values()) > (completion
+        if completion is not None else 512):
+    sys.exit(1)
 # Wave 146 batch C: a total below the one stated
 # side (the normalizer raises it to that side)
 # scored 9/9 beside the judged two-side sum.
@@ -3197,6 +3223,14 @@ else:
             if block.get("type") not in (
                     "text", "thinking",
                     "redacted_thinking"):
+                sys.exit(1)
+            # Wave 178 batch C: a thinking block
+            # restating the top-level message id
+            # scored 9/9 (the responses item twin,
+            # wave 177); one identity names one
+            # object, a distinct block id is honest.
+            if d.get("id") is not None and \
+                    block.get("id") == d.get("id"):
                 sys.exit(1)
             if block.get("citations"):
                 sys.exit(1)
@@ -5318,15 +5352,23 @@ def dispatch():
             # Wave 177 batch C (chat twin): the
             # disjoint reasoning+text leaves summed
             # past the completion side scored 9/9.
+            # Wave 178 batch C (chat twin): judged
+            # per spelling, the leaves split across
+            # the twin details objects scored 9/9
+            # again; judge the effective leaves
+            # (per-leaf max across the twins).
+            _eff = {}
             for _d in (_cdet, _odet):
-                _sum = sum(_d[k] for k in
-                           ("reasoning_tokens",
-                            "text_tokens")
-                           if type(_d.get(k)) is int)
-                if _sum > (sides[1]
-                           if type(sides[1]) is int
-                           else 512):
-                    error = True
+                for _k in ("reasoning_tokens",
+                           "text_tokens"):
+                    if type(_d.get(_k)) is int:
+                        _eff[_k] = max(
+                            _d[_k], _eff.get(_k, 0))
+            if sum(_eff.values()) > (
+                    sides[1]
+                    if type(sides[1]) is int
+                    else 512):
+                error = True
     choices = frame.get("choices")
     if choices is not None and not isinstance(choices, list):
         # A stated choices that is not a list (wave
@@ -5363,6 +5405,17 @@ def dispatch():
         if choice.get("_vibe_finish_locked") is not None:
             error = True
         if choice.get("logprobs") is not None:
+            error = True
+        # Wave 178 batch C (chat twin): a frame
+        # choice (or its delta) restating the
+        # frame id scored 9/9; one identity names
+        # one object, a distinct nested id honest.
+        if frame.get("id") is not None and (
+                choice.get("id") == frame.get("id")
+                or (isinstance(choice.get("delta"),
+                               dict)
+                    and choice["delta"].get("id")
+                    == frame.get("id"))):
             error = True
         # Wave 176 batch C (chat twin): a frame
         # choice stating a stop_sequence the
