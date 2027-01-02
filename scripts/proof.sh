@@ -1992,6 +1992,28 @@ if isinstance(choices, list):
                 finish.strip().lower() in (
                 "tool_calls", "function_call"):
             sys.exit(1)
+        # Wave 176 batch C: the proof presents no
+        # stop sequences, yet a choice stating
+        # stop_sequence "banana" (or the Anthropic
+        # stop_reason pause_turn /
+        # model_context_window_exceeded the
+        # converter states beside a stop finish)
+        # beside the OK text scored 9/9: a paused,
+        # truncated, or sequence-ended turn read
+        # as the clean stop it rode beside. A
+        # stated end_turn / null sequence stays
+        # honest.
+        if choice.get("stop_sequence"):
+            sys.exit(1)
+        stop_reason = choice.get("stop_reason")
+        if isinstance(stop_reason, str) and \
+                stop_reason.strip().lower() in (
+                "pause_turn",
+                "model_context_window_exceeded",
+                "stop_sequence", "tool_use",
+                "refusal", "max_tokens", "length",
+                "content_filter", "error"):
+            sys.exit(1)
         message = choice.get("message")
         if isinstance(message, dict) and (
                 message.get("tool_calls")
@@ -2001,6 +2023,14 @@ if isinstance(choices, list):
             sys.exit(1)
 usage = d.get("usage")
 if isinstance(usage, dict):
+    # Wave 176 batch C: side-operation unit
+    # quantities (transcription seconds, rerank
+    # search_units) beside a text completion
+    # scored 9/9; no chat step earns either.
+    # Zero stays honest.
+    for key in ("seconds", "search_units"):
+        if usage.get(key) not in (None, 0):
+            sys.exit(1)
     for key in ("audio_tokens", "image_tokens"):
         value = usage.get(key)
         if value not in (None, 0):
@@ -2493,11 +2523,20 @@ def sides(u):
     if not isinstance(u, dict):
         return None, None, 0, 0
     if surface == "messages":
+        # Wave 176 batch C: the cache sides are
+        # distinct classes here (read + creation),
+        # stated for the priced/context meets
+        # like every other surface.
         return (cnt(u.get("input_tokens")),
                 cnt(u.get("output_tokens")),
                 1 if cnt(u.get("input_tokens")) is not None
                 and cnt(u.get("output_tokens")) is not None
-                else 0, 0)
+                else 0,
+                sum(v for v in (
+                    cnt(u.get("cache_read_input_tokens")),
+                    cnt(u.get(
+                        "cache_creation_input_tokens")))
+                    if v is not None))
     if surface == "responses":
         prompt = cnt(u.get("input_tokens"))
         completion = cnt(u.get("output_tokens"))
@@ -2580,12 +2619,9 @@ try:
         d = json.loads(raw)
         u = d.get("usage") if isinstance(d, dict) else None
         prompt, completion, exact, cache = sides(u)
-        print(prompt, completion, exact)
+        print(prompt, completion, exact, cache)
 except Exception:
-    if surface == "stream":
-        print(None, None, 0, 0)
-    else:
-        print(None, None, 0)
+    print(None, None, 0, 0)
 ' "$1"
 }
 
@@ -3027,6 +3063,18 @@ else:
     # counts stay honest.
     if isinstance(d.get("stop_reason"), str) and \
             d["stop_reason"].strip().lower() == "tool_use":
+        sys.exit(1)
+    # Wave 176 batch C: the proof presents no
+    # stop sequences, yet a stop_sequence ending
+    # stating the sequence it ended on scored
+    # 9/9 (the chat twin in unearned_ok); only
+    # the end_turn a text request earns states
+    # here. A null sequence stays honest.
+    if isinstance(d.get("stop_reason"), str) and \
+            d["stop_reason"].strip().lower() == \
+            "stop_sequence":
+        sys.exit(1)
+    if d.get("stop_sequence"):
         sys.exit(1)
     if isinstance(usage, dict):
         for _key in ("service_tier", "server_tool_use",
@@ -4516,6 +4564,11 @@ if [ "$STATUS" = 200 ]; then
   COMP_PROMPT="$(printf '%s' "$BODY" | json_get "(lambda u: u.get('prompt_tokens') if type(u.get('prompt_tokens')) is int else (u.get('input_tokens') + sum(v for v in (u.get('cache_read_input_tokens'), u.get('cache_creation_input_tokens')) if type(v) is int) if type(u.get('input_tokens')) is int else ''))(d.get('usage') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else {})")"
   COMP_COMPLETION="$(printf '%s' "$BODY" | json_get "(lambda u: u.get('completion_tokens') if type(u.get('completion_tokens')) is int else (u.get('output_tokens') if type(u.get('output_tokens')) is int else ''))(d.get('usage') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else {})")"
   COMP_CREATED="$(printf '%s' "$BODY" | json_get "d.get('created') if isinstance(d,dict) and type(d.get('created')) is int else ''")"
+  # Wave 176 batch C: the canonical cache
+  # figures the body states (max of spellings),
+  # for the usage-row meet below.
+  COMP_CACHE_READ="$(printf '%s' "$BODY" | json_get "(lambda u: max([v for v in (u.get('cache_read_input_tokens'), (u.get('prompt_tokens_details') or {}).get('cached_tokens') if isinstance(u.get('prompt_tokens_details'),dict) else None, (u.get('input_tokens_details') or {}).get('cached_tokens') if isinstance(u.get('input_tokens_details'),dict) else None) if type(v) is int], default=''))(d.get('usage') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else {})")"
+  COMP_CACHE_CREATION="$(printf '%s' "$BODY" | json_get "(lambda u: max([v for v in (u.get('cache_creation_input_tokens'), u.get('cache_write_tokens'), (u.get('prompt_tokens_details') or {}).get('cache_write_tokens') if isinstance(u.get('prompt_tokens_details'),dict) else None, (u.get('input_tokens_details') or {}).get('cache_write_tokens') if isinstance(u.get('input_tokens_details'),dict) else None) if type(v) is int], default=''))(d.get('usage') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else {})")"
   COMP_LATENCY="$(grep -i '^x-vibe-router-latency-ms:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   COMP_ELAPSED="$(cat "$ELAPSED_FILE" 2>/dev/null)"
   BODY_STAMP="$COMP_CREATED"; BODY_STAMP_KIND="inference"
@@ -4523,17 +4576,28 @@ if [ "$STATUS" = 200 ]; then
   if [ -n "$COST_HDR" ] && [ -n "$USAGE_COST" ] && [ "$USAGE_COST" != None ] && [ "$COST_HDR" != "$USAGE_COST" ]; then
     COST_OK=0
   fi
-  COMP_CACHE_TOKENS="$(printf '%s' "$BODY" | json_get "sum(v for v in [d.get('usage',{}).get('cache_read_input_tokens'), d.get('usage',{}).get('cache_creation_input_tokens'), (d.get('usage',{}).get('prompt_tokens_details') or {}).get('cached_tokens') if isinstance(d.get('usage',{}).get('prompt_tokens_details'),dict) else None, (d.get('usage',{}).get('prompt_tokens_details') or {}).get('cache_write_tokens') if isinstance(d.get('usage',{}).get('prompt_tokens_details'),dict) else None, (d.get('usage',{}).get('input_tokens_details') or {}).get('cached_tokens') if isinstance(d.get('usage',{}).get('input_tokens_details'),dict) else None, (d.get('usage',{}).get('input_tokens_details') or {}).get('cache_write_tokens') if isinstance(d.get('usage',{}).get('input_tokens_details'),dict) else None] if type(v) is int) if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   # Wave 174 batch C: the priced/context meets
   # read the implied-minimum sides, so a subset
   # or total stated without its side meets them;
   # COMP_PROMPT/COMP_COMPLETION above stay the
   # stated figures the usage row must equal.
+  # Wave 176 batch C: the cache figure is the
+  # canonical one usage_sides states (read and
+  # creation each the max of their spellings,
+  # the payload reader rule). Summing every
+  # spelling double-counted one cache figure
+  # stated top-level and in details, so cost 7
+  # beside 50 uncached priced tokens scored
+  # 9/9; and cache_write_tokens stated alone
+  # was summed by nobody, so an honest
+  # cache-creation cost failed the exact figure.
   COMP_SIDES="$(printf '%s' "$BODY" | usage_sides chat)"
   COMP_SIDE_PROMPT="${COMP_SIDES%% *}"
   COMP_SIDES_REST="${COMP_SIDES#* }"
   COMP_SIDE_COMPLETION="${COMP_SIDES_REST%% *}"
-  COMP_SIDES_EXACT="${COMP_SIDES_REST##* }"
+  COMP_SIDES_REST="${COMP_SIDES_REST#* }"
+  COMP_SIDES_EXACT="${COMP_SIDES_REST%% *}"
+  COMP_CACHE_TOKENS="${COMP_SIDES_REST##* }"
   priced_cost_ok "$COMP_SIDE_PROMPT" "$COMP_SIDE_COMPLETION" "$USAGE_COST" "$COST_HDR" "$COMP_CACHE_TOKENS" 1 "$COMP_SIDES_EXACT" || COST_OK=0
   context_fit_ok "$COMP_SIDE_PROMPT" "$COMP_SIDE_COMPLETION" || COST_OK=0
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
@@ -4625,8 +4689,9 @@ if [ "$STATUS" = 200 ]; then
   RESP_PROMPT="${RESP_SIDES%% *}"
   RESP_SIDES_REST="${RESP_SIDES#* }"
   RESP_COMPLETION="${RESP_SIDES_REST%% *}"
-  RESP_SIDES_EXACT="${RESP_SIDES_REST##* }"
-  RESP_CACHE_TOKENS="$(printf '%s' "$BODY" | json_get "sum(v for v in [d.get('usage',{}).get('cache_read_input_tokens'), d.get('usage',{}).get('cache_creation_input_tokens'), (d.get('usage',{}).get('input_tokens_details') or {}).get('cached_tokens') if isinstance(d.get('usage',{}).get('input_tokens_details'),dict) else None, (d.get('usage',{}).get('input_tokens_details') or {}).get('cache_write_tokens') if isinstance(d.get('usage',{}).get('input_tokens_details'),dict) else None] if type(v) is int) if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  RESP_SIDES_REST="${RESP_SIDES_REST#* }"
+  RESP_SIDES_EXACT="${RESP_SIDES_REST%% *}"
+  RESP_CACHE_TOKENS="${RESP_SIDES_REST##* }"
   COST_OK=1
   if [ -n "$RESP_COST_HDR" ] && [ -n "$RESP_COST" ] && [ "$RESP_COST" != None ] && [ "$RESP_COST_HDR" != "$RESP_COST" ]; then COST_OK=0; fi
   priced_cost_ok "$RESP_PROMPT" "$RESP_COMPLETION" "$RESP_COST" "$RESP_COST_HDR" "$RESP_CACHE_TOKENS" 1 "$RESP_SIDES_EXACT" || COST_OK=0
@@ -4685,8 +4750,9 @@ if [ "$STATUS" = 200 ]; then
   MSG_PROMPT="${MSG_SIDES%% *}"
   MSG_SIDES_REST="${MSG_SIDES#* }"
   MSG_COMPLETION="${MSG_SIDES_REST%% *}"
-  MSG_SIDES_EXACT="${MSG_SIDES_REST##* }"
-  MSG_CACHE_TOKENS="$(printf '%s' "$BODY" | json_get "sum(v for v in [d.get('usage',{}).get('cache_read_input_tokens'), d.get('usage',{}).get('cache_creation_input_tokens')] if type(v) is int) if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
+  MSG_SIDES_REST="${MSG_SIDES_REST#* }"
+  MSG_SIDES_EXACT="${MSG_SIDES_REST%% *}"
+  MSG_CACHE_TOKENS="${MSG_SIDES_REST##* }"
   COST_OK=1
   if [ -n "$MSG_COST_HDR" ] && [ -n "$MSG_COST" ] && [ "$MSG_COST" != None ] && [ "$MSG_COST_HDR" != "$MSG_COST" ]; then COST_OK=0; fi
   priced_cost_ok "$MSG_PROMPT" "$MSG_COMPLETION" "$MSG_COST" "$MSG_COST_HDR" "$MSG_CACHE_TOKENS" 0 "$MSG_SIDES_EXACT" || COST_OK=0
@@ -5205,6 +5271,19 @@ def dispatch():
             for _d in (_det, _idet, _cdet, _odet):
                 if _d.get("audio_tokens") not in (None, 0):
                     error = True
+            # Wave 176 batch C (chat twin): image
+            # tokens (details leaf or top-level)
+            # and side-operation unit quantities
+            # beside a text stream scored 9/9; the
+            # chat surface judged them, the stream
+            # frame never did. Zero stays honest.
+            for _d in (_det, _idet, _cdet, _odet):
+                if _d.get("image_tokens") not in (None, 0):
+                    error = True
+            for _key in ("audio_tokens", "image_tokens",
+                         "seconds", "search_units"):
+                if usage.get(_key) not in (None, 0):
+                    error = True
             for _key in ("accepted_prediction_tokens",
                          "rejected_prediction_tokens"):
                 if _cdet.get(_key) not in (None, 0) \
@@ -5246,6 +5325,22 @@ def dispatch():
         if choice.get("_vibe_finish_locked") is not None:
             error = True
         if choice.get("logprobs") is not None:
+            error = True
+        # Wave 176 batch C (chat twin): a frame
+        # choice stating a stop_sequence the
+        # proof never presented, or a non-clean
+        # Anthropic stop_reason beside the stop
+        # finish, scored 9/9.
+        if choice.get("stop_sequence"):
+            error = True
+        _stop_reason = choice.get("stop_reason")
+        if isinstance(_stop_reason, str) and \
+                _stop_reason.strip().lower() in (
+                "pause_turn",
+                "model_context_window_exceeded",
+                "stop_sequence", "tool_use",
+                "refusal", "max_tokens", "length",
+                "content_filter", "error"):
             error = True
         # A per-choice error, or finish_reason "error", is
         # a stream failure even beside content and [DONE]
@@ -5342,6 +5437,12 @@ def dispatch():
             if isinstance(delta.get("content"), str):
                 content_text += delta["content"]
             if delta.get("error") or delta.get("refusal"):
+                error = True
+            # Wave 176 batch C: search annotations
+            # or an audio delta beside the OK text
+            # scored 9/9 (the chat message twin).
+            if delta.get("annotations") \
+                    or delta.get("audio"):
                 error = True
         reason = choice.get("finish_reason")
         # content_filter/length/refusal beside
@@ -5531,7 +5632,7 @@ else
   # the successful completion's row — a row stating
   # status 500 / error_code beside the id PASSed,
   # proving a failure was recorded, not the proof.
-  if [ "$USTATUS" = 200 ] && headers_ok application/json plain-usage "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" COMP_CREATED_VALUE="$COMP_CREATED" COMP_LATENCY_VALUE="$COMP_LATENCY" COMP_ELAPSED_VALUE="$COMP_ELAPSED" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_PRICES_VALUE="$CATALOG_PRICES" CATALOG_LIMITS_VALUE="$CATALOG_LIMITS" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
+  if [ "$USTATUS" = 200 ] && headers_ok application/json plain-usage "$(printf '%s' "$UBODY" | wc -c)" && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" PROOF_MODEL_VALUE="$MODEL" SERVED_VALUE="$SERVED" COMP_PROMPT_VALUE="$COMP_PROMPT" COMP_COMPLETION_VALUE="$COMP_COMPLETION" COMP_CACHE_VALUE="$COMP_CACHE" COMP_FAILOVERS_VALUE="$COMP_FAILOVERS" COMP_SERVED_MODEL_VALUE="$COMP_SERVED_MODEL" COMP_STRATEGY_VALUE="$COMP_STRATEGY" COMP_AFFINITY_VALUE="$COMP_AFFINITY" COMP_COST_VALUE="$COST_HDR" COMP_CACHE_READ_VALUE="${COMP_CACHE_READ:-}" COMP_CACHE_CREATION_VALUE="${COMP_CACHE_CREATION:-}" COMP_CREATED_VALUE="$COMP_CREATED" COMP_LATENCY_VALUE="$COMP_LATENCY" COMP_ELAPSED_VALUE="$COMP_ELAPSED" CATALOG_IDS_VALUE="$CATALOG_IDS" CATALOG_PRICES_VALUE="$CATALOG_PRICES" CATALOG_LIMITS_VALUE="$CATALOG_LIMITS" CATALOG_CREATED_VALUE="${CATALOG_CREATED:-}" HEALTH_STARTED_VALUE="${HEALTH_STARTED:-}" PROOF_TIMEOUT_VALUE="$TIMEOUT" python3 -c '
 import json, os, sys, time
 want = os.environ["REQ_ID_VALUE"]
 def strict_object(pairs):
@@ -6010,6 +6111,21 @@ def clean_row(r):
         for key, env_key in (
                 ("prompt_tokens", "COMP_PROMPT_VALUE"),
                 ("completion_tokens", "COMP_COMPLETION_VALUE")):
+            stated = os.environ.get(env_key) or ""
+            if (stated.isdigit() and type(r.get(key)) is int
+                    and r.get(key) != int(stated)):
+                return False
+        # Wave 176 batch C: the row cache figures
+        # never met the body cache figures they
+        # record, so a row stating cache_read 5
+        # beside a body stating 0 scored 9/9 (and
+        # the row priced floor read the lie).
+        # Absent on either side stays tolerated.
+        for key, env_key in (
+                ("cache_read_input_tokens",
+                 "COMP_CACHE_READ_VALUE"),
+                ("cache_creation_input_tokens",
+                 "COMP_CACHE_CREATION_VALUE")):
             stated = os.environ.get(env_key) or ""
             if (stated.isdigit() and type(r.get(key)) is int
                     and r.get(key) != int(stated)):

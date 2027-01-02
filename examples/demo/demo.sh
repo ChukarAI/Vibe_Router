@@ -1908,6 +1908,11 @@ if isinstance(usage, dict):
         assert usage.get(_key) in (None, 0), resp
         for _d in (_det, _cdet):
             assert _d.get(_key) in (None, 0), resp
+    # Wave 176 batch C (proof.sh twin): side-
+    # operation unit quantities beside a text
+    # beat completed the demo. Zero stays honest.
+    for _key in ("seconds", "search_units"):
+        assert usage.get(_key) in (None, 0), resp
     for _key in ("accepted_prediction_tokens",
                  "rejected_prediction_tokens"):
         assert _cdet.get(_key) in (None, 0), resp
@@ -1954,6 +1959,21 @@ assert isinstance(finish, str) and finish.strip().lower() in (
 # beside no call at all completed the demo.
 assert choice.get("_vibe_finish_locked") is None, resp
 assert choice.get("logprobs") is None, resp
+# Wave 176 batch C (proof.sh twin): no beat
+# presents stop sequences, yet a stated
+# stop_sequence or a non-clean Anthropic
+# stop_reason (pause_turn beside the stop
+# finish) completed the demo. A null sequence
+# stays honest.
+assert not choice.get("stop_sequence"), resp
+_stop_reason = choice.get("stop_reason")
+assert not (isinstance(_stop_reason, str)
+            and _stop_reason.strip().lower() in (
+                "pause_turn",
+                "model_context_window_exceeded",
+                "stop_sequence", "tool_use",
+                "refusal", "max_tokens", "length",
+                "content_filter", "error")), resp
 message = choice["message"]
 # Wave 166 batch C (proof.sh twin): the converse
 # of wave 144 - a stop finish beside a stated
@@ -2434,6 +2454,15 @@ for event_type, payload in events:
         for _key in ("accepted_prediction_tokens",
                      "rejected_prediction_tokens"):
             assert _cdet.get(_key) in (None, 0), frame
+        # Wave 176 batch C (proof.sh twin): image
+        # tokens and side-operation unit
+        # quantities beside the exact streamed
+        # text completed the demo.
+        for _d in (_det, _cdet):
+            assert _d.get("image_tokens") in (None, 0), frame
+        for _key in ("audio_tokens", "image_tokens",
+                     "seconds", "search_units"):
+            assert usage.get(_key) in (None, 0), frame
     choices = frame.get("choices", [])
     assert isinstance(choices, list), frame
     frame_indexes = [c.get("index") for c in choices
@@ -2454,6 +2483,21 @@ for event_type, payload in events:
         # text completed the demo.
         assert choice.get("_vibe_finish_locked") is None, frame
         assert choice.get("logprobs") is None, frame
+        # Wave 176 batch C (proof.sh twin): a
+        # frame choice stating a stop_sequence
+        # no beat presented, or a non-clean
+        # stop_reason beside the stop finish,
+        # completed the demo.
+        assert not choice.get("stop_sequence"), frame
+        _stop_reason = choice.get("stop_reason")
+        assert not (isinstance(_stop_reason, str)
+                    and _stop_reason.strip().lower() in (
+                        "pause_turn",
+                        "model_context_window_exceeded",
+                        "stop_sequence", "tool_use",
+                        "refusal", "max_tokens",
+                        "length", "content_filter",
+                        "error")), frame
         assert choice.get("index") is None or (
             type(choice.get("index")) is int
             and choice.get("index") >= 0), frame
@@ -2472,6 +2516,11 @@ for event_type, payload in events:
         assert "role" not in delta \
             or delta.get("role") == "assistant", frame
         assert not delta.get("error") and not delta.get("refusal"), frame
+        # Wave 176 batch C (proof.sh twin):
+        # search annotations or an audio delta
+        # beside the exact text completed the demo.
+        assert not (delta.get("annotations")
+                    or delta.get("audio")), frame
         assert delta.get("tool_calls") is None \
             or isinstance(delta.get("tool_calls"), list), frame
         for entry in delta.get("tool_calls") or []:
@@ -2603,7 +2652,13 @@ stop = resp.get("stop_reason")
 # demo; only clean stop labels, no error block.
 assert stop is None or (
     isinstance(stop, str) and stop.strip().lower() in (
-        "end_turn", "stop_sequence")), resp
+        "end_turn",)), resp
+# Wave 176 batch C (proof.sh twin): the beat
+# presents no stop sequences, yet a
+# stop_sequence ending stating its sequence
+# completed the demo; only end_turn states
+# here, a null sequence stays honest.
+assert not resp.get("stop_sequence"), resp
 # Wave 132 batch C: an invented content block type
 # beside the expected text completed the demo.
 # Wave 175 batch C (proof.sh twin): the beat
