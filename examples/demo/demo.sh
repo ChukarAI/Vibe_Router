@@ -2119,6 +2119,27 @@ for other in resp["choices"][1:]:
         and clean_tool_calls(other_message.get("tool_calls")), resp
 content = message["content"]
 assert isinstance(content, str), content
+# Wave 180 batch C (proof.sh twin): the output
+# text never met the stated completion figure
+# it counts, so 100000 characters beside the
+# exact mock usage (9 completion tokens)
+# completed the demo. A generous 1024
+# characters per stated token bounds it; the
+# mock text stays far inside.
+_stated = None
+if isinstance(usage, dict):
+    for _key in ("completion_tokens",
+                 "output_tokens"):
+        if type(usage.get(_key)) is int:
+            _stated = usage[_key]
+            break
+if _stated is not None:
+    _chars = len(content) + sum(
+        len(message[_key])
+        for _key in ("reasoning_content",
+                     "reasoning")
+        if isinstance(message.get(_key), str))
+    assert _chars <= _stated * 1024, resp
 print(content)'
 }
 # The beats below printed the content without
@@ -2235,6 +2256,9 @@ def strict_object(pairs):
         obj[key] = value
     return obj
 parts, done, finished = [], False, False
+# Wave 180 batch C (proof.sh twin): reasoning
+# delta characters beside the exact text.
+reasoning_chars = 0
 frame_identity = {}
 seen_indexes = set()
 tool_indexes = set()
@@ -2680,6 +2704,10 @@ for event_type, payload in events:
         assert isinstance(content, str), frame
         assert not finished or not content, frame
         parts.append(content)
+        for _key in ("reasoning_content",
+                     "reasoning"):
+            if isinstance(delta.get(_key), str):
+                reasoning_chars += len(delta[_key])
         if finish is not None:
             # Wave 144 batch C (proof.sh twin): a
             # tool finish beside no tool delta
@@ -2704,6 +2732,14 @@ text = "".join(parts)
 print("  streamed: " + text)
 assert done, "stream never sent [DONE]"
 assert text == "Hello from the mock-backup upstream, routed by Vibe Router.", text
+# Wave 180 batch C (proof.sh twin): the exact
+# text rode beside 100000 reasoning characters
+# and the exact mock usage (9 completion
+# tokens) completed the demo; output text
+# states at most a generous 1024 characters
+# per stated token.
+assert len(text) + reasoning_chars <= 9 * 1024, \
+    reasoning_chars
 '
 assert_ctype text/event-stream
 assert_headers_clean stream
@@ -2944,6 +2980,20 @@ assert not resp.get("stop_sequence") \
 # beside the exact-zero cost header completed
 # the demo.
 assert isinstance(usage, dict), resp
+# Wave 180 batch C (proof.sh twin): the output
+# text (text plus thinking blocks) never met
+# the stated output figure, so 100000
+# characters beside the exact mock usage
+# (9 output tokens) completed the demo; a
+# generous 1024 characters per stated token
+# bounds it.
+_chars = sum(
+    len(_block[_key])
+    for _block in resp.get("content", [])
+    if isinstance(_block, dict)
+    for _key in ("text", "thinking")
+    if isinstance(_block.get(_key), str))
+assert _chars <= 9 * 1024, resp
 assert (usage.get("input_tokens"),
         usage.get("output_tokens")) == (12, 9), resp
 assert type(usage.get("cost_micros")) is int \

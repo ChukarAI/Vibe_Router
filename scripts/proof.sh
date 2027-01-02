@@ -2047,6 +2047,43 @@ if isinstance(choices, list):
                 or message.get("annotations")
                 or message.get("audio")):
             sys.exit(1)
+# Wave 180 batch C: the stated completion figure
+# met the cost, the catalog, and the usage row,
+# but never the output text it counts, so a
+# completion stating 1 token beside 100000
+# characters of content (or reasoning) scored
+# 9/9 - the priced cost of the lie exact. The
+# proof caps the request at 512 tokens; output
+# text (visible plus reasoning, per choice)
+# states at most a generous 1024 characters
+# per stated token, or per capped token when
+# no figure states. Honest text stays far
+# inside the bound.
+_usage = d.get("usage")
+_stated = None
+if isinstance(_usage, dict):
+    for _key in ("completion_tokens",
+                 "output_tokens"):
+        if type(_usage.get(_key)) is int:
+            _stated = _usage[_key]
+            break
+_bound = (_stated if _stated is not None
+          else 512) * 1024
+if isinstance(choices, list):
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+        _chars = sum(
+            len(message[_key])
+            for _key in ("content",
+                         "reasoning_content",
+                         "reasoning")
+            if isinstance(message.get(_key), str))
+        if _chars > _bound:
+            sys.exit(1)
 usage = d.get("usage")
 if isinstance(usage, dict):
     # Wave 176 batch C: side-operation unit
@@ -3272,6 +3309,57 @@ else:
                     and not set(block) <= {
                         "type", "id", "name", "input"}:
                 sys.exit(1)
+# Wave 180 batch C (chat twin in unearned_ok):
+# the output text never met the stated output
+# figure it counts, so a response/message
+# stating 1 output token beside 100000
+# characters of text (or reasoning summary /
+# thinking) scored 9/9. The proof caps the
+# request at 512 tokens; output text states
+# at most a generous 1024 characters per
+# stated token, or per capped token when no
+# figure states. The responses output_text
+# restates the message text and counts once.
+_stated = usage.get("output_tokens") \
+    if isinstance(usage, dict) else None
+_bound = (_stated if type(_stated) is int
+          else 512) * 1024
+_chars = 0
+if sys.argv[1] == "responses":
+    _output = d.get("output")
+    if isinstance(_output, list) and _output:
+        for _item in _output:
+            if not isinstance(_item, dict):
+                continue
+            _content = _item.get("content")
+            if isinstance(_content, list):
+                _chars += sum(
+                    len(_block["text"])
+                    for _block in _content
+                    if isinstance(_block, dict)
+                    and isinstance(
+                        _block.get("text"), str))
+            _summary = _item.get("summary")
+            if isinstance(_summary, list):
+                _chars += sum(
+                    len(_block["text"])
+                    for _block in _summary
+                    if isinstance(_block, dict)
+                    and isinstance(
+                        _block.get("text"), str))
+    elif isinstance(d.get("output_text"), str):
+        _chars = len(d["output_text"])
+else:
+    _content = d.get("content")
+    if isinstance(_content, list):
+        _chars = sum(
+            len(_block[_key])
+            for _block in _content
+            if isinstance(_block, dict)
+            for _key in ("text", "thinking")
+            if isinstance(_block.get(_key), str))
+if _chars > _bound:
+    sys.exit(1)
 ' "$1"
 }
 
@@ -4890,6 +4978,12 @@ try:
 except Exception:
     print("unreadable"); sys.exit(0)
 content_text = ""
+# Wave 180 batch C (chat twin): accumulated
+# output characters (content plus reasoning
+# deltas) and the largest stated completion
+# figure, judged against each other below.
+output_chars = 0
+stated_completion = None
 finish = done = error = False
 frame_identity = {}
 seen_indexes = set()
@@ -4918,6 +5012,7 @@ data_lines = []
 
 def dispatch():
     global done, error, finish, content_text, frame_identity, stream_cost
+    global output_chars, stated_completion
     if not data_lines and not event_type:
         return
     payload = "\n".join(data_lines).strip()
@@ -5213,6 +5308,11 @@ def dispatch():
             if _eff_prompt is not None \
                     and _eff_prompt > 1000000:
                 error = True
+            if _eff_completion is not None and (
+                    stated_completion is None
+                    or _eff_completion
+                    > stated_completion):
+                stated_completion = _eff_completion
             if _eff_completion is not None \
                     and _eff_completion > 512:
                 error = True
@@ -5561,6 +5661,11 @@ def dispatch():
                     index if type(index) is int else position)
             if isinstance(delta.get("content"), str):
                 content_text += delta["content"]
+                output_chars += len(delta["content"])
+            for _key in ("reasoning_content",
+                         "reasoning"):
+                if isinstance(delta.get(_key), str):
+                    output_chars += len(delta[_key])
             if delta.get("error") or delta.get("refusal"):
                 error = True
             # Wave 176 batch C: search annotations
@@ -5634,6 +5739,17 @@ for raw_line in text.splitlines():
         # judges the frame an error.
         event_type = "error"
 dispatch()
+# Wave 180 batch C (chat twin): the streamed
+# output text never met the stated completion
+# figure it counts, so 100000 characters
+# beside a stated 1 token (or past the
+# 512-token request cap beside no figure)
+# scored 9/9. A generous 1024 characters per
+# token bounds it; honest text stays inside.
+if output_chars > (stated_completion
+        if stated_completion is not None
+        else 512) * 1024:
+    error = True
 # Wave 134 batch C: a single choice stating index 5
 # (the proof asks for one choice; indexes state
 # 0..n-1) and frames naming another model than
