@@ -3061,6 +3061,95 @@ async fn clear_account_own_suspended_sibling_skipped_inside_other_terminal_wave1
 }
 
 #[tokio::test]
+async fn partitive_terminal_and_daily_free_one_send_fast_429_wave176() {
+    // Wave 176 batch A: a verdict stated for a
+    // partitive subset (`some of the accounts are
+    // suspended`) states no verdict on this
+    // candidate: the 400 stands terminal with no
+    // sibling skip or cooldown booked against the
+    // healthy account. Daily-free quota-dead pin:
+    // a single candidate stating its daily free
+    // allowance exhausted gets exactly one send
+    // and a fast 429, no retry burn.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("some of the accounts are suspended"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) = explained(&r, chain_body()).await;
+    let err = routed.expect_err("partitive subset stands terminal");
+    assert_eq!(err.status(), 400, "{}", err.message());
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "sibling not contacted on a partitive statement"
+    );
+    assert!(
+        !outcomes(&explain).contains(&"blocked_cooldown"),
+        "no cooldown booked: {:?}",
+        outcomes(&explain)
+    );
+    // Daily-free quota-dead: one send, fast 429.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            429,
+            err_body("daily free allowance exhausted"),
+        )],
+    );
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let started = std::time::Instant::now();
+    let (routed, _explain) = explained(&r, chain_body()).await;
+    let err = routed.expect_err("daily-free quota-dead fails fast");
+    assert_eq!(err.status(), 429, "{}", err.message());
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "exactly one send on daily-free quota-dead"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "fast 429, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn clear_account_own_suspended_sibling_skipped_pronoun_possessive_terminal_wave175() {
     // Wave 175 batch A: a verdict stated under a
     // his/her/their pronoun possessive states no
