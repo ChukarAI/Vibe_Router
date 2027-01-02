@@ -1831,6 +1831,119 @@ async fn ends_in_number_and_control_hosts_state_nothing_wave176() {
 }
 
 #[tokio::test]
+async fn idna_mapped_and_invalid_punycode_hosts_state_nothing_wave177() {
+    // Wave 177 batch B: the wave-176 host shape, one
+    // IDNA mapping over. The WHATWG/IDNA parser maps
+    // a fullwidth or circled spelling of localhost
+    // (and of a numeric host) onto the blocked name
+    // itself, and rejects an invalid punycode label,
+    // a combining-mark-initial label, a ZWJ-carrying
+    // label, and a private-use label outright. The
+    // Router already stated such entries nothing;
+    // the deploy mirror/watchdog byte judges read
+    // them as plain domains, so a publish reduced to
+    // them passed there, served, and overwrote the
+    // last-good bytes the Router could never apply
+    // (plant, 17 spellings). Both judges now
+    // normalize each label through IDNA and validate
+    // punycode round-trips; valid unicode/punycode
+    // hosts still pass there (plant). This pins the
+    // Router side so widening either judge reopens
+    // the poison loudly.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub",
+                 "base_url":"https://93.184.216.34/v1/chat/completions",
+                 "models":[{"id":"m1"}]},
+                {"id":"otherpub",
+                 "base_url":"https://93.184.216.35/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("catpub").is_some());
+
+    for base_url in [
+        // Fullwidth / circled localhost, mapped onto
+        // the blocked name (double trailing dot too:
+        // the mapped host still ends in localhost).
+        "https://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/v1/chat/completions",
+        "https://\u{24db}\u{24de}\u{24d2}\u{24d0}\u{24db}\u{24d7}\u{24de}\u{24e2}\u{24e3}/v1/chat/completions",
+        "https://foo.\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/v1/chat/completions",
+        "https://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}../v1/chat/completions",
+        // IDNA-mapped numeric hosts: fullwidth 0x7f
+        // is 0.0.0.127, a circled-digit last label
+        // ends in a number.
+        "https://\u{ff10}\u{ff58}\u{ff17}\u{ff46}/v1/chat/completions",
+        "https://example.\u{2460}\u{2461}\u{2462}/v1/chat/completions",
+        // Invalid punycode, ASCII and fullwidth.
+        "https://xn--.com/v1/chat/completions",
+        "https://xn--a.com/v1/chat/completions",
+        "https://xn--n3h-.com/v1/chat/completions",
+        "https://\u{ff58}\u{ff4e}--\u{ff41}.com/v1/chat/completions",
+        // Combining-mark-initial, ZWJ-carrying, and
+        // private-use labels are IDNA errors.
+        "https://\u{301}example.com/v1/chat/completions",
+        "https://exa\u{200d}mple.com/v1/chat/completions",
+        "https://\u{e000}.example.com/v1/chat/completions",
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": [
+                    {"id":"ghostpub","base_url":base_url,
+                     "models":[{"id":"m1"}]}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("catpub").is_some() && registry.provider("otherpub").is_some(),
+            "IDNA-mapped/invalid base_url {base_url:?} keeps last-good"
+        );
+        assert!(registry.provider("ghostpub").is_none());
+    }
+
+    // Whole feed reduced to such entries: states
+    // nothing, errors for fast-retry, last-good
+    // stands.
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"ghostpub",
+             "base_url":"https://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ],
+        "keyless_endpoints": [
+            {"name":"Ghost API","base_url":"https://xn--a.com/v1",
+             "models":["ghost-model"]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    assert!(
+        sync_remote_catalog(
+            &reqwest::Client::new(),
+            &registry,
+            &mock.url(),
+            &mut tracked
+        )
+        .await
+        .is_err(),
+        "IDNA-mapped/invalid-host-only feed states nothing"
+    );
+    assert!(registry.provider("catpub").is_some(), "last-good kept");
+}
+
+#[tokio::test]
 async fn provider_models_overlay_applies_to_catalog_owned_openrouter_wave175() {
     // Wave 175 batch B: the provider_models overlay
     // judged OpenRouter persistence before the

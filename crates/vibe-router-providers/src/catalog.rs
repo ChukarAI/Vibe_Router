@@ -468,6 +468,20 @@ fn stated_chain_entry(entry: &str) -> bool {
 /// same spellings (a double trailing dot stays a
 /// domain, as it parses here). Pinned by
 /// `ends_in_number_and_control_hosts_state_nothing_wave176`.
+/// Wave 177 batch B: IDNA mapping was invisible to
+/// the byte judges one spelling over - a fullwidth
+/// or circled `localhost` (or numeric host) maps
+/// onto the blocked name here, and an invalid
+/// punycode label, a combining-mark-initial label, a
+/// ZWJ/ZWNJ-carrying label, or a private-use label
+/// is an IDNA error here, yet all read as plain
+/// domains there, so a publish reduced to them
+/// overwrote the mirror/watchdog last-good bytes
+/// (plant, 17 spellings). Both judges now normalize
+/// each label through IDNA and validate punycode
+/// round-trips before judging; valid unicode and
+/// punycode hosts still pass there (plant). Pinned
+/// by `idna_mapped_and_invalid_punycode_hosts_state_nothing_wave177`.
 fn stated_legacy_provider(provider: &CatalogProvider, registry: &Registry) -> bool {
     stated_provider_id(&provider.id)
         && provider.models.iter().any(|m| usable_model_id(&m.id))
