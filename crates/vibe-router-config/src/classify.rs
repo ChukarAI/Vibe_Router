@@ -6865,4 +6865,61 @@ mod tests {
             "all of your accounts keeps its verdict: {outcome:?}"
         );
     }
+
+    #[test]
+    fn lost_access_numeric_indefinite_and_friends_wave177() {
+        // Wave 177 batch A: the lost-access forms and
+        // the you-are-terminated / you're-suspended
+        // subjects matched no default text needle, so
+        // a 400 envelope stopped terminal where their
+        // access-ended / you-are-suspended twins book
+        // their verdict. A verdict under a numeric
+        // subset, an indefinite subject, a the-other
+        // governor, or an account suspended but paid
+        // and a quota exceeded but reset state
+        // nothing on this candidate; most accounts
+        // and quota renewed keep their verdicts, and
+        // seat suspended stays deferred.
+        let c = classifier(default_error_rules());
+        for body in [
+            "you lost access",
+            "lost access to this workspace",
+            "access lost",
+            "you are terminated",
+            "you're suspended",
+            "you got banned",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                !matches!(outcome, Outcome::ClientError { .. }),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "two accounts are suspended",
+            "an account is suspended",
+            "a handful of accounts are suspended",
+            "quota exceeded for the other account",
+            "account suspended but paid",
+            "quota exceeded but reset",
+            "seat suspended",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "most accounts are suspended", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "most accounts keeps its verdict: {outcome:?}"
+        );
+        let outcome = c.classify(400, "quota exceeded but renewed", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "quota renewed keeps its verdict: {outcome:?}"
+        );
+    }
 }
