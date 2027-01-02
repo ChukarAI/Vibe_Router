@@ -1730,6 +1730,114 @@ async fn unregistrable_collection_judged_wave174() {
 }
 
 #[tokio::test]
+async fn provider_models_overlay_applies_to_catalog_owned_openrouter_wave175() {
+    // Wave 175 batch B: the provider_models overlay
+    // judged OpenRouter persistence before the
+    // providers_catalog loop ran, so the
+    // current-catalog-runtime and protected-catalog
+    // arms of that judgment were dead: an openrouter
+    // registration the catalog collection itself owns
+    // (auto-registered under qualifying terms, then
+    // refreshed or malformed-protected) never counted
+    // as persistent, and the overlay specs (context,
+    // tools, tier, free claim) never landed on it, on
+    // the registering sync or any later one. The
+    // daily-free candidates still named its models,
+    // resolving only through passthrough with unknown
+    // metadata. A legacy-owned or file openrouter
+    // overlaid fine, so the hole was exactly the
+    // catalog-owned shape.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let feed = |context: u64| {
+        serde_json::json!({
+            "providers_catalog": [
+                catalog_entry("openrouter", "truly_free", false, "openai_compat")
+            ],
+            "provider_models": [
+                {"id":"vendor/free:free","context_length":context,
+                 "supports_tools":true}
+            ]
+        })
+    };
+    sync_feed(&registry, &mut tracked, feed(64000)).await;
+    let provider = registry.provider("openrouter").expect("registered");
+    let overlay = provider
+        .models
+        .iter()
+        .find(|m| m.id == "vendor/free:free")
+        .expect("provider_models overlay lands on the registering sync");
+    assert_eq!(overlay.context, Some(64000));
+    assert_eq!(overlay.supports_tools, Some(true));
+
+    // Refresh sync: the overlay tracks the stated
+    // metadata instead of dropping with the reset
+    // provider_models contribution.
+    sync_feed(&registry, &mut tracked, feed(32000)).await;
+    let provider = registry.provider("openrouter").expect("still registered");
+    assert_eq!(
+        provider
+            .models
+            .iter()
+            .find(|m| m.id == "vendor/free:free")
+            .and_then(|m| m.context),
+        Some(32000),
+        "overlay refreshes on a catalog-owned openrouter"
+    );
+
+    // A malformed providers_catalog entry protects
+    // the registration; the overlay still applies
+    // beside that protection.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [
+                {"provider_id":"openrouter","models":"bogus"}
+            ],
+            "provider_models": [
+                {"id":"vendor/free:free","context_length":16000,
+                 "supports_tools":true}
+            ]
+        }),
+    )
+    .await;
+    let provider = registry.provider("openrouter").expect("protected");
+    assert_eq!(
+        provider
+            .models
+            .iter()
+            .find(|m| m.id == "vendor/free:free")
+            .and_then(|m| m.context),
+        Some(16000),
+        "overlay applies beside malformed-entry protection"
+    );
+
+    // A terms change still deregisters the anonymous
+    // route: the overlay mention must not protect a
+    // catalog-owned registration its own collection
+    // no longer qualifies.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [
+                catalog_entry("openrouter", "truly_free", true, "openai_compat")
+            ],
+            "provider_models": [
+                {"id":"vendor/free:free","context_length":16000,
+                 "supports_tools":true}
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("openrouter").is_none(),
+        "terms change deregisters despite provider_models"
+    );
+}
+
+#[tokio::test]
 async fn disabled_runtime_provider_is_not_reregistered_by_catalog_refresh() {
     // M-4: an operator-disabled runtime provider (enabled:false —
     // deregistered, disable remembered) must stay deregistered

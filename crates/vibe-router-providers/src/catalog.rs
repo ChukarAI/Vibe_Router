@@ -3339,136 +3339,6 @@ async fn apply_catalog_doc(
         }
     }
 
-    // OpenRouter overlay from `provider_models`: only while an
-    // openrouter provider will still exist after cleanup — a file
-    // provider, an externally authored runtime one, one refreshed
-    // this sync, or a catalog registration retained because its
-    // owning collection is absent from this feed.
-    // A truncated owning collection retains its tail
-    // registrations (see stale cleanup), so an openrouter in
-    // the tail persists exactly as under an absent collection.
-    // A nested-model cut of the openrouter catalog entry also
-    // retains it (refresh skipped below, after this section).
-    let openrouter_catalog_cut = catalog
-        .providers_catalog
-        .iter()
-        .zip(&catalog_models_cut)
-        .any(|(entry, cut)| *cut && entry.provider_id == "openrouter");
-    let openrouter_retained = (tracked.legacy_runtime.contains("openrouter")
-        && (!providers_present || providers_truncated))
-        || (tracked.catalog_runtime.contains("openrouter")
-            && (!providers_catalog_present
-                || providers_catalog_truncated
-                || openrouter_catalog_cut))
-        || (tracked.keyless_runtime.contains("openrouter")
-            && (!keyless_present || keyless_truncated));
-    // Protection counts only from the collection that owns the
-    // registration: a legacy overlay mention must not make a
-    // catalog-owned openrouter look persistent while
-    // `providers_catalog: []` is about to deregister it (and
-    // vice versa).
-    let openrouter_protected = (tracked.legacy_runtime.contains("openrouter")
-        && protected_legacy.contains("openrouter"))
-        || (tracked.catalog_runtime.contains("openrouter")
-            && protected_catalog.contains("openrouter"))
-        || (tracked.keyless_runtime.contains("openrouter")
-            && protected_keyless.contains("openrouter"));
-    let openrouter_is_persistent = registry.provider("openrouter").is_some()
-        && (registry.is_file_provider("openrouter")
-            || !tracked.contains("openrouter")
-            || current_legacy_runtime.contains("openrouter")
-            || current_catalog_runtime.contains("openrouter")
-            || current_keyless_runtime.contains("openrouter")
-            || openrouter_protected
-            || openrouter_retained);
-    if provider_models_present {
-        // Ids the head actually listed, eligible or not: retention
-        // below must not resurrect a candidate the head stated
-        // and disqualified (`free: false` / positive price).
-        let head_model_ids: HashSet<&str> = catalog
-            .provider_models
-            .iter()
-            .map(|entry| entry.id.as_str())
-            .collect();
-        daily_provider_models = catalog
-            .provider_models
-            .iter()
-            .filter(|entry| entry.daily_free_eligible())
-            .map(|entry| format!("openrouter/{}", entry.id))
-            .collect();
-        // Malformed entries keep their previous candidate: the model
-        // was stated before and a parse error is not a delisting.
-        for model_id in &malformed_provider_models {
-            let candidate = format!("openrouter/{model_id}");
-            if !head_model_ids.contains(model_id.as_str())
-                && tracked.daily_provider_models.contains(&candidate)
-                && !daily_provider_models.contains(&candidate)
-            {
-                daily_provider_models.push(candidate);
-            }
-        }
-        if provider_models_truncated {
-            // Tail models were stated, just past the cap: retain
-            // previous candidates the truncated head does not
-            // list instead of dropping them from daily-free.
-            let fresh: HashSet<&str> = daily_provider_models.iter().map(String::as_str).collect();
-            let retained: Vec<String> = tracked
-                .daily_provider_models
-                .iter()
-                .filter(|candidate| {
-                    !fresh.contains(candidate.as_str())
-                        && !candidate
-                            .strip_prefix("openrouter/")
-                            .is_some_and(|id| head_model_ids.contains(id))
-                })
-                .cloned()
-                .collect();
-            daily_provider_models.extend(retained);
-        }
-        if !catalog.provider_models.is_empty() && openrouter_is_persistent {
-            let mut specs: Vec<ModelSpec> = catalog
-                .provider_models
-                .iter()
-                .filter_map(RadarProviderModel::to_spec)
-                .collect();
-            if provider_models_truncated || !malformed_provider_models.is_empty() {
-                if let Some(previous) = tracked.provider_model_overlays.get("openrouter") {
-                    let fresh_ids: HashSet<String> = specs.iter().map(|m| m.id.clone()).collect();
-                    // Only the malformed entries' own models are
-                    // protected from delisting; retaining every
-                    // previous model let one bad entry keep
-                    // delisted models serving indefinitely. Under
-                    // truncation every previous model the head
-                    // does not list may be in the tail, so all of
-                    // them are retained.
-                    specs.extend(
-                        previous
-                            .iter()
-                            .filter(|m| {
-                                !fresh_ids.contains(&m.id)
-                                    && (provider_models_truncated
-                                        || malformed_provider_models.contains(&m.id))
-                            })
-                            .cloned(),
-                    );
-                }
-            }
-            provider_model_overlays.insert("openrouter".to_string(), specs);
-            current.insert("openrouter".to_string());
-            // No protected-set insert: provider_models owns no
-            // runtime registration, so its overlay mention must
-            // not block the owning collection's cleanup.
-            if !registry.is_file_provider("openrouter")
-                && registry
-                    .runtime_provider("openrouter")
-                    .as_deref()
-                    .is_some_and(|p| !is_anonymous_catalog_shape(p))
-            {
-                untracked.insert("openrouter".to_string());
-            }
-        }
-    }
-
     // `providers_catalog[]`: Radar's full discovered-provider list.
     // Registration policy is deliberately narrow — auto-register
     // anonymously ONLY when the entry states keyless + truly_free +
@@ -3575,9 +3445,9 @@ async fn apply_catalog_doc(
             continue;
         }
         if current.contains(&id) {
-            // Already handled this sync (legacy `providers` or the
-            // OpenRouter overlay): metadata overlay only, so the two
-            // collections cannot fight over one registration. A
+            // Already handled this sync (legacy `providers`):
+            // metadata overlay only, so the two collections
+            // cannot fight over one registration. A
             // model list cut by the shared budget contributes its
             // previous overlay instead of the partial list.
             if catalog_models_cut[entry_index] {
@@ -4141,6 +4011,153 @@ async fn apply_catalog_doc(
             .cloned()
             .collect();
         daily_keyless.extend(retained);
+    }
+
+    // OpenRouter overlay from `provider_models`: only while an
+    // openrouter provider will still exist after cleanup — a file
+    // provider, an externally authored runtime one, one refreshed
+    // this sync, or a catalog registration retained because its
+    // owning collection is absent from this feed.
+    // Wave 175 batch B: this section runs after the legacy,
+    // providers_catalog, and keyless loops, not before them.
+    // Judged before the providers_catalog loop, the
+    // current-catalog-runtime and protected-catalog arms below
+    // were dead, so a catalog-owned openrouter (auto-registered
+    // under qualifying terms, then refreshed or
+    // malformed-protected) never counted as persistent and the
+    // overlay specs never landed on it, while its daily-free
+    // candidates resolved only through passthrough with unknown
+    // metadata. Pinned by
+    // `provider_models_overlay_applies_to_catalog_owned_openrouter_wave175`.
+    // A truncated owning collection retains its tail
+    // registrations (see stale cleanup), so an openrouter in
+    // the tail persists exactly as under an absent collection.
+    // A nested-model cut of the openrouter catalog entry also
+    // retains it (its refresh was skipped above).
+    let openrouter_catalog_cut = catalog
+        .providers_catalog
+        .iter()
+        .zip(&catalog_models_cut)
+        .any(|(entry, cut)| *cut && entry.provider_id == "openrouter");
+    let openrouter_retained = (tracked.legacy_runtime.contains("openrouter")
+        && (!providers_present || providers_truncated))
+        || (tracked.catalog_runtime.contains("openrouter")
+            && (!providers_catalog_present
+                || providers_catalog_truncated
+                || openrouter_catalog_cut))
+        || (tracked.keyless_runtime.contains("openrouter")
+            && (!keyless_present || keyless_truncated));
+    // Protection counts only from the collection that owns the
+    // registration: a legacy overlay mention must not make a
+    // catalog-owned openrouter look persistent while
+    // `providers_catalog: []` is about to deregister it (and
+    // vice versa).
+    let openrouter_protected = (tracked.legacy_runtime.contains("openrouter")
+        && protected_legacy.contains("openrouter"))
+        || (tracked.catalog_runtime.contains("openrouter")
+            && protected_catalog.contains("openrouter"))
+        || (tracked.keyless_runtime.contains("openrouter")
+            && protected_keyless.contains("openrouter"));
+    // Existence reads the runtime layer too: inside the
+    // batch the merged view `provider()` serves is still
+    // the pre-sync one, so a registration installed this
+    // sync (any collection) is invisible there and the
+    // overlay waited a whole sync to land.
+    let openrouter_is_persistent = (registry.provider("openrouter").is_some()
+        || registry.runtime_provider("openrouter").is_some())
+        && (registry.is_file_provider("openrouter")
+            || !tracked.contains("openrouter")
+            || current_legacy_runtime.contains("openrouter")
+            || current_catalog_runtime.contains("openrouter")
+            || current_keyless_runtime.contains("openrouter")
+            || openrouter_protected
+            || openrouter_retained);
+    if provider_models_present {
+        // Ids the head actually listed, eligible or not: retention
+        // below must not resurrect a candidate the head stated
+        // and disqualified (`free: false` / positive price).
+        let head_model_ids: HashSet<&str> = catalog
+            .provider_models
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        daily_provider_models = catalog
+            .provider_models
+            .iter()
+            .filter(|entry| entry.daily_free_eligible())
+            .map(|entry| format!("openrouter/{}", entry.id))
+            .collect();
+        // Malformed entries keep their previous candidate: the model
+        // was stated before and a parse error is not a delisting.
+        for model_id in &malformed_provider_models {
+            let candidate = format!("openrouter/{model_id}");
+            if !head_model_ids.contains(model_id.as_str())
+                && tracked.daily_provider_models.contains(&candidate)
+                && !daily_provider_models.contains(&candidate)
+            {
+                daily_provider_models.push(candidate);
+            }
+        }
+        if provider_models_truncated {
+            // Tail models were stated, just past the cap: retain
+            // previous candidates the truncated head does not
+            // list instead of dropping them from daily-free.
+            let fresh: HashSet<&str> = daily_provider_models.iter().map(String::as_str).collect();
+            let retained: Vec<String> = tracked
+                .daily_provider_models
+                .iter()
+                .filter(|candidate| {
+                    !fresh.contains(candidate.as_str())
+                        && !candidate
+                            .strip_prefix("openrouter/")
+                            .is_some_and(|id| head_model_ids.contains(id))
+                })
+                .cloned()
+                .collect();
+            daily_provider_models.extend(retained);
+        }
+        if !catalog.provider_models.is_empty() && openrouter_is_persistent {
+            let mut specs: Vec<ModelSpec> = catalog
+                .provider_models
+                .iter()
+                .filter_map(RadarProviderModel::to_spec)
+                .collect();
+            if provider_models_truncated || !malformed_provider_models.is_empty() {
+                if let Some(previous) = tracked.provider_model_overlays.get("openrouter") {
+                    let fresh_ids: HashSet<String> = specs.iter().map(|m| m.id.clone()).collect();
+                    // Only the malformed entries' own models are
+                    // protected from delisting; retaining every
+                    // previous model let one bad entry keep
+                    // delisted models serving indefinitely. Under
+                    // truncation every previous model the head
+                    // does not list may be in the tail, so all of
+                    // them are retained.
+                    specs.extend(
+                        previous
+                            .iter()
+                            .filter(|m| {
+                                !fresh_ids.contains(&m.id)
+                                    && (provider_models_truncated
+                                        || malformed_provider_models.contains(&m.id))
+                            })
+                            .cloned(),
+                    );
+                }
+            }
+            provider_model_overlays.insert("openrouter".to_string(), specs);
+            current.insert("openrouter".to_string());
+            // No protected-set insert: provider_models owns no
+            // runtime registration, so its overlay mention must
+            // not block the owning collection's cleanup.
+            if !registry.is_file_provider("openrouter")
+                && registry
+                    .runtime_provider("openrouter")
+                    .as_deref()
+                    .is_some_and(|p| !is_anonymous_catalog_shape(p))
+            {
+                untracked.insert("openrouter".to_string());
+            }
+        }
     }
 
     // Apply merged overlays (legacy, then provider_models, then
