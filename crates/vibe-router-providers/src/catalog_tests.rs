@@ -1944,6 +1944,142 @@ async fn idna_mapped_and_invalid_punycode_hosts_state_nothing_wave177() {
 }
 
 #[tokio::test]
+async fn authority_spellings_state_nothing_wave178() {
+    // Wave 178 batch B: the wave-177 host shape, one
+    // authority part over. The WHATWG parser rejects a
+    // non-ASCII digit port (fullwidth/Arabic-Indic
+    // digits Python's isdigit/int read as a number), a
+    // bracketed non-IPv6 host (public IPv4, domain,
+    // vFuture, percent-encoded bracket colon), and a
+    // percent left in the host after one decode, yet
+    // the deploy mirror/watchdog byte judges read all
+    // of them as stated, so a publish reduced to such
+    // entries passed there, served, and overwrote the
+    // last-good bytes the Router could never apply
+    // (plant). A superscript or 5000-digit port and a
+    // 5000-digit numeric timestamp string crashed the
+    // byte judges outright (Python int() digit limit):
+    // the mirror dropped the request without answering
+    // its standing last-good, and a valid
+    // huge-leading-zero port froze in the watchdog.
+    // Both judges now bound the port as ASCII digits,
+    // require a bracketed IPv6 literal as written,
+    // reject a leftover percent, and state no
+    // watermark for an over-long numeric timestamp.
+    // This pins the Router side so widening either
+    // judge reopens the poison loudly.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub",
+                 "base_url":"https://93.184.216.34/v1/chat/completions",
+                 "models":[{"id":"m1"}]},
+                {"id":"otherpub",
+                 "base_url":"https://93.184.216.35/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("catpub").is_some());
+
+    let huge_port = format!("https://example.com:{}/v1", "9".repeat(5000));
+    for base_url in [
+        "https://example.com:\u{ff18}\u{ff10}/v1".to_string(),
+        "https://example.com:\u{660}\u{668}\u{660}/v1".to_string(),
+        "https://example.com:\u{b2}/v1".to_string(),
+        huge_port,
+        "https://[93.184.216.34]/v1".to_string(),
+        "https://[example.com]/v1".to_string(),
+        "https://[v1.fe80]/v1".to_string(),
+        "https://[%3a%3affff:5db8:d822]/v1".to_string(),
+        "https://example%2563om/v1".to_string(),
+    ] {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers": [
+                    {"id":"ghostpub","base_url":base_url,
+                     "models":[{"id":"m1"}]}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            }),
+        )
+        .await;
+        assert!(
+            registry.provider("catpub").is_some() && registry.provider("otherpub").is_some(),
+            "authority-spelling base_url {base_url:?} keeps last-good"
+        );
+        assert!(registry.provider("ghostpub").is_none());
+    }
+
+    // The valid twin the byte judges used to crash
+    // on: a huge-leading-zero port parses here and
+    // registers, beside a huge numeric timestamp
+    // string stating no watermark.
+    let leading_zero = format!(
+        "https://93.184.216.36:{}80/v1/chat/completions",
+        "0".repeat(5000)
+    );
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "generated_at": "9".repeat(5000),
+            "providers": [
+                {"id":"catpub",
+                 "base_url":"https://93.184.216.34/v1/chat/completions",
+                 "models":[{"id":"m1"}]},
+                {"id":"zeropub","base_url":leading_zero,
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("zeropub").is_some(),
+        "huge-leading-zero port registers"
+    );
+
+    // Whole feed reduced to such entries: states
+    // nothing, errors for fast-retry, last-good
+    // stands.
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"ghostpub",
+             "base_url":"https://[93.184.216.34]/v1",
+             "models":[{"id":"m1"}]}
+        ],
+        "keyless_endpoints": [
+            {"name":"Ghost API",
+             "base_url":"https://example.com:\u{ff18}\u{ff10}/v1",
+             "models":["ghost-model"]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    assert!(
+        sync_remote_catalog(
+            &reqwest::Client::new(),
+            &registry,
+            &mock.url(),
+            &mut tracked
+        )
+        .await
+        .is_err(),
+        "authority-spelling-only feed states nothing"
+    );
+    assert!(registry.provider("catpub").is_some(), "last-good kept");
+}
+
+#[tokio::test]
 async fn provider_models_overlay_applies_to_catalog_owned_openrouter_wave175() {
     // Wave 175 batch B: the provider_models overlay
     // judged OpenRouter persistence before the

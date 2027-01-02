@@ -482,6 +482,18 @@ fn stated_chain_entry(entry: &str) -> bool {
 /// round-trips before judging; valid unicode and
 /// punycode hosts still pass there (plant). Pinned
 /// by `idna_mapped_and_invalid_punycode_hosts_state_nothing_wave177`.
+/// Wave 178 batch B: the authority past the host was
+/// judged wider than the parser here one part over -
+/// a non-ASCII digit port, a bracketed non-IPv6 host,
+/// and a percent left after one decode read as stated
+/// in the byte judges while this parser rejects all
+/// three, and a superscript/5000-digit port or numeric
+/// timestamp crashed them outright. Both judges now
+/// bound the port as ASCII digits, require a bracketed
+/// IPv6 literal as written, reject a leftover percent,
+/// and state no watermark for an over-long numeric
+/// timestamp. Pinned by
+/// `authority_spellings_state_nothing_wave178`.
 fn stated_legacy_provider(provider: &CatalogProvider, registry: &Registry) -> bool {
     stated_provider_id(&provider.id)
         && provider.models.iter().any(|m| usable_model_id(&m.id))
