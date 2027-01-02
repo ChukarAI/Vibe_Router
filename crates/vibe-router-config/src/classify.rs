@@ -6751,4 +6751,61 @@ mod tests {
             "a day's quota keeps its verdict: {outcome:?}"
         );
     }
+
+    #[test]
+    fn seat_terminated_pronoun_possessive_and_friends_wave175() {
+        // Wave 175 batch A: the seat-terminated and
+        // no-longer-a-member forms matched no
+        // default text needle, so a 400 envelope
+        // stopped terminal where their seat-
+        // cancelled / not-a-member twins book their
+        // verdict. A verdict under a his/her/their
+        // pronoun possessive, an indefinite
+        // quantifier, or a bare possessive and an
+        // account suspended but lifted state
+        // nothing on this candidate; your own
+        // account and all accounts keep their
+        // verdicts, and seat suspended stays
+        // deferred.
+        let c = classifier(default_error_rules());
+        for body in [
+            "seat terminated",
+            "your seat was terminated",
+            "no longer a member of this workspace",
+            "no longer part of this workspace",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                !matches!(outcome, Outcome::ClientError { .. }),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "his account is suspended",
+            "their account is suspended",
+            "some accounts are suspended",
+            "spouse's account is suspended",
+            "account suspended but lifted",
+            "account suspended. it has been restored",
+            "seat suspended",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "your account is suspended", 0);
+        assert_eq!(
+            fb(&outcome).scope,
+            CooldownScope::Provider,
+            "own account keeps its verdict: {outcome:?}"
+        );
+        let outcome = c.classify(400, "all accounts are suspended", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "all accounts keeps its verdict: {outcome:?}"
+        );
+    }
 }

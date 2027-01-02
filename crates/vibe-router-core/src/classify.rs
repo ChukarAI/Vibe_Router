@@ -268,6 +268,22 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "active in ",
         "online in ",
         "held for ",
+        // Wave 175 batch A: the after-forms of the
+        // clears/ready/free/usable/active/online-in
+        // waits beside their in twins, and restored/
+        // back/unblocks-after beside restored-in
+        // (`ready after 45 seconds`, `restored after
+        // 45 seconds` stated no window, so the key
+        // reopened inside it).
+        "clears after ",
+        "ready after ",
+        "free after ",
+        "usable after ",
+        "active after ",
+        "online after ",
+        "restored after ",
+        "back after ",
+        "unblocks after ",
         // Wave 138 batch A: the cooled-down-for,
         // restricted-for, lockout/ban-ends-in,
         // unlocked-after, hold-on, credits-refill-in,
@@ -1210,6 +1226,20 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "restored_in",
         "active_in",
         "online_in",
+        // Wave 175 batch A: the after field bases
+        // beside their in twins (`ready_after_
+        // seconds: 45`, `restored_after_seconds: 45`
+        // stated no window in either reader).
+        "ready_after",
+        "restored_after",
+        "clears_after",
+        "clear_after",
+        "free_after",
+        "usable_after",
+        "active_after",
+        "online_after",
+        "back_after",
+        "unblocks_after",
         "paused_for",
         "held_for",
         "delayed_for",
@@ -1505,6 +1535,20 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
             "restored_in",
             "active_in",
             "online_in",
+            // Wave 175 batch A: the after field bases
+            // beside their in twins (`ready_after_
+            // seconds: 45`, `restored_after_seconds: 45`
+            // stated no window in either reader).
+            "ready_after",
+            "restored_after",
+            "clears_after",
+            "clear_after",
+            "free_after",
+            "usable_after",
+            "active_after",
+            "online_after",
+            "back_after",
+            "unblocks_after",
             "paused_for",
             "held_for",
             "delayed_for",
@@ -3859,6 +3903,19 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
         && !lower.contains("developer")
         && !lower.contains("'s")
         && !lower.contains("s'")
+        // Wave 175 batch A: the his/her/their
+        // pronoun and some/certain/several/various/
+        // many/few quantifier markers beside the
+        // possessives.
+        && !lower.contains("his")
+        && !lower.contains("her")
+        && !lower.contains("their")
+        && !lower.contains("some")
+        && !lower.contains("certain")
+        && !lower.contains("several")
+        && !lower.contains("various")
+        && !lower.contains("many")
+        && !lower.contains("few")
     {
         return false;
     }
@@ -4406,6 +4463,110 @@ fn other_subject_governed(lower: &str, start: usize, end: usize) -> bool {
         )
     {
         return true;
+    }
+    // Wave 175 batch A: the third-person pronoun
+    // possessive (`his account is suspended`,
+    // `their quota exceeded`, `her api key was
+    // revoked` booked the clear-account/auth verdict
+    // on this healthy candidate beside their
+    // someone-else twins; our/my/this/the keep
+    // theirs), the indefinite quantifier over a
+    // subject noun (`some accounts are suspended`,
+    // `certain users are suspended` booked the
+    // sibling skip where all accounts keeps it),
+    // and the bare open-class possessive beside the
+    // enumerated possessors and the indefinite form
+    // (`spouse's account is suspended`, `student's
+    // account is suspended`, `company's account is
+    // suspended` booked it where a spouse's stated
+    // nothing). A platform or own-container
+    // possessor (`provider's account`, `team's
+    // account`, `account's quota`, `plan's quota`),
+    // a time possessor (`today's quota`), and a
+    // definite/your possessor (`your
+    // organization's account`, `the provider's
+    // account`) keep their verdicts.
+    // The api bridge beside the bare subject
+    // (`her api key was revoked`, `spouse's api key
+    // was revoked`): the pronoun/quantifier/
+    // possessive governs through `api`.
+    let tail_words: &[&str] = if tail_words.last() == Some(&"api") {
+        &tail_words[..tail_words.len() - 1]
+    } else {
+        &tail_words
+    };
+    if tail_words
+        .last()
+        .is_some_and(|word| matches!(*word, "his" | "her" | "their"))
+    {
+        return true;
+    }
+    if tail_words.last().is_some_and(|word| {
+        matches!(
+            *word,
+            "some" | "certain" | "several" | "various" | "many" | "few"
+        )
+    }) && lower[start..]
+        .split(|c: char| !(c.is_ascii_lowercase() || c == '\''))
+        .next()
+        .is_some_and(is_subject)
+    {
+        return true;
+    }
+    if let Some(word) = tail_words.last() {
+        let stem = word
+            .strip_suffix("'s")
+            .unwrap_or_else(|| word.trim_end_matches('\''));
+        let prev = if tail_words.len() >= 2 {
+            Some(tail_words[tail_words.len() - 2])
+        } else {
+            None
+        };
+        if (word.ends_with("'s") || word.ends_with("s'"))
+            && is_open_subject(word)
+            && !matches!(
+                stem,
+                "provider"
+                    | "providers"
+                    | "operator"
+                    | "operators"
+                    | "system"
+                    | "systems"
+                    | "platform"
+                    | "platforms"
+                    | "service"
+                    | "services"
+                    | "model"
+                    | "models"
+                    | "account"
+                    | "accounts"
+                    | "workspace"
+                    | "workspaces"
+                    | "organization"
+                    | "organizations"
+                    | "organisation"
+                    | "organisations"
+                    | "org"
+                    | "team"
+                    | "teams"
+                    | "project"
+                    | "projects"
+                    | "subscription"
+                    | "subscriptions"
+                    | "plan"
+                    | "plans"
+                    | "license"
+                    | "licence"
+                    | "seat"
+                    | "seats"
+                    | "today"
+                    | "tomorrow"
+                    | "yesterday"
+            )
+            && !matches!(prev, Some("your" | "the" | "this" | "that" | "our" | "my"))
+        {
+            return true;
+        }
     }
     // For/of/by/from/among/within/across/on/in/
     // under-governor tail after the occurrence
@@ -5402,6 +5563,30 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
             // bridge below (`suspended account now
             // freed` booked the verdict).
             "freed",
+            // Wave 175 batch A: the lifted-family and
+            // healthy-state revival verbs beside freed
+            // (`account suspended but lifted` booked
+            // the verdict on the healthy account).
+            "lifted",
+            "withdrawn",
+            "reversed",
+            "annulled",
+            "voided",
+            "rescinded",
+            "waived",
+            "settled",
+            "cured",
+            "healed",
+            "healthy",
+            "fine",
+            "ok",
+            "okay",
+            "normal",
+            "functioning",
+            "live",
+            "available",
+            "online",
+            "active",
         ]
         .iter()
         .any(|verb| tail.contains(verb))
@@ -5495,6 +5680,28 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
                             // freed verb beside
                             // cleared.
                             | &"freed"
+                            // Wave 175 batch A: the lifted-family and
+                            // healthy-state revival verbs beside freed.
+                            | &"lifted"
+                            | &"withdrawn"
+                            | &"reversed"
+                            | &"annulled"
+                            | &"voided"
+                            | &"rescinded"
+                            | &"waived"
+                            | &"settled"
+                            | &"cured"
+                            | &"healed"
+                            | &"healthy"
+                            | &"fine"
+                            | &"ok"
+                            | &"okay"
+                            | &"normal"
+                            | &"functioning"
+                            | &"live"
+                            | &"available"
+                            | &"online"
+                            | &"active"
                     )
                 ) || (words.get(i) == Some(&"re")
                     && matches!(words.get(i + 1), Some(&"enabled" | &"activated")))
@@ -5515,7 +5722,7 @@ fn negated_or_lifted_occurrence(lower: &str, start: usize, end: usize) -> bool {
                     // now in good standing` booked the
                     // verdict on the healthy account).
                     || words.windows(4).any(|quad| {
-                        quad[0] == "now"
+                        matches!(quad[0], "now" | "but")
                             && quad[1] == "in"
                             && quad[2] == "good"
                             && quad[3] == "standing"
@@ -8845,6 +9052,19 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                         | "restored_in"
                         | "active_in"
                         | "online_in"
+                        // Wave 175 batch A: the after
+                        // field bases in parity with
+                        // the prose reader.
+                        | "ready_after"
+                        | "restored_after"
+                        | "clears_after"
+                        | "clear_after"
+                        | "free_after"
+                        | "usable_after"
+                        | "active_after"
+                        | "online_after"
+                        | "back_after"
+                        | "unblocks_after"
                         | "paused_for"
                         | "held_for"
                         | "delayed_for"
@@ -10279,10 +10499,26 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
             // booked its verdict); the copula states
             // no subject of its own.
             let normalised = snake(key);
+            // Wave 175 batch A: the has-been/have-been/
+            // has/have/was/were auxiliary infix beside
+            // the is infix (`account_has_been_
+            // suspended: true`, `key_has_expired:
+            // true`, `quota_was_exceeded: true` were
+            // dropped by both readers beside their bare
+            // twins; a bare has_expired states no
+            // subject and stays dropped, and seat_
+            // has_been_suspended normalises to the
+            // deferred seat_suspended).
             let normalised = normalised
                 .strip_prefix("is_")
                 .unwrap_or(&normalised)
-                .replace("_is_", "_");
+                .replace("_has_been_", "_")
+                .replace("_have_been_", "_")
+                .replace("_is_", "_")
+                .replace("_has_", "_")
+                .replace("_have_", "_")
+                .replace("_was_", "_")
+                .replace("_were_", "_");
             if let Some(token) = match normalised.as_str() {
                 "rate_limited" | "is_rate_limited" => Some("rate_limited"),
                 "throttled" | "is_throttled" => Some("throttled"),
@@ -10323,12 +10559,17 @@ fn typed_status_tokens(value: &serde_json::Value) -> Vec<String> {
             // first underscore stated no container and
             // was dropped by both readers beside its
             // status-field twin.
+            // Wave 175 batch A: the plural container
+            // prefix beside its singular twin
+            // (`accounts_have_been_suspended: true`
+            // normalised to accounts_suspended and was
+            // dropped by both readers).
             let flat = CONTAINERS
                 .iter()
                 .filter_map(|container| {
                     normalised
                         .strip_prefix(container)
-                        .and_then(|rest| rest.strip_prefix('_'))
+                        .and_then(|rest| rest.strip_prefix('_').or_else(|| rest.strip_prefix("s_")))
                         .map(|state| (*container, state))
                 })
                 .max_by_key(|(container, _)| container.len());
@@ -13454,6 +13695,37 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "sign_up_code",
         "sign-up-code",
         "sign-up code",
+        // Wave 175 batch A: the referral/affiliate/
+        // partner/bonus-code and secret/private/
+        // master/admin/owner-code labels beside
+        // voucher/invite code (`referral_code:
+        // <value>`, `secret_code: <value>`,
+        // `private_code: <value>` leaked whole; the
+        // is-form floor keeps `referral code
+        // incorrect` intact; promo/coupon/discount
+        // codes stay deferred, they are commonly
+        // public).
+        "referral_code",
+        "referral-code",
+        "referral code",
+        "referral_link",
+        "referral-link",
+        "affiliate_code",
+        "affiliate-code",
+        "partner_code",
+        "partner-code",
+        "bonus_code",
+        "bonus-code",
+        "secret_code",
+        "secret-code",
+        "private_code",
+        "private-code",
+        "master_code",
+        "master-code",
+        "admin_code",
+        "admin-code",
+        "owner_code",
+        "owner-code",
         "passwd",
         // Wave 121 batch A: the `pwd` password
         // label beside `passwd`.
@@ -29701,15 +29973,118 @@ fn container_state_wording_mode(
                             | "valid"
                             | "working"
                             | "operational"
+                            // Wave 175 batch A: the
+                            // lifted/withdrawn/reversed/
+                            // annulled/voided/rescinded/
+                            // waived penalty verbs and
+                            // the settled/fixed/cured/
+                            // healed/healthy/fine/ok/
+                            // okay/normal/functioning/
+                            // live/available/online
+                            // healthy states beside
+                            // pardoned (`account
+                            // suspended but lifted`,
+                            // `account suspended but
+                            // fixed`, `account suspended
+                            // but healthy` booked the
+                            // verdict on the healthy
+                            // account; but not lifted
+                            // keeps it, the negated verb
+                            // is no bridge pair, and the
+                            // ended/over/cancelled tails
+                            // stay deferred, each can
+                            // state the account itself
+                            // ended).
+                            | "lifted"
+                            | "withdrawn"
+                            | "reversed"
+                            | "annulled"
+                            | "voided"
+                            | "rescinded"
+                            | "waived"
+                            | "settled"
+                            | "fixed"
+                            | "cured"
+                            | "healed"
+                            | "healthy"
+                            | "fine"
+                            | "ok"
+                            | "okay"
+                            | "normal"
+                            | "functioning"
+                            | "live"
+                            | "available"
+                            | "online"
                     )
                 };
                 if words.windows(2).any(|pair| {
                     matches!(pair[0], "now" | "but" | "been" | "was" | "is") && healthy(pair[1])
-                }) || words
-                    .windows(3)
-                    .any(|trio| trio[0] == "but" && trio[1] == "now" && healthy(trio[2]))
-                {
+                }) || words.windows(3).any(|trio| {
+                    (trio[0] == "but" && trio[1] == "now" && healthy(trio[2]))
+                        // Wave 175 batch A: the
+                        // re-enabled/re-activated and
+                        // in-good-standing revival
+                        // tails beside but-now
+                        // (`account suspended but
+                        // re-enabled`, `account
+                        // suspended but in good
+                        // standing` booked the
+                        // verdict).
+                        || (matches!(trio[0], "but" | "now")
+                            && trio[1] == "re"
+                            && matches!(trio[2], "enabled" | "activated"))
+                }) || words.windows(4).any(|quad| {
+                    matches!(quad[0], "but" | "now")
+                        && quad[1] == "in"
+                        && quad[2] == "good"
+                        && quad[3] == "standing"
+                }) {
                     continue;
+                }
+                // Wave 175 batch A: the revival stated
+                // in the next sentence beside the
+                // semicolon clause (`account
+                // suspended. it has been restored`,
+                // `account suspended. it is now
+                // active` booked the verdict on the
+                // healthy account where the semicolon
+                // twins stated nothing). Only an
+                // it/now revival opening the next
+                // sentence states it, so a second
+                // fault stated there (`account
+                // suspended. quota exceeded`) and a
+                // negated revival keep theirs.
+                if let Some((_, next)) = tail.split_once('.') {
+                    let next_words: Vec<&str> = next
+                        .split(|c: char| !(c.is_ascii_lowercase() || c == '\''))
+                        .filter(|word| !word.is_empty())
+                        .take(6)
+                        .collect();
+                    let mut i = 0;
+                    if next_words.get(i) == Some(&"it") {
+                        i += 1;
+                        while matches!(
+                            next_words.get(i),
+                            Some(&"has" | &"have" | &"was" | &"were" | &"is" | &"been" | &"now")
+                        ) {
+                            i += 1;
+                        }
+                    } else if next_words.get(i) == Some(&"now") {
+                        i += 1;
+                    }
+                    if i > 0
+                        && (next_words.get(i).is_some_and(|word| healthy(word))
+                            || (next_words.get(i) == Some(&"re")
+                                && matches!(
+                                    next_words.get(i + 1),
+                                    Some(&"enabled" | &"activated")
+                                ))
+                            || (next_words.get(i) == Some(&"in")
+                                && next_words.get(i + 1) == Some(&"good")
+                                && next_words.get(i + 2) == Some(&"standing")))
+                    {
+                        continue;
+                    }
                 }
             }
             // Wave 161 batch A: a lifted suspension/
@@ -30024,6 +30399,30 @@ fn reversed_state_wording(
                 // beside released (`suspended account
                 // now freed` booked the verdict).
                 "freed",
+                // Wave 175 batch A: the lifted-family and
+                // healthy-state revival verbs beside freed
+                // (`account suspended but lifted` booked
+                // the verdict on the healthy account).
+                "lifted",
+                "withdrawn",
+                "reversed",
+                "annulled",
+                "voided",
+                "rescinded",
+                "waived",
+                "settled",
+                "cured",
+                "healed",
+                "healthy",
+                "fine",
+                "ok",
+                "okay",
+                "normal",
+                "functioning",
+                "live",
+                "available",
+                "online",
+                "active",
             ]
             .iter()
             .any(|verb| rest.contains(verb))
@@ -30116,6 +30515,22 @@ fn reversed_state_wording(
                                 // freed verb beside
                                 // valid.
                                 | "freed"
+                                // Wave 175 batch A: the settled/cured/
+                                // healed/healthy-state revival verbs
+                                // beside freed (lifted-family above).
+                                | "settled"
+                                | "cured"
+                                | "healed"
+                                | "healthy"
+                                | "fine"
+                                | "ok"
+                                | "okay"
+                                | "normal"
+                                | "functioning"
+                                | "live"
+                                | "available"
+                                | "online"
+                                | "active"
                         ))
                         || words
                             .windows(2)
@@ -30124,7 +30539,7 @@ fn reversed_state_wording(
                         // now-in-good-standing tail
                         // beside now-active.
                         || words.windows(4).any(|quad| {
-                            quad[0] == "now"
+                            matches!(quad[0], "now" | "but")
                                 && quad[1] == "in"
                                 && quad[2] == "good"
                                 && quad[3] == "standing"
@@ -42344,6 +42759,9 @@ fn permission_seat_sentence(lower: &str) -> bool {
         && !lower.contains("kicked")
         && !lower.contains("banned")
         && !lower.contains("part of")
+        // Wave 175 batch A: the no-longer-member
+        // marker beside part-of.
+        && !lower.contains("no longer")
     {
         return false;
     }
@@ -42395,6 +42813,15 @@ fn permission_seat_sentence(lower: &str) -> bool {
                         | &"revoked"
                         | &"cancelled"
                         | &"canceled"
+                        // Wave 175 batch A: the
+                        // terminated/ended seat beside
+                        // its cancelled twin (`seat
+                        // terminated`, `your seat was
+                        // terminated`, `seat ended`
+                        // stated no verdict; seat
+                        // suspended stays deferred).
+                        | &"terminated"
+                        | &"ended"
                 )
             ) {
                 return true;
@@ -42418,6 +42845,39 @@ fn permission_seat_sentence(lower: &str) -> bool {
                 && words.get(i + 2) == Some(&"of")
                 && (container(words.get(i + 3))
                     || (determiner(words.get(i + 3)) && container(words.get(i + 4))))
+            {
+                return true;
+            }
+        }
+        // Wave 175 batch A: no longer a member, part
+        // of, or in a stated container beside
+        // not-a-member / not-part-of (`no longer a
+        // member of this workspace`, `no longer part
+        // of this workspace`, `no longer in this
+        // workspace` stated no verdict).
+        if words[i] == "no" && words.get(i + 1) == Some(&"longer") {
+            let mut j = i + 2;
+            if words.get(j) == Some(&"a") {
+                j += 1;
+            }
+            if words.get(j) == Some(&"member")
+                && (words.get(j + 1).is_none()
+                    || (words.get(j + 1) == Some(&"of")
+                        && (container(words.get(j + 2))
+                            || (determiner(words.get(j + 2)) && container(words.get(j + 3))))))
+            {
+                return true;
+            }
+            if words.get(j) == Some(&"part")
+                && words.get(j + 1) == Some(&"of")
+                && (container(words.get(j + 2))
+                    || (determiner(words.get(j + 2)) && container(words.get(j + 3))))
+            {
+                return true;
+            }
+            if words.get(j) == Some(&"in")
+                && (container(words.get(j + 1))
+                    || (determiner(words.get(j + 1)) && container(words.get(j + 2))))
             {
                 return true;
             }
@@ -75211,6 +75671,308 @@ mod in_stream_error_status_tests {
             "backup codes incorrect",
             "signup code incorrect",
         ] {
+            assert_eq!(super::scrub_upstream_error_message(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn pronoun_possessive_but_lifted_and_friends_wave175() {
+        // Wave 175 batch A: the next hostile layer
+        // past wave 174, each shape proven failing
+        // pre-fix by differential probe. A verdict
+        // under a his/her/their pronoun possessive,
+        // an indefinite quantifier over a subject
+        // noun, or a bare open-class possessive
+        // booked the clear-account/auth verdict on
+        // this healthy candidate beside its
+        // someone-else / a-spouse's twin; our/my/
+        // this/the, all accounts, a platform or
+        // own-container possessor, and a time
+        // possessor keep theirs. An account
+        // suspended but lifted/withdrawn/reversed/
+        // annulled/voided/rescinded/waived/settled/
+        // fixed/cured/healed/healthy/fine/ok/okay/
+        // normal/functioning/live/available/online/
+        // active, but re-enabled, or but in good
+        // standing, and a revival opening the next
+        // sentence booked the same verdict beside
+        // but-pardoned and the semicolon twin; but
+        // not lifted and a second fault in the next
+        // sentence keep theirs, and the ended/over/
+        // cancelled tails stay deferred. Seat
+        // terminated/ended and no-longer-a-member/
+        // part-of/in stated no verdict beside seat
+        // cancelled / not-a-member; seat suspended
+        // stays deferred. The has-been/has/was
+        // auxiliary-infix typed booleans were
+        // dropped by both readers beside their bare
+        // twins (seat_has_been_suspended stays
+        // deferred, a bare has_expired states no
+        // subject). The ready/restored/clears/free/
+        // usable/active/online/back/unblocks-after
+        // prose waits and after field bases stated
+        // no window in one or both readers. The
+        // referral/affiliate/partner/bonus-code and
+        // secret/private/master/admin/owner-code
+        // scrub labels leaked the credential beside
+        // voucher/invite code; promo/coupon/
+        // discount codes stay deferred. Settled
+        // intact: insufficient credit(s) ambiguous,
+        // internal/server/upstream-error and
+        // service-unavailable prose unjudged,
+        // previously-suspended and seat suspended
+        // deferred, pooled-402 untouched.
+        for message in [
+            "his account is suspended",
+            "her account is suspended",
+            "their account is suspended",
+            "his quota exceeded",
+            "their quota exceeded",
+            "her api key was revoked",
+            "their api key was revoked",
+            "some accounts are suspended",
+            "certain accounts are suspended",
+            "several accounts are suspended",
+            "various accounts are suspended",
+            "many accounts are suspended",
+            "few accounts are suspended",
+            "some users are suspended",
+            "certain users are suspended",
+            "spouse's account is suspended",
+            "student's account is suspended",
+            "teacher's account is suspended",
+            "doctor's account is suspended",
+            "user's account is suspended",
+            "company's account is suspended",
+            "clinic's account is suspended",
+            "account suspended but lifted",
+            "account suspended but withdrawn",
+            "account suspended but reversed",
+            "account suspended but annulled",
+            "account suspended but voided",
+            "account suspended but rescinded",
+            "account suspended but waived",
+            "account suspended but settled",
+            "account suspended but fixed",
+            "account suspended but cured",
+            "account suspended but healed",
+            "account suspended but healthy",
+            "account suspended but fine",
+            "account suspended but ok",
+            "account suspended but okay",
+            "account suspended but normal",
+            "account suspended but functioning",
+            "account suspended but live",
+            "account suspended but available",
+            "account suspended but online",
+            "account suspended but active",
+            "account suspended but re-enabled",
+            "account suspended but in good standing",
+            "account suspended. it has been restored",
+            "account suspended. it was restored",
+            "account suspended. now restored",
+            "account suspended. it is active",
+            "account suspended. it is now active",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                400,
+                "healthy {message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                502,
+                "healthy in-stream {message}"
+            );
+            assert!(
+                !super::is_clear_account_wording(message),
+                "healthy clear {message}"
+            );
+        }
+        for (message, want) in [
+            ("your account is suspended", 402),
+            ("our account is suspended", 402),
+            ("my account is suspended", 402),
+            ("this account is suspended", 402),
+            ("the account is suspended", 402),
+            ("all accounts are suspended", 402),
+            ("most accounts are suspended", 402),
+            ("provider's account is suspended", 402),
+            ("system's account is suspended", 402),
+            ("organization's account is suspended", 402),
+            ("team's account is suspended", 402),
+            ("your organization's account is suspended", 402),
+            ("the provider's account is suspended", 402),
+            ("today's quota exceeded", 429),
+            ("month's quota exceeded", 429),
+            ("account's quota exceeded", 429),
+            ("plan's quota exceeded", 429),
+            ("account suspended but not lifted", 402),
+            ("account suspended but not fixed", 402),
+            ("seat terminated", 403),
+            ("seats terminated", 403),
+            ("your seat was terminated", 403),
+            ("seat is terminated", 403),
+            ("seat ended", 403),
+            ("no longer a member", 403),
+            ("no longer a member of this workspace", 403),
+            ("no longer part of this workspace", 403),
+            ("no longer in this workspace", 403),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, message),
+                want,
+                "{message}"
+            );
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+        }
+        // A second fault in the next sentence keeps
+        // its own verdict beside the revival form.
+        assert_eq!(
+            super::pre_stream_effective_status(400, "account suspended. quota exceeded"),
+            429
+        );
+        for (body, want) in [
+            (
+                json!({"error": {"message": "request failed", "account_has_been_suspended": true}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "accounts_have_been_suspended": true}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "account_was_suspended": true}}),
+                402,
+            ),
+            (
+                json!({"error": {"message": "request failed", "key_has_expired": true}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "key_was_revoked": true}}),
+                401,
+            ),
+            (
+                json!({"error": {"message": "request failed", "quota_has_been_exceeded": true}}),
+                429,
+            ),
+            (
+                json!({"error": {"message": "request failed", "quota_was_exceeded": true}}),
+                429,
+            ),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "{body} -> {detail}"
+            );
+            assert_eq!(in_stream_error_status(&body["error"]).0, want, "{body}");
+        }
+        // Seat suspended and a subjectless auxiliary
+        // form stay deferred in typed form alike.
+        for body in [
+            json!({"error": {"message": "request failed", "seat_has_been_suspended": true}}),
+            json!({"error": {"message": "request failed", "has_been_suspended": true}}),
+            json!({"error": {"message": "request failed", "has_expired": true}}),
+            json!({"error": {"message": "request failed", "was_suspended": true}}),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                400,
+                "deferred {body} -> {detail}"
+            );
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                502,
+                "deferred in-stream {body}"
+            );
+        }
+        for message in [
+            "insufficient credit",
+            "insufficient credits",
+            "internal server error",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                !super::is_clear_account_wording(message),
+                "not clear {message}"
+            );
+        }
+        for (text, secs) in [
+            ("ready_after_seconds: 45", 45),
+            ("restored_after_seconds: 45", 45),
+            ("clears_after_seconds: 45", 45),
+            ("free_after_seconds: 45", 45),
+            ("usable_after_seconds: 45", 45),
+            ("active_after_seconds: 45", 45),
+            ("online_after_seconds: 45", 45),
+            ("back_after_seconds: 45", 45),
+            ("unblocks_after_seconds: 45", 45),
+            ("ready_after_ms: 45000", 45),
+            ("restored_after_ms: 45000", 45),
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(text),
+                Some(std::time::Duration::from_secs(secs)),
+                "{text}"
+            );
+            let (field, value) = text.split_once(": ").unwrap();
+            let body = json!({"error": {field: value.parse::<u64>().unwrap()}});
+            assert_eq!(
+                super::body_stated_wait(&body),
+                Some(std::time::Duration::from_secs(secs)),
+                "body {body}"
+            );
+        }
+        for text in [
+            "clears after 45 seconds",
+            "ready after 45 seconds",
+            "free after 45 seconds",
+            "usable after 45 seconds",
+            "active after 45 seconds",
+            "online after 45 seconds",
+            "restored after 45 seconds",
+            "back after 45 seconds",
+            "unblocks after 45 seconds",
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(text),
+                Some(std::time::Duration::from_secs(45)),
+                "{text}"
+            );
+        }
+        let secret = "AbCd1234EfGh5678IjKl9012MnOp";
+        for text in [
+            format!("referral_code: {secret}"),
+            format!("referral-code: {secret}"),
+            format!("referral code: {secret}"),
+            format!("referral_link: {secret}"),
+            format!("affiliate_code: {secret}"),
+            format!("partner_code: {secret}"),
+            format!("bonus_code: {secret}"),
+            format!("secret_code: {secret}"),
+            format!("secret-code: {secret}"),
+            format!("private_code: {secret}"),
+            format!("master_code: {secret}"),
+            format!("admin_code: {secret}"),
+            format!("owner_code: {secret}"),
+        ] {
+            assert!(
+                !super::scrub_upstream_error_message(&text).contains(secret),
+                "scrub {text}"
+            );
+        }
+        for text in ["referral code incorrect", "secret code incorrect"] {
             assert_eq!(super::scrub_upstream_error_message(text), text, "{text}");
         }
     }
