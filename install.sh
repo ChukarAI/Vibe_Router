@@ -1167,7 +1167,18 @@ esac
 # only: a mirror/local rehearsal archive labelled
 # 0.1.0 (the pre-bump dry run) still installs through
 # the documented VIBE_ROUTER_BASE_URL override.
-if [ "$version" = "0.1.0" ] && [ -z "${VIBE_ROUTER_BASE_URL:-}" ]; then
+# Wave 177 batch C: build metadata spells the
+# same release version (0.1.0+build), yet it
+# evaded the refusal below and downloaded a
+# tag that does not exist, the 404 blaming
+# unpublished assets. A prerelease spelling
+# (0.1.0-alpha) is a different version and
+# keeps the honest download failure.
+case "$version" in
+  0.1.0|0.1.0+*) version_is_old=1 ;;
+  *) version_is_old=0 ;;
+esac
+if [ "$version_is_old" = 1 ] && [ -z "${VIBE_ROUTER_BASE_URL:-}" ]; then
   if [ "$version_resolved_latest" = 1 ]; then
     fail "the latest published release is v0.1.0, which predates the installer assets (the first release with them is 1.0.0); nothing was downloaded or installed. Build from source or use the Docker image instead (see README Install)"
   fi
@@ -1297,11 +1308,18 @@ if [ -n "${VIBE_ROUTER_BASE_URL:-}" ]; then
       base_norm="$base_scheme://$base_authority$base_resolved"
       ;;
   esac
+  # Wave 177 batch C: the v0.1.0+build segment
+  # spells the same old release (build metadata)
+  # and evaded the refusal the same way.
   case "$base_norm" in
     https://github.com/chukarai/vibe_router/releases/download/v0.1.0|\
     http://github.com/chukarai/vibe_router/releases/download/v0.1.0|\
     https://www.github.com/chukarai/vibe_router/releases/download/v0.1.0|\
-    http://www.github.com/chukarai/vibe_router/releases/download/v0.1.0)
+    http://www.github.com/chukarai/vibe_router/releases/download/v0.1.0|\
+    https://github.com/chukarai/vibe_router/releases/download/v0.1.0+*|\
+    http://github.com/chukarai/vibe_router/releases/download/v0.1.0+*|\
+    https://www.github.com/chukarai/vibe_router/releases/download/v0.1.0+*|\
+    http://www.github.com/chukarai/vibe_router/releases/download/v0.1.0+*)
       fail "release v0.1.0 predates the installer assets (the first release with them is 1.0.0) and cannot be installed by this script from GitHub; nothing was downloaded or installed. Build from source or use the Docker image instead (see README Install)" ;;
   esac
 fi

@@ -2236,6 +2236,25 @@ for det_key, side, keys in (
                 "rejected_prediction_tokens"):
         if det.get(key) not in (None, 0):
             sys.exit(1)
+# Wave 177 batch C: each details leaf fit its
+# side alone, but the disjoint completion
+# leaves summed past it - reasoning 1 plus
+# text 1 beside completion 1 scored 9/9, the
+# cache read+creation and accepted+rejected
+# subset-sum twins. Reasoning and visible text
+# are separate categories of the completion
+# breakdown (the prompt text+cached pair stays
+# tolerated: cached text overlaps by design).
+for det_key in ("completion_tokens_details",
+                "output_tokens_details"):
+    det = usage.get(det_key)
+    if isinstance(det, dict):
+        _sum = sum(det[k] for k in
+                   ("reasoning_tokens", "text_tokens")
+                   if type(det.get(k)) is int)
+        if _sum > (completion
+                   if completion is not None else 512):
+            sys.exit(1)
 # Wave 146 batch C: a total below the one stated
 # side (the normalizer raises it to that side)
 # scored 9/9 beside the judged two-side sum.
@@ -2947,6 +2966,13 @@ if sys.argv[1] == "responses":
             for _key in ("id", "type"):
                 if _key in item and item[_key] is None:
                     sys.exit(1)
+            # Wave 177 batch C: duplicate item ids
+            # were judged (wave 134), but an item
+            # restating the top-level id scored
+            # 9/9; one identity names one object.
+            if item.get("id") is not None \
+                    and item.get("id") == d.get("id"):
+                sys.exit(1)
             if itype == "message":
                 for _key in ("status", "role", "content"):
                     if _key in item and item[_key] is None:
@@ -5288,6 +5314,18 @@ def dispatch():
                          "rejected_prediction_tokens"):
                 if _cdet.get(_key) not in (None, 0) \
                         or _odet.get(_key) not in (None, 0):
+                    error = True
+            # Wave 177 batch C (chat twin): the
+            # disjoint reasoning+text leaves summed
+            # past the completion side scored 9/9.
+            for _d in (_cdet, _odet):
+                _sum = sum(_d[k] for k in
+                           ("reasoning_tokens",
+                            "text_tokens")
+                           if type(_d.get(k)) is int)
+                if _sum > (sides[1]
+                           if type(sides[1]) is int
+                           else 512):
                     error = True
     choices = frame.get("choices")
     if choices is not None and not isinstance(choices, list):

@@ -191,7 +191,10 @@ if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[
 # default GitHub base only: a mirror/local rehearsal
 # archive labelled 0.1.0 still installs through the
 # documented VIBE_ROUTER_BASE_URL override.
-if ($Version -eq '0.1.0' -and -not $env:VIBE_ROUTER_BASE_URL) {
+# Wave 177 batch C (install.sh parity): build
+# metadata spells the same release version
+# (0.1.0+build) and evaded the refusal.
+if (($Version -eq '0.1.0' -or $Version -like '0.1.0+*') -and -not $env:VIBE_ROUTER_BASE_URL) {
     if ($VersionResolvedLatest) {
         throw "install: the latest published release is v0.1.0, which predates the installer assets (the first release with them is 1.0.0); nothing was downloaded or installed. Build from source instead (see README Install)"
     }
@@ -565,11 +568,18 @@ if ($env:VIBE_ROUTER_BASE_URL) {
         }
         $BaseNorm = $BaseScheme + '://' + $BaseAuthority + '/' + ($BaseSegments -join '/')
     }
+    # Wave 177 batch C (install.sh parity): the
+    # v0.1.0+build segment spells the same old
+    # release and evaded the refusal.
     if ($BaseNorm -in @(
             'https://github.com/chukarai/vibe_router/releases/download/v0.1.0',
             'http://github.com/chukarai/vibe_router/releases/download/v0.1.0',
             'https://www.github.com/chukarai/vibe_router/releases/download/v0.1.0',
-            'http://www.github.com/chukarai/vibe_router/releases/download/v0.1.0')) {
+            'http://www.github.com/chukarai/vibe_router/releases/download/v0.1.0') -or
+        $BaseNorm -like 'https://github.com/chukarai/vibe_router/releases/download/v0.1.0+*' -or
+        $BaseNorm -like 'http://github.com/chukarai/vibe_router/releases/download/v0.1.0+*' -or
+        $BaseNorm -like 'https://www.github.com/chukarai/vibe_router/releases/download/v0.1.0+*' -or
+        $BaseNorm -like 'http://www.github.com/chukarai/vibe_router/releases/download/v0.1.0+*') {
         throw "install: release v0.1.0 predates the installer assets (the first release with them is 1.0.0) and cannot be installed by this script from GitHub; nothing was downloaded or installed. Build from source instead (see README Install)"
     }
 }

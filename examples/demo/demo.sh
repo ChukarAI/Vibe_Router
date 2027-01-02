@@ -1916,6 +1916,14 @@ if isinstance(usage, dict):
     for _key in ("accepted_prediction_tokens",
                  "rejected_prediction_tokens"):
         assert _cdet.get(_key) in (None, 0), resp
+    # Wave 177 batch C (proof.sh twin): the
+    # disjoint reasoning+text leaves summed past
+    # the completion side completed the demo.
+    _det_sum = sum(_cdet[k] for k in
+                   ("reasoning_tokens", "text_tokens")
+                   if type(_cdet.get(k)) is int)
+    assert type(usage.get("completion_tokens")) is not int \
+        or _det_sum <= usage["completion_tokens"], resp
     # Wave 146 batch C (proof.sh twin): a total
     # below the one stated side completed the demo.
     _total = _count(usage.get("total_tokens"))
@@ -2463,6 +2471,16 @@ for event_type, payload in events:
         for _key in ("audio_tokens", "image_tokens",
                      "seconds", "search_units"):
             assert usage.get(_key) in (None, 0), frame
+        # Wave 177 batch C (proof.sh twin): the
+        # disjoint reasoning+text leaves summed
+        # past the completion side completed the
+        # demo.
+        _det_sum = sum(_cdet[k] for k in
+                       ("reasoning_tokens",
+                        "text_tokens")
+                       if type(_cdet.get(k)) is int)
+        assert type(sides[1]) is not int \
+            or _det_sum <= sides[1], frame
     choices = frame.get("choices", [])
     assert isinstance(choices, list), frame
     frame_indexes = [c.get("index") for c in choices
