@@ -6922,4 +6922,55 @@ mod tests {
             "quota renewed keeps its verdict: {outcome:?}"
         );
     }
+    #[test]
+    fn plenty_credits_added_role_and_friends_wave178() {
+        // Wave 178 batch A: the role-does-not-permit
+        // and all-keys-revoked forms matched no
+        // default text needle, so a 400 envelope
+        // stopped terminal where their plan-does-not-
+        // allow / api-keys-revoked twins book their
+        // verdict. A verdict under a plenty/fraction
+        // partitive, a some-other governor, or a
+        // quota exceeded but credits added states
+        // nothing on this candidate; most accounts
+        // and quota renewed keep their verdicts, and
+        // seat suspended stays deferred.
+        let c = classifier(default_error_rules());
+        for body in [
+            "your role does not permit this",
+            "all keys were revoked",
+            "all tokens were revoked",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                !matches!(outcome, Outcome::ClientError { .. }),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "plenty of accounts are suspended",
+            "a third of the accounts are suspended",
+            "quota exceeded for some other account",
+            "quota exceeded but credits added",
+            "account suspended but no longer",
+            "seat suspended",
+            "upstream error",
+            "service unavailable",
+        ] {
+            assert!(
+                matches!(c.classify(400, body, 0), Outcome::ClientError { .. }),
+                "{body}"
+            );
+        }
+        let outcome = c.classify(400, "most accounts are suspended", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "most accounts keeps its verdict: {outcome:?}"
+        );
+        let outcome = c.classify(400, "quota exceeded but renewed", 0);
+        assert!(
+            !matches!(outcome, Outcome::ClientError { .. }),
+            "quota renewed keeps its verdict: {outcome:?}"
+        );
+    }
 }
