@@ -517,6 +517,33 @@ fn stated_chain_entry(entry: &str) -> bool {
 /// ZWJ/ZWNJ in virama/Arabic-letter context now pass
 /// the byte judges exactly as they parse here.
 /// Pinned by `idna_codec_wider_spellings_wave179`.
+/// Wave 180 batch B: the byte judges' codec bidi
+/// tables are Unicode 3.2-era, one layer past
+/// wave 179 - an RTL letter from a script added
+/// since (Syriac Supplement, Cypriot, Adlam,
+/// Arabic Extended-B) inside an LTR label, an RTL
+/// label ending in a sign, and a character mapped
+/// onto a separator or percent (fullwidth/small
+/// percent, vertical presentation forms,
+/// digit-zero-full-stop, alef symbol in an LTR
+/// label) read as plain domains there, raw or
+/// punycode-spelled, while this parser rejects
+/// every one, so a publish reduced to them
+/// overwrote the mirror/watchdog last-good bytes
+/// (plant, 46 red checks; a 170,851-spelling
+/// differential sweep found 2,026 poison
+/// spellings). Both judges now judge the bidi
+/// rule on the NFKC-mapped label, screen
+/// characters whose iterated NFKC mapping carries
+/// a dot or separator, and let the bidi rule
+/// subsume the wave-179 blanket AN screen. The
+/// digit-ending RTL residual closed the other
+/// way: a Hebrew/Arabic label ending in a digit,
+/// carrying AN, or mixing old and new RTL scripts
+/// registers here and now passes both judges (a
+/// bidi-only codec refusal the rule passes is
+/// punycoded directly). Pinned by
+/// `bidi_table_and_mapped_separator_spellings_wave180`.
 fn stated_legacy_provider(provider: &CatalogProvider, registry: &Registry) -> bool {
     stated_provider_id(&provider.id)
         && provider.models.iter().any(|m| usable_model_id(&m.id))
